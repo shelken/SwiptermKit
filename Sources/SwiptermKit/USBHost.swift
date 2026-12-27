@@ -40,14 +40,12 @@ public struct USBServer: Equatable, Sendable {
 
 public enum USBError: LocalizedError, Sendable {
     case deviceInUse
-    case localNetworkDenied
     case missingDrivers([String])
     case failed(String)
 
     public var errorDescription: String? {
         switch self {
         case .deviceInUse: "device is in use"
-        case .localNetworkDenied: "local network access denied"
         case let .missingDrivers(drivers): "kernel is missing drivers: \(drivers.joined(separator: ", "))"
         case let .failed(message): message
         }
@@ -56,8 +54,6 @@ public enum USBError: LocalizedError, Sendable {
     fileprivate init(_ failure: USBFailure) {
         self = if failure.deviceInUse {
             .deviceInUse
-        } else if failure.localNetworkDenied {
-            .localNetworkDenied
         } else {
             .failed(failure.message)
         }

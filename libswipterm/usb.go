@@ -66,9 +66,8 @@ type USBDevice struct {
 }
 
 type USBFailure struct {
-	Message            string
-	DeviceInUse        bool
-	LocalNetworkDenied bool
+	Message     string
+	DeviceInUse bool
 }
 
 type USBConnection struct {
@@ -308,6 +307,5 @@ func newUSBFailure(err error) *USBFailure {
 	if rejected, ok := errors.AsType[*usbip.ImportRejectedError](err); ok {
 		failure.DeviceInUse = rejected.Status == usbip.OpStatusDeviceBusy
 	}
-	failure.LocalNetworkDenied = errors.Is(err, unix.EHOSTUNREACH)
 	return failure
 }

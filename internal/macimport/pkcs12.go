@@ -113,7 +113,7 @@ func encodePKCS12(certificateDER []byte, privateKey *rsa.PrivateKey, friendlyNam
 func extractExportedIdentity(pkcs12Data []byte, password string, targetFingerprint string) ([]byte, *rsa.PrivateKey, string, error) {
 	blocks, err := pkcs12.ToPEM(pkcs12Data, password)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", E.New("cannot decode exported PKCS#12")
 	}
 	var targetDER []byte
 	var targetCertificate *x509.Certificate

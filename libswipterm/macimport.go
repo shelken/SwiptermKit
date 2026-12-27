@@ -17,11 +17,9 @@ type MacCertificateRequest struct {
 }
 
 type MacCertificateFailure struct {
-	Message              string
-	AuthenticationFailed bool
-	CertificateNotFound  bool
-	KeychainLocked       bool
-	LocalNetworkDenied   bool
+	Message             string
+	CertificateNotFound bool
+	KeychainLocked      bool
 }
 
 type MacCertificateImport struct {
@@ -46,11 +44,9 @@ func FetchMacCertificate(ctx context.Context, request MacCertificateRequest) (*M
 		if failure, ok := errors.AsType[*macimport.Failure](err); ok {
 			return &MacCertificateImport{
 				Failure: &MacCertificateFailure{
-					Message:              failure.Message,
-					AuthenticationFailed: failure.AuthenticationFailed,
-					CertificateNotFound:  failure.CertificateNotFound,
-					KeychainLocked:       failure.KeychainLocked,
-					LocalNetworkDenied:   failure.LocalNetworkDenied,
+					Message:             failure.Message,
+					CertificateNotFound: failure.CertificateNotFound,
+					KeychainLocked:      failure.KeychainLocked,
 				},
 			}, nil
 		}

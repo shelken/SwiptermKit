@@ -1,11 +1,9 @@
 package macimport
 
 type Failure struct {
-	Message              string
-	AuthenticationFailed bool
-	CertificateNotFound  bool
-	KeychainLocked       bool
-	LocalNetworkDenied   bool
+	Message             string
+	CertificateNotFound bool
+	KeychainLocked      bool
 }
 
 func (f *Failure) Error() string {

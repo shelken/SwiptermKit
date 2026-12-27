@@ -15,6 +15,8 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const exportCommandTimeout = 10 * time.Second
@@ -167,7 +169,7 @@ func exportCertificate(
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, &Failure{Message: "matching private key was not found", CertificateNotFound: true}
+	return nil, &Failure{Message: "no matching private key was found for the developer certificate"}
 }
 
 func exportFromKeychain(
@@ -201,30 +203,30 @@ func exportFromKeychain(
 	if !ok {
 		return nil, &Failure{Message: "matching certificate does not contain an RSA public key"}
 	}
-	var lastDecryptErr error
+	var keyFailure *Failure
 	var fatalErr error
 	tryPassphrase := func(passphrase []byte) (*Result, bool) {
 		keys, err := blob.unlockWithPassphrase(passphrase)
 		if err != nil {
-			lastDecryptErr = err
+			keyFailure = &Failure{Message: "keychain could not be unlocked", KeychainLocked: true}
 			return nil, false
 		}
 		keyData, err := keyBlob.unwrap(keys.encryptionKey[:])
 		if err != nil {
-			lastDecryptErr = err
+			keyFailure = &Failure{Message: "cannot decrypt the private key"}
 			return nil, false
 		}
 		privateKey, err := parseRSAPrivateKey(keyData)
 		if err != nil {
-			lastDecryptErr = err
+			keyFailure = &Failure{Message: "cannot parse the RSA private key"}
 			return nil, false
 		}
 		if !rsaPublicKeysEqual(certificateKey, &privateKey.PublicKey) {
-			lastDecryptErr = E.New("private key does not match certificate")
+			keyFailure = &Failure{Message: "private key does not match the developer certificate"}
 			return nil, false
 		}
 		if err = privateKey.Validate(); err != nil {
-			lastDecryptErr = err
+			keyFailure = &Failure{Message: "RSA private key validation failed"}
 			return nil, false
 		}
 		password, err := randomPassword()
@@ -267,17 +269,9 @@ func exportFromKeychain(
 		}
 	}
 	if aclAllowsApplication(keyBlob.publicACL, "/usr/bin/security") {
-		result, err := fallbackExport(ctx, client, keychain.path, candidate.fingerprint)
-		if err == nil {
-			return result, nil
-		}
-		return nil, err
+		return fallbackExport(ctx, client, keychain.path, candidate.fingerprint)
 	}
-	message := "keychain could not be unlocked"
-	if lastDecryptErr != nil {
-		message += ": " + lastDecryptErr.Error()
-	}
-	return nil, &Failure{Message: message, KeychainLocked: true}
+	return nil, keyFailure
 }
 
 func fetchProtectedEntropy(ctx context.Context, client *sshClient, salt [keychainSaltLength]byte, password string) ([]byte, error) {
@@ -314,13 +308,10 @@ func fallbackExport(ctx context.Context, client *sshClient, keychainPath string,
 	command := "/usr/bin/security export -k " + shellQuote(keychainPath) + " -t identities -f pkcs12 -P " + shellQuote(exportPassword) + " < /dev/null"
 	output, err := client.run(ctx, command, nil, exportCommandTimeout)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, &Failure{Message: "keychain could not be unlocked", KeychainLocked: true}
+		return nil, commandError(ctx, err, "export signing identities")
 	}
 	if len(output) == 0 {
-		return nil, &Failure{Message: "keychain could not be unlocked", KeychainLocked: true}
+		return nil, &Failure{Message: "the signing identity export returned no data"}
 	}
 	certificateDER, privateKey, friendlyName, err := extractExportedIdentity(output, exportPassword, fingerprint)
 	if err != nil {
@@ -340,9 +331,6 @@ func fallbackExport(ctx context.Context, client *sshClient, keychainPath string,
 func (c *sshClient) runChecked(ctx context.Context, command string, action string) ([]byte, error) {
 	output, err := c.run(ctx, command, nil, sshCommandTimeout)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, commandError(ctx, err, action)
 	}
 	return output, nil
@@ -355,7 +343,10 @@ func commandError(ctx context.Context, err error, action string) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &Failure{Message: action + " timed out"}
 	}
-	return &Failure{Message: action + " failed: " + err.Error()}
+	if exit, ok := errors.AsType[*ssh.ExitError](err); ok && exit.ExitStatus() >= 0 {
+		return &Failure{Message: action + " failed with exit status " + strconv.Itoa(exit.ExitStatus())}
+	}
+	return &Failure{Message: action + " failed"}
 }
 
 func parseKeychainList(output []byte) []string {

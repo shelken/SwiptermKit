@@ -3,7 +3,6 @@ package macimport
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -13,7 +12,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -41,9 +39,7 @@ func dialSSH(ctx context.Context, host string, port uint16, username string, pas
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		failure := &Failure{Message: "connect to " + address + ": " + err.Error()}
-		failure.LocalNetworkDenied = errors.Is(err, unix.EHOSTUNREACH)
-		return nil, failure
+		return nil, err
 	}
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -69,14 +65,7 @@ func dialSSH(ctx context.Context, host string, port uint16, username string, pas
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		message := err.Error()
-		if strings.Contains(message, "unable to authenticate") || strings.Contains(message, "no supported methods remain") {
-			return nil, &Failure{Message: message, AuthenticationFailed: true}
-		}
-		if dialCtx.Err() != nil {
-			return nil, &Failure{Message: "SSH handshake with " + address + " timed out"}
-		}
-		return nil, &Failure{Message: message}
+		return nil, E.Cause(err, "connect to ", address)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &sshClient{client: ssh.NewClient(sshConn, channels, requests)}, nil
@@ -101,10 +90,8 @@ func (c *sshClient) run(ctx context.Context, command string, stdin io.Reader, ti
 	}
 	defer session.Close()
 	var stdout bytes.Buffer
-	var stderr bytes.Buffer
 	session.Stdin = stdin
 	session.Stdout = &stdout
-	session.Stderr = &stderr
 	if err = session.Start(command); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -132,11 +119,7 @@ func (c *sshClient) run(ctx context.Context, command string, stdin io.Reader, ti
 		if commandCtx.Err() != nil {
 			return nil, context.DeadlineExceeded
 		}
-		message := strings.TrimSpace(stderr.String())
-		if message == "" {
-			message = err.Error()
-		}
-		return nil, E.New(message)
+		return nil, err
 	}
 	return stdout.Bytes(), nil
 }

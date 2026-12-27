@@ -2,22 +2,16 @@ import Foundation
 import LibSwipterm
 
 public enum MacCertificateError: LocalizedError, Sendable {
-    case authenticationFailed
     case certificateNotFound
     case keychainLocked
-    case localNetworkDenied
     case failed(String)
 
     public var errorDescription: String? {
         switch self {
-        case .authenticationFailed:
-            "The username or password is incorrect."
         case .certificateNotFound:
             "No matching developer certificate was found."
         case .keychainLocked:
             "The keychain could not be unlocked."
-        case .localNetworkDenied:
-            "Local network access was denied."
         case let .failed(message):
             message
         }
@@ -48,17 +42,11 @@ public enum MacCertificateImport {
                 preferredSHA1Fingerprints: preferredSHA1Fingerprints
             ))
             if let failure = result?.failure {
-                if failure.authenticationFailed {
-                    throw MacCertificateError.authenticationFailed
-                }
                 if failure.certificateNotFound {
                     throw MacCertificateError.certificateNotFound
                 }
                 if failure.keychainLocked {
                     throw MacCertificateError.keychainLocked
-                }
-                if failure.localNetworkDenied {
-                    throw MacCertificateError.localNetworkDenied
                 }
                 throw MacCertificateError.failed(failure.message)
             }

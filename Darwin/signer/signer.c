@@ -61,33 +61,50 @@ static int build_chain(darwin_signer *signer, CFArrayRef certificates, char **er
     }
 }
 
-static int import_identity(darwin_signer *signer, CFDictionaryRef item, const char *team_id, char **error_message) {
-    SecIdentityRef identity = (SecIdentityRef)CFDictionaryGetValue(item, kSecImportItemIdentity);
+static int create_signer(SecIdentityRef identity, CFArrayRef certificates, const char *team_id,
+                         darwin_signer **signer_out, char **error_message) {
     SecCertificateRef leaf = nullptr;
     if (identity == nullptr || SecIdentityCopyCertificate(identity, &leaf) != errSecSuccess) {
         darwin_set_error(error_message, "the file contains no certificate with a private key");
         return EINVAL;
     }
+    darwin_signer *signer = calloc(1, sizeof(*signer));
+    if (signer == nullptr) {
+        CFRelease(leaf);
+        return ENOMEM;
+    }
+    signer->imported = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
     bool parsed = import_certificate(signer, leaf, &signer->chain[0]);
     CFRelease(leaf);
     signer->chain_count = 1;
     signer->team = parsed ? darwin_certificate_team(&signer->chain[0]) : nullptr;
+    int error;
     if (signer->team == nullptr) {
         darwin_set_error(error_message, "the certificate has no team ID");
-        return EINVAL;
-    }
-    if (strcmp(signer->team, team_id) != 0) {
+        error = EINVAL;
+    } else if (team_id != nullptr && strcmp(signer->team, team_id) != 0) {
         darwin_set_error(error_message, "the certificate belongs to team %s instead of %s", signer->team, team_id);
-        return EPERM;
-    }
-    if (SecIdentityCopyPrivateKey(identity, &signer->key) != errSecSuccess ||
-        !SecKeyIsAlgorithmSupported(signer->key, kSecKeyOperationTypeSign,
-                                    kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256)) {
+        error = EPERM;
+    } else if (SecIdentityCopyPrivateKey(identity, &signer->key) != errSecSuccess ||
+               !SecKeyIsAlgorithmSupported(signer->key, kSecKeyOperationTypeSign,
+                                           kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256)) {
         darwin_set_error(error_message, "the certificate has no usable RSA private key");
-        return EINVAL;
+        error = EINVAL;
+    } else {
+        CC_SHA256(signer->chain[0].encoding.bytes, (CC_LONG)signer->chain[0].encoding.size, signer->digest);
+        error = build_chain(signer, certificates, error_message);
     }
-    CC_SHA256(signer->chain[0].encoding.bytes, (CC_LONG)signer->chain[0].encoding.size, signer->digest);
-    return build_chain(signer, (CFArrayRef)CFDictionaryGetValue(item, kSecImportItemCertChain), error_message);
+    if (error != 0) {
+        darwin_signer_free(signer);
+        return error;
+    }
+    *signer_out = signer;
+    return 0;
+}
+
+int darwin_signer_create(SecIdentityRef identity, CFArrayRef certificate_chain, darwin_signer **signer_out,
+                         char **error_message) {
+    return create_signer(identity, certificate_chain, nullptr, signer_out, error_message);
 }
 
 static OSStatus import_items(const void *pkcs12, size_t size, const char *password, CFArrayRef *items) {
@@ -117,18 +134,15 @@ int darwin_signer_import(const void *pkcs12, size_t size, const char *password, 
         return denied ? EAUTH : EINVAL;
     }
     int error = EINVAL;
-    if (CFArrayGetCount(items) == 0) {
+    CFIndex count = CFArrayGetCount(items);
+    if (count == 0) {
         darwin_set_error(error_message, "the file contains no certificate with a private key");
     }
-    for (CFIndex i = 0; error != 0 && i < CFArrayGetCount(items); ++i) {
-        darwin_signer *signer = calloc(1, sizeof(*signer));
-        signer->imported = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
-        error = import_identity(signer, CFArrayGetValueAtIndex(items, i), team_id, error_message);
-        if (error == 0) {
-            *signer_out = signer;
-        } else {
-            darwin_signer_free(signer);
-        }
+    for (CFIndex i = 0; error != 0 && i < count; ++i) {
+        CFDictionaryRef item = CFArrayGetValueAtIndex(items, i);
+        SecIdentityRef identity = (SecIdentityRef)CFDictionaryGetValue(item, kSecImportItemIdentity);
+        CFArrayRef certificates = CFDictionaryGetValue(item, kSecImportItemCertChain);
+        error = create_signer(identity, certificates, team_id, signer_out, i + 1 == count ? error_message : nullptr);
     }
     CFRelease(items);
     return error;

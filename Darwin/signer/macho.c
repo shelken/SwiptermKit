@@ -202,6 +202,38 @@ static int hash_page_range(int fd, size_t start_page, size_t end_page, size_t co
 
 // MARK: - Load commands
 
+int darwin_macho_write_sample(int fd) {
+    const struct {
+        struct mach_header_64 header;
+        struct segment_command_64 text;
+        struct segment_command_64 linkedit;
+    } sample = {
+        .header = {.magic = MH_MAGIC_64,
+                   .cputype = CPU_TYPE_ARM64,
+                   .filetype = MH_BUNDLE,
+                   .ncmds = 2,
+                   .sizeofcmds = 2 * sizeof(struct segment_command_64)},
+        .text = {.cmd = LC_SEGMENT_64,
+                 .cmdsize = sizeof(struct segment_command_64),
+                 .segname = SEG_TEXT,
+                 .vmsize = DARWIN_PAGE_SIZE,
+                 .filesize = DARWIN_PAGE_SIZE,
+                 .maxprot = VM_PROT_READ,
+                 .initprot = VM_PROT_READ},
+        .linkedit = {.cmd = LC_SEGMENT_64,
+                     .cmdsize = sizeof(struct segment_command_64),
+                     .segname = SEG_LINKEDIT,
+                     .vmaddr = DARWIN_PAGE_SIZE,
+                     .fileoff = DARWIN_PAGE_SIZE,
+                     .maxprot = VM_PROT_READ,
+                     .initprot = VM_PROT_READ},
+    };
+    if (ftruncate(fd, DARWIN_PAGE_SIZE) != 0) {
+        return errno;
+    }
+    return write_exactly(fd, &sample, sizeof(sample), 0);
+}
+
 static bool scan_segment(macho_file *file, struct segment_command_64 *segment) {
     if (segment->cmdsize < sizeof(*segment) ||
         segment->nsects > (segment->cmdsize - sizeof(*segment)) / sizeof(struct section_64) ||

@@ -1,5 +1,6 @@
 import Foundation
 import LibSwiptermDarwin
+import Security
 import SwiptermSupport
 
 /// The app extensions that run the processes of a container.
@@ -63,17 +64,34 @@ public final class DarwinSigner: @unchecked Sendable {
     private let signer: OpaquePointer
     private let cache: OpaquePointer
 
+    public convenience init(
+        identity: SecIdentity, certificateChain: [SecCertificate] = [], directory: URL, capacity: UInt64
+    ) throws {
+        try self.init(directory: directory, capacity: capacity) { signer, message in
+            darwin_signer_create(identity, certificateChain as CFArray, &signer, &message)
+        }
+    }
+
     /// Imports the certificate of the team and its private key, and keeps at most about `capacity` bytes of signed
     /// copies in `directory`, which no other signer may use at the same time.
-    public init(
+    public convenience init(
         pkcs12: Data, password: String, teamIdentifier: String, directory: URL, capacity: UInt64
+    ) throws {
+        try self.init(directory: directory, capacity: capacity) { signer, message in
+            pkcs12.withUnsafeBytes {
+                darwin_signer_import($0.baseAddress, $0.count, password, teamIdentifier, &signer, &message)
+            }
+        }
+    }
+
+    private init(
+        directory: URL, capacity: UInt64,
+        create: (inout OpaquePointer?, inout UnsafeMutablePointer<CChar>?) -> Int32
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var signer: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
-        try checkDarwin(pkcs12.withUnsafeBytes {
-            darwin_signer_import($0.baseAddress, $0.count, password, teamIdentifier, &signer, &message)
-        }, message: message)
+        try checkDarwin(create(&signer, &message), message: message)
         var cache: OpaquePointer?
         let code = darwin_signed_cache_create(directory.path, capacity, signer, &cache, &message)
         guard let signer, let cache else {
@@ -88,6 +106,11 @@ public final class DarwinSigner: @unchecked Sendable {
     deinit {
         darwin_signed_cache_destroy(cache)
         darwin_signer_free(signer)
+    }
+
+    public func validate() throws {
+        var message: UnsafeMutablePointer<CChar>?
+        try checkDarwin(darwin_signed_cache_validate(cache, &message), message: message)
     }
 
     fileprivate func sign(

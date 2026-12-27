@@ -372,6 +372,10 @@ static void fd_lru_remove(darwin_signed_cache *cache, const uint8_t digest[CC_SH
 
 // MARK: - Signed copies
 
+static void staging_name(char name[NAME_MAX]) {
+    snprintf(name, NAME_MAX, "%s%08x%08x", staging_prefix, arc4random(), arc4random());
+}
+
 static void copy_name(const darwin_signed_cache *cache, const source_slice *source, char name[NAME_MAX]) {
     char content[HASH_TEXT_SIZE];
     format_hash(source->digest, content);
@@ -467,35 +471,29 @@ static int stage_slice(const darwin_signed_cache *cache, const source_slice *sou
     return source_buffer != nullptr ? write_buffer(*fd, source_buffer, source->size) : copy_slice(source, *fd);
 }
 
-static int finish_copy(const darwin_signed_cache *cache, const char *staging, const char *name, int *fd_out,
-                       uint64_t *size_out, char **error_message) {
-    int fd = openat(cache->directory, staging, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return darwin_error(error_message, "open", "the signed copy", errno);
-    }
-    int error = darwin_macho_register(fd, error_message);
-    struct stat status;
-    if (error == 0 && fstat(fd, &status) != 0) {
-        error = darwin_error(error_message, "stat", "the signed copy", errno);
-    }
-    if (error == 0 && renameat(cache->directory, staging, cache->directory, name) != 0) {
-        error = darwin_error(error_message, "rename", "the signed copy", errno);
-    }
+static int sign_staged(const darwin_signed_cache *cache, const char *staging, int *fd, const char *identifier,
+                       const uint8_t *page_hashes, size_t page_count, char **error_message) {
+    int error = darwin_macho_sign(*fd, cache->signer, identifier, page_hashes, page_count, error_message);
     if (error != 0) {
-        close(fd);
         return error;
     }
-    *fd_out = fd;
-    *size_out = (uint64_t)status.st_size;
-    return 0;
+    if (fchmod(*fd, S_IRUSR) != 0) {
+        return darwin_error(error_message, "write", "the signed copy", errno);
+    }
+    close(*fd);
+    *fd = openat(cache->directory, staging, O_RDONLY | O_CLOEXEC);
+    if (*fd < 0) {
+        return darwin_error(error_message, "open", "the signed copy", errno);
+    }
+    return darwin_macho_register(*fd, error_message);
 }
 
 // Returns EAGAIN when the source changed since its content was hashed.
 static int make_copy(const darwin_signed_cache *cache, const source_slice *source, const uint8_t *source_buffer,
                      const uint8_t *page_hashes, size_t page_count, const char *name, int *fd_out, uint64_t *size_out,
                      char **error_message) {
-    char staging[sizeof(staging_prefix) + 16], identifier[HASH_TEXT_SIZE];
-    snprintf(staging, sizeof(staging), "%s%08x%08x", staging_prefix, arc4random(), arc4random());
+    char staging[NAME_MAX], identifier[HASH_TEXT_SIZE];
+    staging_name(staging);
     format_hash(source->digest, identifier);
     int fd = -1;
     int error =
@@ -504,21 +502,45 @@ static int make_copy(const darwin_signed_cache *cache, const source_slice *sourc
         error = EAGAIN;
     }
     if (error == 0) {
-        error = darwin_macho_sign(fd, cache->signer, identifier, page_hashes, page_count, error_message);
+        error = sign_staged(cache, staging, &fd, identifier, page_hashes, page_count, error_message);
     }
-    if (error == 0 && fchmod(fd, S_IRUSR) != 0) {
-        error = darwin_error(error_message, "write", "the signed copy", errno);
+    struct stat status;
+    if (error == 0 && fstat(fd, &status) != 0) {
+        error = darwin_error(error_message, "stat", "the signed copy", errno);
+    }
+    if (error == 0 && renameat(cache->directory, staging, cache->directory, name) != 0) {
+        error = darwin_error(error_message, "rename", "the signed copy", errno);
+    }
+    if (error != 0) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        unlinkat(cache->directory, staging, 0);
+        return error;
+    }
+    *fd_out = fd;
+    *size_out = (uint64_t)status.st_size;
+    return 0;
+}
+
+int darwin_signed_cache_validate(const darwin_signed_cache *cache, char **error_message) {
+    char staging[NAME_MAX];
+    staging_name(staging);
+    int fd = openat(cache->directory, staging, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return darwin_error(error_message, "create", "the validation file", errno);
+    }
+    int error = darwin_macho_write_sample(fd);
+    if (error == 0) {
+        error = sign_staged(cache, staging, &fd, staging, nullptr, 0, error_message);
     }
     if (fd >= 0) {
         close(fd);
     }
-    if (error == 0) {
-        error = finish_copy(cache, staging, name, fd_out, size_out, error_message);
+    if (unlinkat(cache->directory, staging, 0) != 0 && error == 0) {
+        return darwin_error(error_message, "remove", "the validation file", errno);
     }
-    if (error != 0) {
-        unlinkat(cache->directory, staging, 0);
-    }
-    return error;
+    return darwin_error(error_message, "sign", "the validation file", error);
 }
 
 // MARK: - Eviction

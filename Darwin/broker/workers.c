@@ -416,8 +416,7 @@ static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size
         memcpy(&launch, data, sizeof(launch));
         size_t fds_size = 0, total = 0;
         if (__builtin_mul_overflow((size_t)launch.state.fd_count, sizeof(launch_fd), &fds_size) ||
-            __builtin_add_overflow(offsetof(launch_program, fds), fds_size, &total) ||
-            (total != size && !(launch.state.fd_count == 0 && size == sizeof(launch_program)))) {
+            __builtin_add_overflow(sizeof(launch), fds_size, &total) || total != size) {
             return 0;
         }
         if (launch.state.slot < UINT32_MAX) {
@@ -425,7 +424,7 @@ static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size
         }
         strlcpy(name_out, launch.state.name, DARWIN_PROCESS_NAME_SIZE);
         *jit_out = launch.jit;
-        fds = (const launch_fd *)((const uint8_t *)data + offsetof(launch_program, fds));
+        fds = (const launch_fd *)((const uint8_t *)data + sizeof(launch));
         fd_count = launch.state.fd_count;
     }
     uint64_t mask = 0;

@@ -231,8 +231,8 @@ void worker_terminate(int signal) {
 }
 
 static int move_process(const launch_program *launch, const launch_fd *fds, const payload_ports *ports) {
-    size_t size = offsetof(launch_program, fds) + launch->state.fd_count * sizeof(*fds);
-    launch_program *data = malloc(MAX(size, sizeof(*data)));
+    size_t size = sizeof(*launch) + launch->state.fd_count * sizeof(*fds);
+    launch_program *data = malloc(size);
     *data = *launch;
     if (launch->state.fd_count) {
         memcpy(data->fds, fds, launch->state.fd_count * sizeof(*fds));

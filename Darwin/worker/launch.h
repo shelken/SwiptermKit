@@ -40,8 +40,10 @@ typedef struct {
     bool set_session;
     bool suspended;
     pid_t group;
-    launch_fd fds[];
+    alignas(launch_state) launch_fd fds[];
 } launch_program;
+
+static_assert(offsetof(launch_program, fds) == sizeof(launch_program));
 
 enum : uint32_t {
     LAUNCH_FORK_MAGIC = 0x46524B31,

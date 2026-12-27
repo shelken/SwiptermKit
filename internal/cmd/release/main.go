@@ -18,7 +18,6 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
-	"github.com/swipt-automation/SwiptermKit/internal/artifact"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
@@ -30,7 +29,7 @@ var frameworkNames = []string{"CLibSwipterm", "LibSwiptermKernel", "LibSwiptermD
 
 var (
 	versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
-	errUsage       = E.New("usage: release resolve [VERSION] | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG] [-output FILE]")
+	errUsage       = E.New("usage: release resolve [VERSION] | release upload GUEST_TAG [BINARY_TAG] | release publish VERSION BINARY_TAG | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG] [-output FILE]")
 )
 
 type version [3]int64
@@ -63,6 +62,10 @@ func main() {
 	switch os.Args[1] {
 	case "resolve":
 		err = resolve(os.Args[2:])
+	case "upload":
+		err = upload(os.Args[2:])
+	case "publish":
+		err = publish(os.Args[2:])
 	case "manifest":
 		err = manifest(os.Args[2:])
 	default:
@@ -94,14 +97,18 @@ func resolve(arguments []string) error {
 	}
 	var result strings.Builder
 	result.WriteString(F.ToString("VERSION=", nextVersion, "\n"))
-	for _, item := range []artifact.Artifact{artifact.Guest, artifact.Binary} {
+	for _, item := range []artifactRelease{guestRelease, binaryRelease} {
 		tag, err := item.Tag()
+		if err != nil {
+			return err
+		}
+		current, err := getRelease(tag)
 		if err != nil {
 			return err
 		}
 		result.WriteString(F.ToString(
 			strings.ToUpper(item.Name), "_TAG=", tag, "\n",
-			strings.ToUpper(item.Name), "_EXISTS=", exec.Command("gh", "release", "view", tag, "--json", "tagName").Run() == nil, "\n",
+			strings.ToUpper(item.Name), "_EXISTS=", current.complete(item.files), "\n",
 		))
 	}
 	_, err = os.Stdout.WriteString(result.String())
@@ -118,6 +125,31 @@ func resolveVersion(requested string, tags []string, now time.Time) (version, er
 		latest = slices.MaxFunc(versions, func(left version, right version) int {
 			return slices.Compare(left[:], right[:])
 		})
+		resume := requested == latest.String()
+		if requested == "" {
+			current, err := getRelease(latest.String())
+			if err != nil {
+				return version{}, err
+			}
+			resume = current == nil || current.IsDraft
+		}
+		if resume {
+			err := tool.Run(exec.Command("git", "fetch", "--no-tags", "origin", "refs/tags/"+latest.String()))
+			if err != nil {
+				return version{}, err
+			}
+			parent, err := tool.Output(exec.Command("git", "show", "-s", "--format=%P", "FETCH_HEAD"))
+			if err != nil {
+				return version{}, err
+			}
+			commit, err := tool.Output(exec.Command("git", "rev-parse", "HEAD"))
+			if err != nil {
+				return version{}, err
+			}
+			if parent == commit {
+				return latest, nil
+			}
+		}
 	}
 	var next version
 	if requested != "" {
@@ -163,6 +195,24 @@ func manifest(arguments []string) error {
 	if flags.NArg() != 0 || (*repository == "") != (*binaryTag == "") {
 		return errUsage
 	}
+	return writeManifest(*repository, *binaryTag, *output, nil)
+}
+
+func checksum(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	_, err = io.Copy(hash, file)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func writeManifest(repository string, binaryTag string, output string, checksums map[string]string) error {
 	content, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return err
@@ -175,23 +225,21 @@ func manifest(arguments []string) error {
 			return E.New(manifestPath, " must declare the ", frameworkName, " binary target by exactly one path or url and checksum")
 		}
 		replacement := `${1}path: "` + frameworkPath + `"`
-		if *repository != "" {
-			archive, err := os.Open("build/" + frameworkName + ".xcframework.zip")
-			if err != nil {
-				return err
-			}
-			hash := sha256.New()
-			_, err = io.Copy(hash, archive)
-			archive.Close()
-			if err != nil {
-				return err
+		if repository != "" {
+			name := frameworkName + ".xcframework.zip"
+			digest := checksums[name]
+			if checksums == nil {
+				digest, err = checksum("build/" + name)
+				if err != nil {
+					return err
+				}
 			}
 			replacement = F.ToString(
-				`${1}url: "https://github.com/`, *repository, "/releases/download/", *binaryTag, "/", frameworkName, `.xcframework.zip",`, "\n",
-				`${1}checksum: "`, hex.EncodeToString(hash.Sum(nil)), `"`,
+				`${1}url: "https://github.com/`, repository, "/releases/download/", binaryTag, "/", frameworkName, `.xcframework.zip",`, "\n",
+				`${1}checksum: "`, digest, `"`,
 			)
 		}
 		content = location.ReplaceAll(content, []byte(replacement))
 	}
-	return os.WriteFile(*output, content, 0o644)
+	return os.WriteFile(output, content, 0o644)
 }

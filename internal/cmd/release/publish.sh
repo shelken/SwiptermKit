@@ -7,17 +7,81 @@ if [[ -n $(git status --porcelain) ]]; then
 fi
 
 commit=$(git rev-parse HEAD)
-short=$(git rev-parse --short HEAD)
-mkdir -p build
-stage=$(mktemp -d "$PWD/build/release.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
+stage="$PWD/build/release"
+tool="$stage/release"
+plan="$stage/plan"
+bindings=Frameworks/Sources/LibSwipterm/Bindings.swift
 
-if [[ -z ${GUEST_TAG:-} ]]; then
-  make --no-print-directory resolve_release > "$stage/release.env"
-  source "$stage/release.env"
+if [[ -f $plan ]]; then
+  read -r prepared version guest binary < "$plan"
 fi
 
-if [[ ${GUEST_EXISTS:-false} == false ]]; then
+if [[ $1 == release_upload ]]; then
+  if [[ ! -f $plan ]]; then
+    echo "Run make release_build before uploading" >&2
+    exit 1
+  fi
+  if [[ $prepared != "$commit" || (-n ${VERSION:-} && $VERSION != "$version") ]]; then
+    echo "Prepared SwiptermKit $version is for $prepared. Run make release_build for this release" >&2
+    exit 1
+  fi
+  ref="refs/tags/$version"
+  remote=$(git ls-remote --refs origin "$ref")
+  if [[ -n $remote ]]; then
+    git fetch --no-tags origin "$ref:$ref"
+  fi
+  existing_tree=
+  if git show-ref --verify --quiet "$ref"; then
+    if [[ $(git show -s --format=%P "$ref") != "$commit" ]]; then
+      echo "$version already tags a different package" >&2
+      exit 1
+    fi
+    existing_tree=$(git rev-parse "$ref^{tree}")
+  fi
+
+  "$tool" upload "$guest" "$binary"
+  index=$(mktemp -d "$stage/index.XXXXXX")
+  trap 'rm -rf "$index"' EXIT
+  export GIT_INDEX_FILE="$index/index"
+  git read-tree "$commit"
+  # SwiftPM clones the submodules of a package along with it.
+  git config --file .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2 | xargs git rm --quiet --cached .gitmodules
+  git --work-tree="$stage" add --force Package.swift "$bindings"
+  git diff --cached -- Package.swift
+  tree=$(git write-tree)
+
+  if [[ -z $existing_tree ]]; then
+    package=$(git commit-tree "$tree" -p "$commit" -m "Release SwiptermKit $version")
+    git tag "$version" "$package"
+  elif [[ $existing_tree != "$tree" ]]; then
+    echo "$version already tags a different package" >&2
+    exit 1
+  fi
+  if [[ -z $remote ]]; then
+    git push origin "$ref"
+  fi
+  "$tool" publish "$version" "$binary"
+  touch "$stage/published"
+  exit 0
+fi
+
+if [[ $1 == release_build && -f $plan && ! -f $stage/published && $prepared == "$commit" && ${VERSION:-$version} == "$version" ]]; then
+  echo "Resuming SwiptermKit $version ($binary)"
+  exit 0
+fi
+
+mkdir -p "$stage"
+go build -o "$tool" ./internal/cmd/release
+work=$(mktemp -d "$stage/build.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+if [[ $1 == release_build || -z ${GUEST_TAG:-} ]]; then
+  resolved=$("$tool" resolve "${VERSION:-}")
+  while IFS= read -r setting; do
+    declare "$setting"
+  done <<< "$resolved"
+fi
+
+if [[ ${GUEST_EXISTS:-false} == false && ! -d $stage/$GUEST_TAG ]]; then
   if [[ $(uname -s)-$(uname -m) == Linux-aarch64 ]]; then
     go run ./internal/cmd/build_guest
   else
@@ -30,43 +94,30 @@ if [[ ${GUEST_EXISTS:-false} == false ]]; then
         ./build/build_guest
       '
   fi
-  gh release create "$GUEST_TAG" build/initramfs.cpio.gz --target "$commit" \
-    --title "$GUEST_TAG" --notes "initramfs $short" --prerelease
+  mkdir "$work/guest"
+  cp build/initramfs.cpio.gz "$work/guest"
+  mv "$work/guest" "$stage/$GUEST_TAG"
 fi
 
 if [[ $1 == release_guest ]]; then
+  "$tool" upload "$GUEST_TAG"
   exit 0
 fi
 
-sources=Frameworks/Sources/LibSwipterm
-bindings=$sources/Bindings.swift
-mkdir -p "$stage/$sources"
-if [[ $BINARY_EXISTS == true ]]; then
-  gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build --clobber
-  gh release download "$BINARY_TAG" --pattern Bindings.swift --dir "$stage/$sources"
-else
+if [[ $BINARY_EXISTS == false && ! -d $stage/$BINARY_TAG ]]; then
   if [[ $GUEST_EXISTS == true ]]; then
     gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build --clobber
+  else
+    cp "$stage/$GUEST_TAG/initramfs.cpio.gz" build/
   fi
   go run ./internal/cmd/build_libswipterm -archive
-  gh release create "$BINARY_TAG" "$bindings" build/CLibSwipterm.xcframework.zip \
-    build/LibSwiptermKernel.xcframework.zip build/LibSwiptermDarwin.xcframework.zip \
-    build/LibSwiptermDarwinWorker.xcframework.zip --target "$commit" \
-    --title "$BINARY_TAG" --notes "LibSwipterm $short" --prerelease
-  cp "$bindings" "$stage/$bindings"
+  mkdir "$work/binary"
+  cp "$bindings" build/CLibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
+    build/LibSwiptermDarwin.xcframework.zip build/LibSwiptermDarwinWorker.xcframework.zip "$work/binary"
+  mv "$work/binary" "$stage/$BINARY_TAG"
 fi
 
-repository=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
-go run ./internal/cmd/release manifest -repository "$repository" -binary-tag "$BINARY_TAG" -output "$stage/Package.swift"
-
-export GIT_INDEX_FILE="$stage/index"
-git read-tree "$commit"
-# SwiftPM clones the submodules of a package along with it.
-git config --file .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2 | xargs git rm --quiet --cached .gitmodules
-git --work-tree="$stage" add --force Package.swift "$bindings"
-git diff --cached -- Package.swift
-tree=$(git write-tree)
-package=$(git commit-tree "$tree" -p "$commit" -m "Release SwiptermKit $VERSION")
-git tag "$VERSION" "$package"
-git push origin "refs/tags/$VERSION"
-gh release create "$VERSION" --verify-tag --title "$VERSION" --notes "SwiptermKit $VERSION ($BINARY_TAG)"
+echo "$commit $VERSION $GUEST_TAG $BINARY_TAG" > "$work/plan"
+rm -f "$stage/published"
+mv "$work/plan" "$plan"
+echo "Prepared SwiptermKit $VERSION ($BINARY_TAG)"

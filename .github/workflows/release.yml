@@ -24,7 +24,6 @@ jobs:
     timeout-minutes: 60
     outputs:
       version: ${{ steps.resolve.outputs.VERSION }}
-      guest_tag: ${{ steps.resolve.outputs.GUEST_TAG }}
       binary_tag: ${{ steps.resolve.outputs.BINARY_TAG }}
       binary_exists: ${{ steps.resolve.outputs.BINARY_EXISTS }}
     steps:
@@ -64,10 +63,10 @@ jobs:
           done
 
       - name: Publish Guest
-        if: steps.resolve.outputs.GUEST_EXISTS != 'true'
         run: make release_guest
         env:
           GUEST_TAG: ${{ steps.resolve.outputs.GUEST_TAG }}
+          GUEST_EXISTS: ${{ steps.resolve.outputs.GUEST_EXISTS }}
 
   release:
     needs: guest
@@ -111,14 +110,14 @@ jobs:
           key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.guest.outputs.binary_tag }}
           restore-keys: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
 
-      - name: Publish
-        run: make release
+      - name: Build Release
+        run: make release_build
         env:
           VERSION: ${{ needs.guest.outputs.version }}
-          GUEST_TAG: ${{ needs.guest.outputs.guest_tag }}
-          GUEST_EXISTS: "true"
-          BINARY_TAG: ${{ needs.guest.outputs.binary_tag }}
-          BINARY_EXISTS: ${{ needs.guest.outputs.binary_exists }}
+
+      - name: Upload Release
+        run: make release_upload
+        env:
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]

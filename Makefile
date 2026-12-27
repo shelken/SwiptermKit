@@ -1,7 +1,13 @@
-.PHONY: all clean fmt lint
+.PHONY: all resolve_release release_guest release clean fmt lint
 
 all:
 	go run ./internal/cmd/build_libswipterm
+
+resolve_release:
+	@go run ./internal/cmd/release resolve "$$VERSION"
+
+release_guest release:
+	bash internal/cmd/release/publish.sh $@
 
 clean:
 	rm -rf build Frameworks Guest/build

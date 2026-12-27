@@ -140,21 +140,8 @@ func (h *fileHasher) sum(path string) (string, error) {
 }
 
 func main() {
-	fetch := flag.Bool("fetch", false, "download the native build inputs and exit")
 	archive := flag.Bool("archive", false, "write the release archives of the frameworks")
 	flag.Parse()
-	if *fetch {
-		var inputs errgroup.Group
-		inputs.Go(nativeKernel.fetch)
-		inputs.Go(fetchGuest)
-		inputs.Go(func() error {
-			return submodule.Checkout("VMM/deps/zstd", "VMM/deps/xz")
-		})
-		if err := inputs.Wait(); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
 	var buildGroup errgroup.Group
 	buildGroup.Go(func() error {
 		err := prepareInputs()

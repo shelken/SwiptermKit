@@ -30,7 +30,7 @@ var frameworkNames = []string{"CLibSwipterm", "LibSwiptermKernel", "LibSwiptermD
 
 var (
 	versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
-	errUsage       = E.New("usage: release resolve [VERSION] | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG]")
+	errUsage       = E.New("usage: release resolve [VERSION] | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG] [-output FILE]")
 )
 
 type version [3]int64
@@ -93,28 +93,19 @@ func resolve(arguments []string) error {
 		return err
 	}
 	var result strings.Builder
-	result.WriteString(F.ToString("version=", nextVersion, "\n"))
+	result.WriteString(F.ToString("VERSION=", nextVersion, "\n"))
 	for _, item := range []artifact.Artifact{artifact.Guest, artifact.Binary} {
 		tag, err := item.Tag()
 		if err != nil {
 			return err
 		}
 		result.WriteString(F.ToString(
-			item.Name, "-tag=", tag, "\n",
-			item.Name, "-exists=", exec.Command("gh", "release", "view", tag, "--json", "tagName").Run() == nil, "\n",
+			strings.ToUpper(item.Name), "_TAG=", tag, "\n",
+			strings.ToUpper(item.Name), "_EXISTS=", exec.Command("gh", "release", "view", tag, "--json", "tagName").Run() == nil, "\n",
 		))
 	}
-	path := os.Getenv("GITHUB_OUTPUT")
-	if path == "" {
-		_, err = os.Stdout.WriteString(result.String())
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = file.WriteString(result.String())
-	return E.Errors(err, file.Close())
+	_, err = os.Stdout.WriteString(result.String())
+	return err
 }
 
 func resolveVersion(requested string, tags []string, now time.Time) (version, error) {
@@ -164,6 +155,7 @@ func manifest(arguments []string) error {
 	flags := flag.NewFlagSet("manifest", flag.ContinueOnError)
 	repository := flags.String("repository", "", "GitHub repository that publishes the binaries")
 	binaryTag := flags.String("binary-tag", "", "release tag of the binary frameworks")
+	output := flags.String("output", manifestPath, "destination for the generated manifest")
 	err := flags.Parse(arguments)
 	if err != nil {
 		return err
@@ -201,5 +193,5 @@ func manifest(arguments []string) error {
 		}
 		content = location.ReplaceAll(content, []byte(replacement))
 	}
-	return os.WriteFile(manifestPath, content, 0o644)
+	return os.WriteFile(*output, content, 0o644)
 }

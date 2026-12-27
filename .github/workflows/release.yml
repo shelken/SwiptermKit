@@ -1,8 +1,6 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -21,14 +19,14 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
-  resolve:
+  guest:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      guest-tag: ${{ steps.resolve.outputs.guest-tag }}
-      guest-exists: ${{ steps.resolve.outputs.guest-exists }}
-      binary-tag: ${{ steps.resolve.outputs.binary-tag }}
-      binary-exists: ${{ steps.resolve.outputs.binary-exists }}
+      version: ${{ steps.resolve.outputs.VERSION }}
+      guest_tag: ${{ steps.resolve.outputs.GUEST_TAG }}
+      binary_tag: ${{ steps.resolve.outputs.BINARY_TAG }}
+      binary_exists: ${{ steps.resolve.outputs.BINARY_EXISTS }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -40,62 +38,41 @@ jobs:
 
       - name: Resolve Release
         id: resolve
-        run: go run ./internal/cmd/release resolve "$VERSION"
+        run: make resolve_release >> "$GITHUB_OUTPUT"
         env:
           VERSION: ${{ inputs.version }}
 
-  guest:
-    needs: resolve
-    if: needs.resolve.outputs.guest-exists != 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
       - name: Cache Guest Dependencies
+        if: steps.resolve.outputs.GUEST_EXISTS != 'true'
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/swipterm-guest
-            build/e2fsprogs
+            Guest/build/e2fsprogs
           key: guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/cmd/build_guest/build.go') }}
-          restore-keys: |
-            guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-
+          restore-keys: guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Dependencies
+        if: steps.resolve.outputs.GUEST_EXISTS != 'true'
         run: |
-          if ! command -v gcc clang make xz >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends gcc clang make xz-utils
-          fi
-
-      - name: Build Guest
-        run: go run ./internal/cmd/build_guest
+          for tool in gcc clang make xz; do
+            if ! command -v "$tool" >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends gcc libc6-dev clang make xz-utils
+              break
+            fi
+          done
 
       - name: Publish Guest
-        run: |
-          gh release create "$GUEST_TAG" build/initramfs.cpio.gz --target "$GITHUB_SHA" \
-            --title "$GUEST_TAG" --notes "initramfs $(git rev-parse --short HEAD)" --prerelease
+        if: steps.resolve.outputs.GUEST_EXISTS != 'true'
+        run: make release_guest
         env:
-          GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
+          GUEST_TAG: ${{ steps.resolve.outputs.GUEST_TAG }}
 
   release:
-    needs:
-      - resolve
-      - guest
-    if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') }}
-    runs-on: ubuntu-24.04-arm
+    needs: guest
+    runs-on: macos-latest
     timeout-minutes: 90
-    env:
-      XCODE_SHA256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
-      GOCACHE: ${{ github.workspace }}/build/go-cache
-      GOMODCACHE: ${{ github.workspace }}/build/modules
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -105,74 +82,44 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Select Xcode
+        if: needs.guest.outputs.binary_exists != 'true'
+        id: xcode
+        run: |
+          XCODE=$(
+            for app in /Applications/Xcode*.app; do
+              [ -L "$app" ] && continue
+              [[ "$(plutil -extract licenseType raw "$app/Contents/Resources/LicenseInfo.plist")" == *Beta* ]] && continue
+              printf '%s\t%s\n' "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/version.plist")" "$app"
+            done | sort -V | tail -1 | cut -f 2
+          )
+          if [ -z "$XCODE" ]; then
+            echo "no stable Xcode found" >&2
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          echo "build=$(plutil -extract ProductBuildVersion raw "$XCODE/Contents/version.plist")" >> "$GITHUB_OUTPUT"
+
       - name: Cache Native Build
-        if: needs.resolve.outputs.binary-exists != 'true'
+        if: needs.guest.outputs.binary_exists != 'true'
         uses: actions/cache@v4
         with:
           path: |
             build/macosx
             build/iphoneos
             build/iphonesimulator
-          key: libswipterm-${{ env.XCODE_SHA256 }}-${{ needs.resolve.outputs.binary-tag }}
-          restore-keys: libswipterm-${{ env.XCODE_SHA256 }}-
-
-      - name: Prepare build inputs
-        if: needs.resolve.outputs.binary-exists != 'true'
-        run: |
-          mkdir -p build
-          curl -fsSL --retry 3 "https://go.dev/dl/$(go env GOVERSION).darwin-arm64.tar.gz" | tar -xz -C build
-          go mod download
-          go run ./internal/cmd/build_libswipterm -fetch
-          XDG_CACHE_HOME="$PWD/build" PYTHONPATH=Tools/gen_a64 python3 -c 'import generate; generate.ensure_aarchmrs()'
-
-      - name: Build Binary
-        if: needs.resolve.outputs.binary-exists != 'true'
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@9330dd25b2eff6801d138036dacbc00ae6a6e3cd
-        with:
-          toolchain-sha256: ${{ env.XCODE_SHA256 }}
-          toolchain-extras-asset: ''
-          enable-network: 'false'
-          timeout: '4200'
-          command: |
-            set -e
-            export PATH="$PWD/build/go/bin:$PATH"
-            export GOCACHE="$PWD/build/go-cache" GOMODCACHE="$PWD/build/modules"
-            ln -s "$PWD/build/swipterm-aarchmrs" "$HOME/Library/Caches/swipterm-aarchmrs"
-            go run ./internal/cmd/build_libswipterm -archive
-
-      - name: Download Binary
-        if: needs.resolve.outputs.binary-exists == 'true'
-        run: |
-          gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build
-          gh release download "$BINARY_TAG" --pattern Bindings.swift --dir Frameworks/Sources/LibSwipterm
-        env:
-          BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
-
-      - name: Publish Binary
-        if: needs.resolve.outputs.binary-exists != 'true'
-        run: |
-          gh release create "$BINARY_TAG" Frameworks/Sources/LibSwipterm/Bindings.swift build/CLibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
-            build/LibSwiptermDarwin.xcframework.zip build/LibSwiptermDarwinWorker.xcframework.zip \
-            --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
-        env:
-          BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
+          key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.guest.outputs.binary_tag }}
+          restore-keys: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
 
       - name: Publish
-        run: |
-          go run ./internal/cmd/release manifest -repository "$GITHUB_REPOSITORY" -binary-tag "$BINARY_TAG"
-          git diff Package.swift
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout --detach
-          # SwiftPM clones the submodules of a package along with it.
-          git config --file .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2 | xargs git rm --quiet --cached .gitmodules
-          git add Package.swift
-          git add --force Frameworks/Sources/LibSwipterm/Bindings.swift
-          git commit -m "release: $VERSION"
-          git push origin "HEAD:refs/tags/$VERSION"
-          gh release create "$VERSION" \
-            --verify-tag --title "$VERSION" \
-            --notes "SwiptermKit $VERSION ($BINARY_TAG)"
+        run: make release
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
+          VERSION: ${{ needs.guest.outputs.version }}
+          GUEST_TAG: ${{ needs.guest.outputs.guest_tag }}
+          GUEST_EXISTS: "true"
+          BINARY_TAG: ${{ needs.guest.outputs.binary_tag }}
+          BINARY_EXISTS: ${{ needs.guest.outputs.binary_exists }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: github-actions[bot]@users.noreply.github.com

@@ -140,8 +140,21 @@ func (h *fileHasher) sum(path string) (string, error) {
 }
 
 func main() {
+	fetch := flag.Bool("fetch", false, "download the native build inputs and exit")
 	archive := flag.Bool("archive", false, "write the release archives of the frameworks")
 	flag.Parse()
+	if *fetch {
+		var inputs errgroup.Group
+		inputs.Go(nativeKernel.fetch)
+		inputs.Go(fetchGuest)
+		inputs.Go(func() error {
+			return submodule.Checkout("VMM/deps/zstd", "VMM/deps/xz")
+		})
+		if err := inputs.Wait(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	var buildGroup errgroup.Group
 	buildGroup.Go(func() error {
 		err := prepareInputs()
@@ -179,34 +192,29 @@ func main() {
 	}
 }
 
+func fetchGuest() error {
+	const name = "initramfs.cpio.gz"
+	path := filepath.Join(buildPath, name)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	tag, err := artifact.Guest.Tag()
+	if err != nil {
+		return err
+	}
+	err = tool.Run(exec.Command("gh", "release", "download", tag, "--pattern", name, "--dir", buildPath))
+	if err != nil {
+		return E.Cause(err, "missing ", path, " and download ", tag, " failed")
+	}
+	return nil
+}
+
 func prepareInputs() error {
 	var group errgroup.Group
 	group.Go(func() error {
 		return tool.Run(exec.Command("python3", "Tools/gen_a64/generate.py"))
 	})
-	for _, input := range []struct {
-		artifact  artifact.Artifact
-		name      string
-		directory string
-	}{
-		{artifact.Guest, "initramfs.cpio.gz", buildPath},
-	} {
-		group.Go(func() error {
-			path := filepath.Join(input.directory, input.name)
-			if _, err := os.Stat(path); err == nil {
-				return nil
-			}
-			tag, err := input.artifact.Tag()
-			if err != nil {
-				return err
-			}
-			err = tool.Run(exec.Command("gh", "release", "download", tag, "--pattern", input.name, "--dir", input.directory))
-			if err != nil {
-				return E.Cause(err, "missing ", path, " and download ", tag, " failed")
-			}
-			return nil
-		})
-	}
+	group.Go(fetchGuest)
 	err := group.Wait()
 	if err != nil {
 		return err

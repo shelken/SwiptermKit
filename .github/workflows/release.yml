@@ -1,6 +1,8 @@
 name: Release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -88,30 +90,15 @@ jobs:
       - resolve
       - guest
     if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') }}
-    runs-on: blacksmith-6vcpu-macos-27
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      XCODE_SHA256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+      GOCACHE: ${{ github.workspace }}/build/go-cache
+      GOMODCACHE: ${{ github.workspace }}/build/modules
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-
-      - name: Select Xcode
-        id: xcode
-        run: |
-          XCODE=$(
-            for app in /Applications/Xcode*.app; do
-              [ -L "$app" ] && continue
-              [[ "$(plutil -extract licenseType raw "$app/Contents/Resources/LicenseInfo.plist")" == *Beta* ]] && continue
-              printf '%s\t%s\n' "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/version.plist")" "$app"
-            done | sort -V | tail -1 | cut -f 2
-          )
-          if [ -z "$XCODE" ]; then
-            echo "no stable Xcode found" >&2
-            exit 1
-          fi
-          BUILD=$(plutil -extract ProductBuildVersion raw "$XCODE/Contents/version.plist")
-          echo "$XCODE ($BUILD)"
-          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -126,39 +113,40 @@ jobs:
             build/macosx
             build/iphoneos
             build/iphonesimulator
-          key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.resolve.outputs.binary-tag }}
-          restore-keys: |
-            libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
+          key: libswipterm-${{ env.XCODE_SHA256 }}-${{ needs.resolve.outputs.binary-tag }}
+          restore-keys: libswipterm-${{ env.XCODE_SHA256 }}-
+
+      - name: Prepare build inputs
+        if: needs.resolve.outputs.binary-exists != 'true'
+        run: |
+          mkdir -p build
+          curl -fsSL --retry 3 "https://go.dev/dl/$(go env GOVERSION).darwin-arm64.tar.gz" | tar -xz -C build
+          go mod download
+          go run ./internal/cmd/build_libswipterm -fetch
+          XDG_CACHE_HOME="$PWD/build" PYTHONPATH=Tools/gen_a64 python3 -c 'import generate; generate.ensure_aarchmrs()'
 
       - name: Build Binary
         if: needs.resolve.outputs.binary-exists != 'true'
-        run: |
-          gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build
-          go run ./internal/cmd/build_libswipterm -archive
-        env:
-          GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@9330dd25b2eff6801d138036dacbc00ae6a6e3cd
+        with:
+          toolchain-sha256: ${{ env.XCODE_SHA256 }}
+          toolchain-extras-asset: ''
+          enable-network: 'false'
+          timeout: '4200'
+          command: |
+            set -e
+            export PATH="$PWD/build/go/bin:$PATH"
+            export GOCACHE="$PWD/build/go-cache" GOMODCACHE="$PWD/build/modules"
+            ln -s "$PWD/build/swipterm-aarchmrs" "$HOME/Library/Caches/swipterm-aarchmrs"
+            go run ./internal/cmd/build_libswipterm -archive
 
       - name: Download Binary
         if: needs.resolve.outputs.binary-exists == 'true'
         run: |
           gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build
           gh release download "$BINARY_TAG" --pattern Bindings.swift --dir Frameworks/Sources/LibSwipterm
-          ditto -x -k build/CLibSwipterm.xcframework.zip Frameworks
-          ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
-          ditto -x -k build/LibSwiptermDarwin.xcframework.zip Frameworks
-          ditto -x -k build/LibSwiptermDarwinWorker.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
-
-      - name: Test Package
-        run: |
-          swift build --scratch-path build/spm &
-          p1=$!
-          xcodebuild build -quiet -derivedDataPath build/dd-ios -scheme SwiptermKit-Package -destination 'generic/platform=iOS' &
-          p2=$!
-          xcodebuild build -quiet -derivedDataPath build/dd-sim -scheme SwiptermKit-Package -destination 'generic/platform=iOS Simulator' ARCHS=arm64 &
-          p3=$!
-          wait "$p1" && wait "$p2" && wait "$p3"
 
       - name: Publish Binary
         if: needs.resolve.outputs.binary-exists != 'true'

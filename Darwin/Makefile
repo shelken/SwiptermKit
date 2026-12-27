@@ -6,8 +6,9 @@ TARGET_iphonesimulator := arm64-apple-ios15.0-simulator
 BUILD := $(ROOT)/build/$(SDK)
 OUT := $(BUILD)/darwin
 CC := xcrun --sdk $(SDK) clang -target $(TARGET_$(SDK))
-CFLAGS := -std=gnu2x -O2 -g -fno-common -fblocks -fno-autolink -Wall -Wextra -Werror -I. -Iinclude -MMD -MP
-CFLAGS += -fdepscan=inline -Xclang -fcas-path -Xclang "$(ROOT)/build/CompilationCache"
+BASE_CFLAGS := -std=gnu2x -O2 -g -fno-common -fblocks -fno-autolink -Wall -Wextra -Werror -I. -Iinclude
+CASFLAGS := -fdepscan=inline -Xclang -fcas-path -Xclang "$(ROOT)/build/CompilationCache"
+CFLAGS := $(BASE_CFLAGS) -MMD -MP $(CASFLAGS)
 SHARED := $(wildcard shared/*.c shared/utmpx/*.c)
 CONTROL := $(SHARED) $(wildcard control/*.c)
 RUNNER := $(SHARED) $(wildcard runner/*.c runner/*/*.c runner/*/*.m runner/*/*.S)
@@ -53,7 +54,14 @@ $(call object,$(1)): $(1) Makefile
 	@mkdir -p $$(@D)
 	@$$(CC) $$(CFLAGS) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
 endef
-$(foreach source,$(sort $(CONTROL) $(RUNNER) $(HOST) $(BOOTSTRAP)),$(eval $(call compile,$(source))))
+$(foreach source,$(sort $(CONTROL) $(RUNNER) $(filter-out signer/certificate.c,$(HOST)) $(BOOTSTRAP)),\
+	$(eval $(call compile,$(source))))
+
+# Clang's CAS include tree omits #embed inputs.
+$(call object,signer/certificate.c): signer/certificate.c Makefile
+	@mkdir -p $(@D)
+	@$(CC) $(BASE_CFLAGS) -MMD -MP -E -MT $@ -MF $(@:.o=.d) $< -o $(@:.o=.i)
+	@$(CC) $(BASE_CFLAGS) $(CASFLAGS) -x c -c $(@:.o=.i) -o $@
 
 define compile_worker
 $(call worker_object,$(1)): $(1) Makefile

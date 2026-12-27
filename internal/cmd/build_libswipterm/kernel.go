@@ -99,6 +99,7 @@ func buildKernelObjects(platform platform) ([]string, error) {
 			}, kernelFlags...)
 			if filepath.Ext(source) == ".c" {
 				arguments = append(arguments, "-std=gnu2x")
+				arguments = append(arguments, clangCacheFlags...)
 			}
 			return tool.Run(exec.Command("xcrun", append(arguments, "-c", source, "-o", output)...))
 		})

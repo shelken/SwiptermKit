@@ -7,6 +7,7 @@ BUILD := $(ROOT)/build/$(SDK)
 OUT := $(BUILD)/darwin
 CC := xcrun --sdk $(SDK) clang -target $(TARGET_$(SDK))
 CFLAGS := -std=gnu2x -O2 -g -fno-common -fblocks -fno-autolink -Wall -Wextra -Werror -I. -Iinclude -MMD -MP
+CFLAGS += -fdepscan=inline -Xclang -fcas-path -Xclang "$(ROOT)/build/CompilationCache"
 SHARED := $(wildcard shared/*.c shared/utmpx/*.c)
 CONTROL := $(SHARED) $(wildcard control/*.c)
 RUNNER := $(SHARED) $(wildcard runner/*.c runner/*/*.c runner/*/*.m runner/*/*.S)

@@ -107,6 +107,7 @@ jobs:
             build/macosx
             build/iphoneos
             build/iphonesimulator
+            build/CompilationCache
           key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.guest.outputs.binary_tag }}
           restore-keys: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
 

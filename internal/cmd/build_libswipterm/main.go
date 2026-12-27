@@ -240,6 +240,8 @@ func sourceFiles(directory string, names string) []string {
 	return common.Map(strings.Fields(names), func(name string) string { return directory + "/" + name + ".c" })
 }
 
+var clangCacheFlags = []string{"-fdepscan=inline", "-Xclang", "-fcas-path", "-Xclang", buildPath + "/CompilationCache"}
+
 func buildLibraries() error {
 	sources, err := glob("VMM/board/*.c", "VMM/cpu/*.c", "VMM/host/*.c", "VMM/mmu/*.c", "VMM/virtio/*.c", "VMM/cpu/cpu_fast_arm64.S")
 	if err != nil {
@@ -297,7 +299,7 @@ func buildLibraries() error {
 			{zstdSources, zstdPortable},
 			{xzSources, xzPortable},
 		} {
-			compileArgs := append(slices.Clone(unit.portable), "-isysroot", sdkPath)
+			compileArgs := slices.Concat(unit.portable, clangCacheFlags, []string{"-isysroot", sdkPath})
 			signature := sdkVersion + "\n" + strings.Join(unit.portable, " ")
 			for _, source := range unit.sources {
 				object := filepath.Join(buildPath, platform.sdk, source+".o")

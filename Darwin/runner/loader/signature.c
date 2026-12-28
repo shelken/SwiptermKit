@@ -192,10 +192,9 @@ void darwin_signature_read_jit(int fd, off_t offset, size_t size, darwin_jit_tra
             if (values) {
                 jit->expects_jit = xpc_dictionary_get_bool(values, "com.apple.security.cs.allow-jit");
                 // macOS 27.3 grants MAP_JIT for each of these.
-                permitted =
-                    jit->expects_jit ||
-                    xpc_dictionary_get_bool(values, "com.apple.security.cs.allow-unsigned-executable-memory") ||
-                    xpc_dictionary_get_bool(values, "com.apple.security.cs.disable-executable-page-protection");
+                permitted = jit->expects_jit ||
+                            xpc_dictionary_get_bool(values, "com.apple.security.cs.allow-unsigned-executable-memory") ||
+                            xpc_dictionary_get_bool(values, "com.apple.security.cs.disable-executable-page-protection");
                 xpc_release(values);
             }
         }

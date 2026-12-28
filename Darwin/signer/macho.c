@@ -228,6 +228,7 @@ int darwin_macho_write_sample(int fd) {
                      .maxprot = VM_PROT_READ,
                      .initprot = VM_PROT_READ},
     };
+
     if (ftruncate(fd, DARWIN_PAGE_SIZE) != 0) {
         return errno;
     }

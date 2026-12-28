@@ -127,8 +127,8 @@ static void take_memory(snapshot *snapshot) {
                    (jit_is_prepared(region->address) || jit_contains(region->address, 1));
         vm_prot_t protection = region->protection & VM_PROT_WRITE ? VM_PROT_DEFAULT : VM_PROT_READ;
         bool upgradable = protection == VM_PROT_READ && !jit && (region->max_protection & VM_PROT_WRITE);
-        if (run.address + run.size != region->address || run.protection != protection ||
-            run.upgradable != upgradable || run.executable != jit) {
+        if (run.address + run.size != region->address || run.protection != protection || run.upgradable != upgradable ||
+            run.executable != jit) {
             add_memory(snapshot, run);
             if (snapshot->error) {
                 return;

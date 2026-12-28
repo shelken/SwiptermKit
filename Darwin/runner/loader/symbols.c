@@ -20,6 +20,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <mach-o/nlist.h>
 #include <os/lock.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,7 @@ static const uint8_t *trie_find(const uint8_t *start, const uint8_t *end, const 
     return nullptr;
 }
 
-static bool image_export(darwin_image *image, const char *name, uintptr_t *address) {
+static bool image_export(darwin_image *image, const char *name, uintptr_t *address, bool *weak) {
     const uint8_t *end = image->exports + image->exports_size;
     const uint8_t *info = image->exports != nullptr ? trie_find(image->exports, end, name) : nullptr;
     if (info == nullptr) {
@@ -70,6 +71,9 @@ static bool image_export(darwin_image *image, const char *name, uintptr_t *addre
         const char *imported = *info != '\0' ? (const char *)info : name;
         return ordinal != 0 && ordinal <= image->dep_count &&
                darwin_dep_lookup(&image->deps[ordinal - 1], imported, address);
+    }
+    if (weak != nullptr) {
+        *weak = (flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION) != 0;
     }
     uintptr_t offset = (uintptr_t)darwin_read_uleb(&info, end);
     if ((flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) {
@@ -84,7 +88,7 @@ static bool image_export(darwin_image *image, const char *name, uintptr_t *addre
 }
 
 bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address) {
-    if (image_export(image, name, address)) {
+    if (image_export(image, name, address, nullptr)) {
         return true;
     }
     for (uint32_t index = 0; index < image->dep_count; ++index) {
@@ -105,6 +109,77 @@ bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address) {
     case DARWIN_DEP_MISSING:
         return false;
     }
+}
+
+bool darwin_image_symbol(const darwin_image *image, uintptr_t address, const char **name, uintptr_t *start) {
+    const struct symtab_command *table = nullptr;
+    for (darwin_commands commands = darwin_image_commands(image->header); darwin_next_command(&commands);) {
+        if (commands.command->cmd == LC_SYMTAB) {
+            table = (const void *)commands.command;
+        }
+    }
+    if (table == nullptr) {
+        return false;
+    }
+    const struct nlist_64 *symbols = darwin_image_mapped(image, table->symoff, table->nsyms * sizeof(*symbols));
+    const char *strings = darwin_image_mapped(image, table->stroff, table->strsize);
+    if (symbols == nullptr || strings == nullptr) {
+        return false;
+    }
+    uint64_t target = address - image->base + image->vm_base;
+    uint32_t section = 0;
+    while (section < image->section_count && target - image->sections[section].addr >= image->sections[section].size) {
+        ++section;
+    }
+    const struct nlist_64 *best = nullptr;
+    for (uint32_t index = 0; index < table->nsyms; ++index) {
+        const struct nlist_64 *symbol = &symbols[index];
+        if ((symbol->n_type & N_STAB) != 0 || (symbol->n_type & N_TYPE) != N_SECT || symbol->n_sect != section + 1 ||
+            symbol->n_value > target || symbol->n_un.n_strx >= table->strsize) {
+            continue;
+        }
+        // Of several symbols with one address, dyld prefers a global one.
+        if (best == nullptr || symbol->n_value > best->n_value ||
+            (symbol->n_value == best->n_value && (symbol->n_type & N_EXT) > (best->n_type & N_EXT))) {
+            best = symbol;
+        }
+    }
+    if (best == nullptr) {
+        return false;
+    }
+    *name = strings + best->n_un.n_strx;
+    *start = image->base + (best->n_value - image->vm_base);
+    return true;
+}
+
+static bool tree_search(darwin_image *image, const char *name, bool self, darwin_image_list *searched,
+                        uintptr_t *address) {
+    size_t count = searched->count;
+    darwin_image_list_add(searched, image);
+    if (searched->count == count) {
+        return false;
+    }
+    if (self && image_export(image, name, address, nullptr)) {
+        return true;
+    }
+    for (uint32_t index = 0; index < image->dep_count; ++index) {
+        darwin_dep *dep = &image->deps[index];
+        if (dep->upward && !dep->reexport) {
+            continue;
+        }
+        if (dep->kind == DARWIN_DEP_IMAGE ? tree_search(dep->image, name, true, searched, address)
+                                          : dep->kind == DARWIN_DEP_HOST && darwin_dep_lookup(dep, name, address)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool darwin_tree_lookup(darwin_image *image, const char *name, bool self, uintptr_t *address) {
+    darwin_image_list searched = {};
+    bool found = tree_search(image, name, self, &searched, address);
+    free(searched.items);
+    return found;
 }
 
 // MARK: - Host libraries
@@ -360,24 +435,47 @@ bool darwin_host_library_lookup(darwin_host_library *library, const char *name, 
     return true;
 }
 
-bool darwin_flat_lookup(darwin_image *caller, const char *name, uintptr_t *address) {
+static bool load_order_search(darwin_image *caller, const char *name, bool coalesced, uintptr_t *address) {
     // dyld searches each image shallowly in load order, including explicit aliases.
     size_t count = caller != nullptr ? darwin_images.count : darwin_images_published;
     darwin_host_library *host = TAILQ_FIRST(&darwin_mapped_hosts);
+    bool found = false;
     for (size_t i = 0; i < count || host != nullptr;) {
         if (host != nullptr && (i == count || host->load_order < darwin_images.items[i]->load_order)) {
-            if (!host->local && darwin_host_library_lookup(host, name, true, address)) {
-                return true;
+            if (!found && !host->local && darwin_host_library_lookup(host, name, true, address)) {
+                found = true;
             }
             host = TAILQ_NEXT(host, mapping);
         } else {
             darwin_image *image = darwin_images.items[i++];
-            if ((!image->local || image == caller) && image_export(image, name, address)) {
-                return true;
+            uintptr_t definition;
+            bool weak = true;
+            if (coalesced ? image->local || (image->header->flags & MH_WEAK_DEFINES) == 0
+                          : image->local && image != caller) {
+                continue;
+            }
+            if (image_export(image, name, &definition, &weak) && (!found || !weak)) {
+                *address = definition;
+                found = true;
+                if (!weak) {
+                    return true;
+                }
             }
         }
+        if (found && !coalesced) {
+            return true;
+        }
     }
-    return false;
+    return found;
+}
+
+bool darwin_flat_lookup(darwin_image *caller, const char *name, uintptr_t *address) {
+    return load_order_search(caller, name, false, address);
+}
+
+bool darwin_weak_lookup(darwin_image *caller, const char *name, uintptr_t *address) {
+    return load_order_search(caller, name, true, address) ||
+           (caller->local && image_export(caller, name, address, nullptr));
 }
 
 void *darwin_libsystem_handle;

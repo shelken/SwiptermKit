@@ -163,9 +163,6 @@ int darwin_link_images(size_t first, char **error_message) {
     if (mapped < count) {
         objc_map_images(count - mapped, paths + mapped, headers + mapped);
     }
-    for (unsigned i = 0; i < count; ++i) {
-        objc_load_image(paths[i], headers[i]);
-    }
     size_t bulk_end = bulk_count;
     for (size_t i = 0; i < bulk_end; ++i) {
         notify_bulk(bulk_callbacks[i], first, end);
@@ -176,6 +173,18 @@ int darwin_link_images(size_t first, char **error_message) {
         }
     }
     return 0;
+}
+
+static void run_initializer(void *function, const uintptr_t arguments[5]) {
+#ifdef DARWIN_WORKER
+    // A program may fork in its initializers, so they run without a caller in the runner.
+    if (worker_control->calls.loading) {
+        calls_add_initializer(function, arguments);
+        return;
+    }
+#endif
+    ((void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))function)(
+        arguments[0], arguments[1], arguments[2], arguments[3], arguments[4]);
 }
 
 static void initialize_bottom_up(darwin_image *image, darwin_image_list *upward) {
@@ -195,7 +204,9 @@ static void initialize_bottom_up(darwin_image *image, darwin_image_list *upward)
         }
     }
 
-    typedef void (*initializer)(int, char **, char **, char **, const void *);
+    if (image->has_objc) {
+        run_initializer((void *)objc_load_image, (uintptr_t[5]){(uintptr_t)image->host_path, image->base});
+    }
     for (uint32_t i = 0; i < image->section_count; ++i) {
         const struct section_64 *section = &image->sections[i];
         uintptr_t address = darwin_section_address(image, section);
@@ -205,17 +216,11 @@ static void initialize_bottom_up(darwin_image *image, darwin_image_list *upward)
         }
         size_t width = type == S_INIT_FUNC_OFFSETS ? sizeof(uint32_t) : sizeof(uintptr_t);
         for (size_t offset = 0; offset + width <= section->size; offset += width) {
-            initializer fn = type == S_INIT_FUNC_OFFSETS
-                                 ? (initializer)(image->base + *(const uint32_t *)(address + offset))
-                                 : *(initializer *)(address + offset);
-#ifdef DARWIN_WORKER
-            // A program may fork in its initializers, so they run without a caller in the runner.
-            if (worker_control->calls.loading) {
-                calls_add_initializer((void *)fn);
-                continue;
-            }
-#endif
-            fn(*program_vars.argc, *program_vars.argv, *program_vars.envp, apple, &program_vars);
+            void *function = type == S_INIT_FUNC_OFFSETS ? (void *)(image->base + *(const uint32_t *)(address + offset))
+                                                         : *(void **)(address + offset);
+            run_initializer(function,
+                            (uintptr_t[5]){(uintptr_t)*program_vars.argc, (uintptr_t)*program_vars.argv,
+                                           (uintptr_t)*program_vars.envp, (uintptr_t)apple, (uintptr_t)&program_vars});
         }
     }
 }

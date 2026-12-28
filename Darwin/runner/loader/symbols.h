@@ -23,6 +23,11 @@ extern void *darwin_libsystem_handle;
 int darwin_symbols_init(void);
 
 bool darwin_host_library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address);
+// Finds the symbol of `image` that `address` belongs to.
+bool darwin_image_symbol(const darwin_image *image, uintptr_t address, const char **name, uintptr_t *start);
 bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address);
 bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address);
 bool darwin_flat_lookup(darwin_image *caller, const char *name, uintptr_t *address);
+bool darwin_weak_lookup(darwin_image *caller, const char *name, uintptr_t *address);
+// What dlsym finds from `image`: its dependencies, preceded by itself with `self`.
+bool darwin_tree_lookup(darwin_image *image, const char *name, bool self, uintptr_t *address);

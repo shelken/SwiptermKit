@@ -81,7 +81,9 @@ darwin_image *darwin_image_containing(uintptr_t address) {
 }
 
 darwin_image *darwin_image_for_handle(const void *handle) {
-    return find_published(^bool(const darwin_image *image) { return image == handle; });
+    // The lowest bit marks a handle that dlopen returned for RTLD_FIRST.
+    const void *item = (const void *)((uintptr_t)handle & ~(uintptr_t)1);
+    return find_published(^bool(const darwin_image *image) { return image == item; });
 }
 
 darwin_image *darwin_image_named(const char *name, size_t count) {
@@ -100,12 +102,11 @@ size_t darwin_next_load_order(void) {
     return ++order;
 }
 
-static const uint8_t *mapped_slice_pointer(const darwin_image *image, const struct mach_header_64 *header,
-                                           size_t file_offset, size_t size) {
+const void *darwin_image_mapped(const darwin_image *image, size_t file_offset, size_t size) {
     if (image->base == 0) {
         return nullptr;
     }
-    for (darwin_commands commands = darwin_image_commands(header); darwin_next_command(&commands);) {
+    for (darwin_commands commands = darwin_image_commands(image->header); darwin_next_command(&commands);) {
         const struct segment_command_64 *segment = (const void *)commands.command;
         if (segment->cmd != LC_SEGMENT_64 || segment->initprot == 0 || segment->vmsize == 0) {
             continue;
@@ -129,7 +130,7 @@ void darwin_image_detach_file(darwin_image *image) {
     const uint8_t *old_slice = image->slice;
     if (old_header != nullptr && old_slice != nullptr) {
         size_t header_size = sizeof(*old_header) + old_header->sizeofcmds;
-        const uint8_t *new_header = mapped_slice_pointer(image, old_header, 0, header_size);
+        const uint8_t *new_header = darwin_image_mapped(image, 0, header_size);
         if (new_header == nullptr) {
             uint8_t *copy = malloc(header_size);
             if (copy != nullptr) {
@@ -165,7 +166,7 @@ void darwin_image_detach_file(darwin_image *image) {
         }
         if (image->exports != nullptr && image->exports_size != 0) {
             size_t export_offset = (size_t)(image->exports - old_slice);
-            const uint8_t *mapped = mapped_slice_pointer(image, old_header, export_offset, image->exports_size);
+            const uint8_t *mapped = darwin_image_mapped(image, export_offset, image->exports_size);
             if (mapped != nullptr) {
                 image->exports = mapped;
             } else if (export_offset <= image->slice_size && image->exports_size <= image->slice_size - export_offset) {

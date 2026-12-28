@@ -1,5 +1,6 @@
 #include "runner/loader/host.h"
 #include "runner/loader/dyld_process.h"
+#include "runner/loader/fixups.h"
 #include "runner/loader/link.h"
 #include "runner/loader/load.h"
 #include "runner/loader/symbols.h"
@@ -49,6 +50,24 @@ static darwin_load_chain caller_chain(darwin_image *caller, darwin_load_chain *m
     };
 }
 
+// The container lacks libraries of macOS that programs link but rarely call, so only the others have to be present.
+static bool dependencies_present(size_t first, char **error_message) {
+    for (size_t i = first; i < darwin_images.count; ++i) {
+        const darwin_image *image = darwin_images.items[i];
+        for (uint32_t j = 0; j < image->dep_count; ++j) {
+            const darwin_dep *dep = &image->deps[j];
+            if (dep->kind == DARWIN_DEP_MISSING && !dep->weak && !darwin_is_host_name(dep->name) &&
+                strncmp(dep->name, "/System/", 8) != 0 && strncmp(dep->name, "/usr/lib/", 9) != 0) {
+                darwin_set_error(error_message,
+                                 "Library not loaded: %s\n  Referenced from: %s\n  Reason: image not found", dep->name,
+                                 image->path);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static darwin_image *load_library(darwin_library_file *file, darwin_load_chain *chain, int mode, char **error_message) {
     if (mode & RTLD_NOLOAD) {
         return darwin_library_loaded(file);
@@ -62,7 +81,8 @@ static darwin_image *load_library(darwin_library_file *file, darwin_load_chain *
         return image;
     }
     image->local = (mode & RTLD_LOCAL) != 0;
-    if (darwin_load_dependencies(image, chain, error_message) != 0 || darwin_link_images(first, error_message) != 0) {
+    if (darwin_load_dependencies(image, chain, error_message) != 0 || !dependencies_present(first, error_message) ||
+        darwin_link_images(first, error_message) != 0) {
         while (darwin_images.count > first) {
             darwin_image_discard(darwin_images.items[--darwin_images.count]);
         }
@@ -134,7 +154,7 @@ static void *open_library(const char *path, darwin_image *caller, int mode, char
         darwin_initialize(image);
     }
     darwin_loader_unlock();
-    return image;
+    return image && (mode & RTLD_FIRST) ? (char *)image + 1 : (void *)image;
 }
 
 static void mark_dependencies(darwin_image *image) {
@@ -268,36 +288,36 @@ static const char *shim_NSLibraryNameForModule(darwin_image *image) {
 }
 DARWIN_SHIM(NSLibraryNameForModule)
 
-static bool lookup_handle(void *handle, const char *symbol, uintptr_t *address) {
-    if (handle == RTLD_DEFAULT || handle == RTLD_NEXT || handle == RTLD_SELF) {
+static bool lookup_handle(void *handle, darwin_image *caller, const char *symbol, uintptr_t *address) {
+    if (handle == RTLD_DEFAULT) {
         *address = (uintptr_t)lookup_default(symbol);
         return *address != 0;
+    }
+    if (handle == RTLD_NEXT || handle == RTLD_SELF) {
+        return caller != nullptr && darwin_tree_lookup(caller, symbol, handle == RTLD_SELF, address);
+    }
+    if (handle == RTLD_MAIN_ONLY) {
+        return darwin_image_lookup(darwin_main_image, symbol, address);
     }
     darwin_host_library *host = darwin_host_library_for_handle(handle);
     if (host != nullptr) {
         return darwin_host_library_lookup(host, symbol, false, address);
     }
-    darwin_image *image = handle == RTLD_MAIN_ONLY ? darwin_main_image : darwin_image_for_handle(handle);
+    darwin_image *image = darwin_image_for_handle(handle);
     if (image == nullptr) {
         return false;
     }
-    if (darwin_image_lookup(image, symbol, address)) {
-        return true;
-    }
-    for (uint32_t i = 0; i < image->dep_count; ++i) {
-        darwin_dep *dep = &image->deps[i];
-        if (dep->kind != DARWIN_DEP_PRIVATE_HOST && darwin_dep_lookup(dep, symbol, address)) {
-            return true;
-        }
-    }
-    return false;
+    return image == handle ? darwin_tree_lookup(image, symbol, true, address)
+                           : darwin_image_lookup(image, symbol, address);
 }
 
 static void *shim_dlsym(void *handle, const char *name) {
+    darwin_image *caller = darwin_image_containing((uintptr_t)__builtin_return_address(0));
     char symbol[1024];
     snprintf(symbol, sizeof(symbol), "_%s", name);
     uintptr_t address;
-    return lookup_handle(handle, symbol, &address) ? (void *)address : lookup_error("symbol not found");
+    return lookup_handle(handle, caller, symbol, &address) ? (void *)darwin_interposed(address)
+                                                           : lookup_error("symbol not found");
 }
 DARWIN_SHIM(dlsym)
 
@@ -305,6 +325,15 @@ static int shim_dladdr(const void *address, Dl_info *info) {
     darwin_image *image = darwin_image_containing((uintptr_t)address);
     if (image != nullptr) {
         *info = (Dl_info){.dli_fname = image->path, .dli_fbase = (void *)image->base};
+        const char *name;
+        uintptr_t start;
+        if ((uintptr_t)address == image->base) {
+            info->dli_sname = "__dso_handle";
+            info->dli_saddr = info->dli_fbase;
+        } else if (darwin_image_symbol(image, (uintptr_t)address, &name, &start) && start != image->base) {
+            info->dli_sname = name + (name[0] == '_');
+            info->dli_saddr = (void *)start;
+        }
         return 1;
     }
 #ifdef DARWIN_WORKER

@@ -14,13 +14,15 @@ static calls_state *state(void) {
     return &worker_control->calls;
 }
 
-void calls_add_initializer(void *function) {
+void calls_add_initializer(void *function, const uintptr_t arguments[5]) {
     calls_state *calls = state();
     if (calls->initializer_count % 64 == 0) {
         calls->initializers =
             guest_realloc(calls->initializers, (calls->initializer_count + 64) * sizeof(*calls->initializers));
     }
-    calls->initializers[calls->initializer_count++] = function;
+    call_frame *frame = &calls->initializers[calls->initializer_count++];
+    *frame = (call_frame){.function = function};
+    memcpy(frame->arguments, arguments, sizeof(frame->arguments));
 }
 
 static bool next_exit_handler(call_frame *frame, const void *image) {
@@ -44,9 +46,8 @@ void calls_next(call_frame *frame) {
     calls_state *calls = state();
     switch (calls->phase) {
     case CALLS_INITIALIZERS:
-        memcpy(frame->arguments, calls->arguments, sizeof(frame->arguments));
         if (calls->next_initializer < calls->initializer_count) {
-            frame->function = calls->initializers[calls->next_initializer++];
+            *frame = calls->initializers[calls->next_initializer++];
             return;
         }
         calls->phase = CALLS_MAIN;

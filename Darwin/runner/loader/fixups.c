@@ -43,7 +43,7 @@ static uintptr_t strip_pointer(uintptr_t pointer) {
     return link;
 }
 
-static uintptr_t interposed(uintptr_t address) {
+uintptr_t darwin_interposed(uintptr_t address) {
     for (size_t index = 0; index < interposition_count; ++index) {
         if (interpositions[index].replacee == address) {
             return interpositions[index].replacement;
@@ -108,10 +108,12 @@ static void resolve_bind(darwin_image *image, int64_t ordinal, const char *name,
         found = darwin_image_lookup(image, name, &address);
     } else if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE) {
         found = darwin_image_lookup(darwin_main_image, name, &address);
+    } else if (ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
+        found = darwin_weak_lookup(image, name, &address);
     } else {
         found = darwin_flat_lookup(image, name, &address);
     }
-    target->address = found ? interposed(address) : address;
+    target->address = found ? darwin_interposed(address) : address;
     if (found || weak_import) {
         return;
     }
@@ -175,27 +177,103 @@ static const char *chained_import(const struct dyld_chained_fixups_header *heade
     switch (header->imports_format) {
     case DYLD_CHAINED_IMPORT: {
         const struct dyld_chained_import *import = (const void *)(imports + index * sizeof(*import));
-        *ordinal = (int8_t)import->lib_ordinal;
+        *ordinal = import->lib_ordinal > 0xF0 ? (int8_t)import->lib_ordinal : import->lib_ordinal;
         *weak = import->weak_import;
         *addend = 0;
         return symbols + import->name_offset;
     }
     case DYLD_CHAINED_IMPORT_ADDEND: {
         const struct dyld_chained_import_addend *import = (const void *)(imports + index * sizeof(*import));
-        *ordinal = (int8_t)import->lib_ordinal;
+        *ordinal = import->lib_ordinal > 0xF0 ? (int8_t)import->lib_ordinal : import->lib_ordinal;
         *weak = import->weak_import;
         *addend = import->addend;
         return symbols + import->name_offset;
     }
     case DYLD_CHAINED_IMPORT_ADDEND64: {
         const struct dyld_chained_import_addend64 *import = (const void *)(imports + index * sizeof(*import));
-        *ordinal = (int16_t)import->lib_ordinal;
+        *ordinal = import->lib_ordinal > 0xFFF0 ? (int16_t)import->lib_ordinal : import->lib_ordinal;
         *weak = import->weak_import;
         *addend = (int64_t)import->addend;
         return symbols + import->name_offset;
     }
     default:
         return nullptr;
+    }
+}
+
+static bool apply_chain(darwin_image *image, uint64_t offset, uint16_t format, const bind_target *targets,
+                        uint32_t target_count, char **error_message) {
+    bool arm64e = format == DYLD_CHAINED_PTR_ARM64E || format == DYLD_CHAINED_PTR_ARM64E_USERLAND ||
+                  format == DYLD_CHAINED_PTR_ARM64E_USERLAND24;
+    if (format != DYLD_CHAINED_PTR_64 && format != DYLD_CHAINED_PTR_64_OFFSET && !arm64e) {
+        darwin_set_error(error_message, "%s: unsupported chained pointer format %u", image->path, format);
+        return false;
+    }
+    for (;;) {
+        if (offset + 8 > image->size) {
+            darwin_set_error(error_message, "%s: chained fixup outside the image", image->path);
+            return false;
+        }
+        uint64_t raw = *(uint64_t *)(image->base + offset);
+        uint64_t next, ordinal = UINT64_MAX;
+        int64_t addend = 0;
+        uint64_t rebase_target = 0, high8 = 0;
+        bool vmaddr_target = false;
+        const struct dyld_chained_ptr_arm64e_auth_rebase *signing = nullptr;
+        if (arm64e) {
+            const struct dyld_chained_ptr_arm64e_rebase *rebase = (const void *)&raw;
+            bool auth = rebase->auth != 0;
+            if (auth) {
+                signing = (const void *)&raw;
+            }
+            next = rebase->next;
+            if (rebase->bind != 0) {
+                if (format == DYLD_CHAINED_PTR_ARM64E_USERLAND24) {
+                    const struct dyld_chained_ptr_arm64e_bind24 *bind = (const void *)&raw;
+                    ordinal = bind->ordinal;
+                    addend = auth ? 0 : (int64_t)((int32_t)(bind->addend << 13) >> 13);
+                } else {
+                    const struct dyld_chained_ptr_arm64e_bind *bind = (const void *)&raw;
+                    ordinal = bind->ordinal;
+                    addend = auth ? 0 : (int64_t)((int32_t)(bind->addend << 13) >> 13);
+                }
+            } else if (auth) {
+                rebase_target = signing->target;
+            } else {
+                rebase_target = rebase->target;
+                high8 = rebase->high8;
+                vmaddr_target = format == DYLD_CHAINED_PTR_ARM64E;
+            }
+        } else if ((raw >> 63) != 0) {
+            const struct dyld_chained_ptr_64_bind *bind = (const void *)&raw;
+            next = bind->next;
+            ordinal = bind->ordinal;
+            addend = bind->addend;
+        } else {
+            const struct dyld_chained_ptr_64_rebase *rebase = (const void *)&raw;
+            next = rebase->next;
+            rebase_target = rebase->target;
+            high8 = rebase->high8;
+            vmaddr_target = format == DYLD_CHAINED_PTR_64;
+        }
+        if (ordinal != UINT64_MAX) {
+            if (ordinal >= target_count) {
+                darwin_set_error(error_message, "%s: bind ordinal out of range", image->path);
+                return false;
+            }
+            bind_slot(image, (uint64_t *)(image->base + offset), &targets[ordinal], addend, signing);
+        } else {
+            if (vmaddr_target) {
+                rebase_target -= image->vm_base;
+            }
+            uint64_t value = (image->base + rebase_target) | (high8 << 56);
+            *(uint64_t *)(image->base + offset) =
+                signing != nullptr ? sign_fixup(value, signing, image->base + offset) : value;
+        }
+        if (next == 0) {
+            return true;
+        }
+        offset += next * (arm64e ? 8 : 4);
     }
 }
 
@@ -229,91 +307,11 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
         }
         const struct dyld_chained_starts_in_segment *info =
             (const void *)((const uint8_t *)starts + starts->seg_info_offset[segment]);
-        uint16_t format = info->pointer_format;
-        bool arm64e = format == DYLD_CHAINED_PTR_ARM64E || format == DYLD_CHAINED_PTR_ARM64E_USERLAND ||
-                      format == DYLD_CHAINED_PTR_ARM64E_USERLAND24;
-        if (format != DYLD_CHAINED_PTR_64 && format != DYLD_CHAINED_PTR_64_OFFSET && !arm64e) {
-            darwin_set_error(error_message, "%s: unsupported chained pointer format %u", image->path, format);
-            ok = false;
-            break;
-        }
-        for (uint32_t page = 0; page < info->page_count; ++page) {
+        for (uint32_t page = 0; page < info->page_count && ok; ++page) {
             uint16_t start = info->page_start[page];
-            if (start == DYLD_CHAINED_PTR_START_NONE) {
-                continue;
-            }
-            uint64_t offset = info->segment_offset + (uint64_t)page * info->page_size + start;
-            for (;;) {
-                if (offset + 8 > image->size) {
-                    darwin_set_error(error_message, "%s: chained fixup outside the image", image->path);
-                    ok = false;
-                    break;
-                }
-                uint64_t raw = *(uint64_t *)(image->base + offset);
-                uint64_t next, ordinal = UINT64_MAX;
-                int64_t addend = 0;
-                uint64_t rebase_target = 0, high8 = 0;
-                bool vmaddr_target = false;
-                const struct dyld_chained_ptr_arm64e_auth_rebase *signing = nullptr;
-                if (arm64e) {
-                    const struct dyld_chained_ptr_arm64e_rebase *rebase = (const void *)&raw;
-                    bool auth = rebase->auth != 0;
-                    if (auth) {
-                        signing = (const void *)&raw;
-                    }
-                    next = rebase->next;
-                    if (rebase->bind != 0) {
-                        if (format == DYLD_CHAINED_PTR_ARM64E_USERLAND24) {
-                            const struct dyld_chained_ptr_arm64e_bind24 *bind = (const void *)&raw;
-                            ordinal = bind->ordinal;
-                            addend = auth ? 0 : (int64_t)((int32_t)(bind->addend << 13) >> 13);
-                        } else {
-                            const struct dyld_chained_ptr_arm64e_bind *bind = (const void *)&raw;
-                            ordinal = bind->ordinal;
-                            addend = auth ? 0 : (int64_t)((int32_t)(bind->addend << 13) >> 13);
-                        }
-                    } else if (auth) {
-                        rebase_target =
-                            ((const struct dyld_chained_ptr_arm64e_auth_rebase *)(const void *)&raw)->target;
-                    } else {
-                        rebase_target = rebase->target;
-                        high8 = rebase->high8;
-                        vmaddr_target = format == DYLD_CHAINED_PTR_ARM64E;
-                    }
-                } else if ((raw >> 63) != 0) {
-                    const struct dyld_chained_ptr_64_bind *bind = (const void *)&raw;
-                    next = bind->next;
-                    ordinal = bind->ordinal;
-                    addend = bind->addend;
-                } else {
-                    const struct dyld_chained_ptr_64_rebase *rebase = (const void *)&raw;
-                    next = rebase->next;
-                    rebase_target = rebase->target;
-                    high8 = rebase->high8;
-                    vmaddr_target = format == DYLD_CHAINED_PTR_64;
-                }
-                if (ordinal != UINT64_MAX) {
-                    if (ordinal >= import_count) {
-                        darwin_set_error(error_message, "%s: bind ordinal out of range", image->path);
-                        ok = false;
-                        break;
-                    }
-                    bind_slot(image, (uint64_t *)(image->base + offset), &targets[ordinal], addend, signing);
-                } else {
-                    if (vmaddr_target) {
-                        rebase_target -= image->vm_base;
-                    }
-                    uint64_t value = (image->base + rebase_target) | (high8 << 56);
-                    *(uint64_t *)(image->base + offset) =
-                        signing != nullptr ? sign_fixup(value, signing, image->base + offset) : value;
-                }
-                if (next == 0) {
-                    break;
-                }
-                offset += next * (arm64e ? 8 : 4);
-            }
-            if (!ok) {
-                break;
+            if (start != DYLD_CHAINED_PTR_START_NONE) {
+                ok = apply_chain(image, info->segment_offset + (uint64_t)page * info->page_size + start,
+                                 info->pointer_format, targets, import_count, error_message);
             }
         }
     }
@@ -395,7 +393,15 @@ typedef enum {
     BIND_WEAK,
 } bind_kind;
 
-static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bind_kind kind, char **error_message) {
+// The targets that the chains of a threaded image refer to.
+typedef struct {
+    bind_target *items;
+    uint32_t count;
+    uint32_t capacity;
+} bind_table;
+
+static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bind_kind kind, bind_table *table,
+                            char **error_message) {
     const uint8_t *cursor = image->slice + off;
     const uint8_t *end = cursor + size;
     uint32_t segment = 0;
@@ -457,11 +463,39 @@ static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bi
             skip = darwin_read_uleb(&cursor, end);
             break;
         case BIND_OPCODE_THREADED:
-            darwin_set_error(error_message, "%s: threaded binds are unsupported", image->path);
+            if (immediate == BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB && table->items == nullptr) {
+                uint64_t capacity = darwin_read_uleb(&cursor, end);
+                if (capacity <= UINT16_MAX) {
+                    table->capacity = (uint32_t)capacity;
+                    table->items = calloc(capacity + 1, sizeof(*table->items));
+                    break;
+                }
+            } else if (immediate == BIND_SUBOPCODE_THREADED_APPLY && table->items != nullptr) {
+                uint64_t location;
+                if (!segment_offset(image, segment, offset, &location)) {
+                    darwin_set_error(error_message, "%s: bind outside the image", image->path);
+                    return ENOEXEC;
+                }
+                if (!apply_chain(image, location, DYLD_CHAINED_PTR_ARM64E, table->items, table->count, error_message)) {
+                    return ENOEXEC;
+                }
+                break;
+            }
+            darwin_set_error(error_message, "%s: bad threaded bind opcode 0x%x", image->path, byte);
             return ENOEXEC;
         default:
             darwin_set_error(error_message, "%s: bad bind opcode 0x%x", image->path, byte);
             return ENOEXEC;
+        }
+        if (table->items != nullptr && count != 0) {
+            if (name == nullptr || table->count == table->capacity) {
+                darwin_set_error(error_message, "%s: bad threaded bind", image->path);
+                return ENOEXEC;
+            }
+            bind_target *target = &table->items[table->count++];
+            target->addend = addend;
+            resolve_bind(image, ordinal, name, weak_import, target);
+            continue;
         }
         for (uint64_t index = 0; index < count; ++index) {
             uint64_t location;
@@ -472,8 +506,8 @@ static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bi
 
             if (kind == BIND_WEAK) {
                 uintptr_t target;
-                if (!strong_definition && darwin_flat_lookup(image, name, &target)) {
-                    *(uint64_t *)(image->base + location) = interposed(target) + (uint64_t)addend;
+                if (!strong_definition && darwin_weak_lookup(image, name, &target)) {
+                    *(uint64_t *)(image->base + location) = darwin_interposed(target) + (uint64_t)addend;
                 }
             } else {
                 bind_target target = {};
@@ -488,12 +522,19 @@ static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bi
 
 static int run_binds(darwin_image *image, char **error_message) {
     const struct dyld_info_command *info = image->dyld_info;
-    int error = run_bind_opcodes(image, info->bind_off, info->bind_size, BIND_REGULAR, error_message);
-    if (error == 0) {
-        error = run_bind_opcodes(image, info->lazy_bind_off, info->lazy_bind_size, BIND_LAZY, error_message);
+    bind_table table = {};
+    int error = run_bind_opcodes(image, info->bind_off, info->bind_size, BIND_REGULAR, &table, error_message);
+    // The chains of a threaded image cover its weak binds, and dyld ignores the other opcodes.
+    bool threaded = table.items != nullptr;
+    free(table.items);
+    if (threaded) {
+        return error;
     }
     if (error == 0) {
-        error = run_bind_opcodes(image, info->weak_bind_off, info->weak_bind_size, BIND_WEAK, error_message);
+        error = run_bind_opcodes(image, info->lazy_bind_off, info->lazy_bind_size, BIND_LAZY, &table, error_message);
+    }
+    if (error == 0) {
+        error = run_bind_opcodes(image, info->weak_bind_off, info->weak_bind_size, BIND_WEAK, &table, error_message);
     }
     return error;
 }

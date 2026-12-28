@@ -123,5 +123,8 @@ static inline uintptr_t darwin_section_address(const darwin_image *image, const 
     return image->base + (section->addr - image->vm_base);
 }
 
+// Where the image has `size` bytes from `file_offset` of its slice in memory.
+const void *darwin_image_mapped(const darwin_image *image, size_t file_offset, size_t size);
+
 void darwin_image_detach_file(darwin_image *image);
 void darwin_image_discard(darwin_image *image);

@@ -35,7 +35,7 @@ typedef struct {
     bool loading;
     calls_phase phase;
     int status;
-    void **initializers;
+    call_frame *initializers;
     size_t initializer_count;
     size_t next_initializer;
     uintptr_t arguments[5];
@@ -47,7 +47,7 @@ typedef struct {
 
 // Fills in the next guest function that glue_calls calls.
 void calls_next(call_frame *frame);
-void calls_add_initializer(void *function);
+void calls_add_initializer(void *function, const uintptr_t arguments[5]);
 void calls_reset(void);
 void calls_atfork_prepare(void);
 void calls_atfork_parent(void);

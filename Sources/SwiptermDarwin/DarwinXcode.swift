@@ -28,7 +28,7 @@ public extension DarwinRuntime {
                 let xcode = try await blocking {
                     let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
                     guard names.count == 1, let xcode = DarwinXcode(
-                        at: staging.appendingPathComponent(names[0]), directory: directory, archive: archive
+                        at: staging.appendingPathComponent(names[0]), directory: directory
                     ) else { throw CocoaError(.fileReadCorruptFile) }
                     return xcode
                 }

@@ -13,13 +13,13 @@ public struct DarwinXcode: Identifiable, Hashable, Sendable {
 
     var developerDirectory: String { "\(path)/Contents/Developer" }
 
-    fileprivate let prerelease: String?
+    fileprivate let isBeta: Bool
 
     fileprivate var versionedPath: String {
-        "/Applications/Xcode-\(version)" + (prerelease.map { "-\($0)" } ?? "")
+        "/Applications/Xcode-\(version)" + (isBeta ? "-beta" : "")
     }
 
-    init?(at app: URL, directory: String, selected: URL? = nil, archive: FileHandle? = nil) {
+    init?(at app: URL, directory: String, selected: URL? = nil) {
         guard let info = Self.propertyList(at: app.appendingPathComponent("Contents/Info.plist")),
               info["CFBundleIdentifier"] as? String == "com.apple.dt.Xcode",
               let product = Self.propertyList(at: app.appendingPathComponent("Contents/version.plist")),
@@ -30,25 +30,9 @@ public struct DarwinXcode: Identifiable, Hashable, Sendable {
         self.version = version
         self.build = build
         isSelected = selected?.path == app.appendingPathComponent("Contents/Developer").path
-
-        var name = app.lastPathComponent
-        if let archive {
-            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-            if fcntl(archive.fileDescriptor, F_GETPATH, &buffer) == 0 {
-                let url = URL(fileURLWithFileSystemRepresentation: buffer, isDirectory: false, relativeTo: nil)
-                name += " " + url.lastPathComponent
-            }
-        }
-        name = name.lowercased().replacingOccurrences(of: "_", with: "-").replacingOccurrences(of: " ", with: "-")
+        // licenseType is "GM" or "Beta" (Xcode 27.3 27C47, SharedFrameworks/DVTSystemPrerequisites.framework).
         let license = Self.propertyList(at: app.appendingPathComponent("Contents/Resources/LicenseInfo.plist"))
-        let type = license?["licenseType"] as? String
-        if name.contains("-rc") || name.contains("release-candidate") {
-            prerelease = "rc"
-        } else if build.last?.isLowercase == true || name.contains("beta") || type?.contains("Beta") == true {
-            prerelease = "beta"
-        } else {
-            prerelease = nil
-        }
+        isBeta = license?["licenseType"] as? String == "Beta"
     }
 
     private static func propertyList(at url: URL) -> [String: Any]? {
@@ -138,7 +122,7 @@ public extension DarwinRuntime {
     private func updateDefaultXcode(
         _ installed: [DarwinXcode], manual: DarwinXcode? = nil, prepared: String? = nil
     ) async throws {
-        let candidates = installed.filter { $0.prerelease == nil } + installed.filter { $0.prerelease != nil }
+        let candidates = installed.filter { !$0.isBeta } + installed.filter(\.isBeta)
         var failure: DarwinCommandError?
         var selected = ""
         for candidate in candidates {
@@ -184,7 +168,6 @@ public extension DarwinRuntime {
                     let previous = installed.remove(at: index)
                     try await moves.move(xcode.path, to: previous.path, swap: true)
                     xcode.path = previous.path
-                    if previous.prerelease != xcode.prerelease { needsName = xcode.path }
                 } else {
                     needsName = xcode.path
                 }
@@ -197,7 +180,7 @@ public extension DarwinRuntime {
                 try await moves.move(path, to: "/Applications/.Xcode.removing")
             }
 
-            let latest = installed.firstIndex { $0.prerelease == nil }
+            let latest = installed.firstIndex { !$0.isBeta } ?? installed.indices.first
             for index in installed.indices where index != latest {
                 let path = installed[index].path
                 if path == standard || path == needsName {

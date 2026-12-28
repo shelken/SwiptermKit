@@ -65,9 +65,10 @@ public final class DarwinSigner: @unchecked Sendable {
     private let cache: OpaquePointer
 
     public convenience init(
-        identity: SecIdentity, certificateChain: [SecCertificate] = [], directory: URL, capacity: UInt64
+        identity: SecIdentity, certificateChain: [SecCertificate] = [], identifier: String, directory: URL,
+        capacity: UInt64
     ) throws {
-        try self.init(directory: directory, capacity: capacity) { signer, message in
+        try self.init(identifier: identifier, directory: directory, capacity: capacity) { signer, message in
             darwin_signer_create(identity, certificateChain as CFArray, &signer, &message)
         }
     }
@@ -75,9 +76,9 @@ public final class DarwinSigner: @unchecked Sendable {
     /// Imports the certificate of the team and its private key, and keeps at most about `capacity` bytes of signed
     /// copies in `directory`, which no other signer may use at the same time.
     public convenience init(
-        pkcs12: Data, password: String, teamIdentifier: String, directory: URL, capacity: UInt64
+        pkcs12: Data, password: String, teamIdentifier: String, identifier: String, directory: URL, capacity: UInt64
     ) throws {
-        try self.init(directory: directory, capacity: capacity) { signer, message in
+        try self.init(identifier: identifier, directory: directory, capacity: capacity) { signer, message in
             pkcs12.withUnsafeBytes {
                 darwin_signer_import($0.baseAddress, $0.count, password, teamIdentifier, &signer, &message)
             }
@@ -85,7 +86,7 @@ public final class DarwinSigner: @unchecked Sendable {
     }
 
     private init(
-        directory: URL, capacity: UInt64,
+        identifier: String, directory: URL, capacity: UInt64,
         create: (inout OpaquePointer?, inout UnsafeMutablePointer<CChar>?) -> Int32
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -93,7 +94,7 @@ public final class DarwinSigner: @unchecked Sendable {
         var message: UnsafeMutablePointer<CChar>?
         try checkDarwin(create(&signer, &message), message: message)
         var cache: OpaquePointer?
-        let code = darwin_signed_cache_create(directory.path, capacity, signer, &cache, &message)
+        let code = darwin_signed_cache_create(directory.path, capacity, signer, identifier, &cache, &message)
         guard let signer, let cache else {
             darwin_signer_free(signer)
             try checkDarwin(code, message: message)

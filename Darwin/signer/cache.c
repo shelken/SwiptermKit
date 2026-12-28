@@ -75,6 +75,7 @@ struct darwin_signed_cache {
     int directory;
     uint64_t capacity;
     const darwin_signer *signer;
+    char *identifier;
     char copy_suffix[HASH_TEXT_SIZE + 16];
     pthread_mutex_t lock;
     pthread_mutex_t evict_lock;
@@ -471,9 +472,9 @@ static int stage_slice(const darwin_signed_cache *cache, const source_slice *sou
     return source_buffer != nullptr ? write_buffer(*fd, source_buffer, source->size) : copy_slice(source, *fd);
 }
 
-static int sign_staged(const darwin_signed_cache *cache, const char *staging, int *fd, const char *identifier,
-                       const uint8_t *page_hashes, size_t page_count, char **error_message) {
-    int error = darwin_macho_sign(*fd, cache->signer, identifier, page_hashes, page_count, error_message);
+static int sign_staged(const darwin_signed_cache *cache, const char *staging, int *fd, const uint8_t *page_hashes,
+                       size_t page_count, char **error_message) {
+    int error = darwin_macho_sign(*fd, cache->signer, cache->identifier, page_hashes, page_count, error_message);
     if (error != 0) {
         return error;
     }
@@ -492,9 +493,8 @@ static int sign_staged(const darwin_signed_cache *cache, const char *staging, in
 static int make_copy(const darwin_signed_cache *cache, const source_slice *source, const uint8_t *source_buffer,
                      const uint8_t *page_hashes, size_t page_count, const char *name, int *fd_out, uint64_t *size_out,
                      char **error_message) {
-    char staging[NAME_MAX], identifier[HASH_TEXT_SIZE];
+    char staging[NAME_MAX];
     staging_name(staging);
-    format_hash(source->digest, identifier);
     int fd = -1;
     int error =
         darwin_error(error_message, "copy", "the file", stage_slice(cache, source, source_buffer, staging, &fd));
@@ -502,7 +502,7 @@ static int make_copy(const darwin_signed_cache *cache, const source_slice *sourc
         error = EAGAIN;
     }
     if (error == 0) {
-        error = sign_staged(cache, staging, &fd, identifier, page_hashes, page_count, error_message);
+        error = sign_staged(cache, staging, &fd, page_hashes, page_count, error_message);
     }
     struct stat status;
     if (error == 0 && fstat(fd, &status) != 0) {
@@ -532,7 +532,7 @@ int darwin_signed_cache_validate(const darwin_signed_cache *cache, char **error_
     }
     int error = darwin_macho_write_sample(fd);
     if (error == 0) {
-        error = sign_staged(cache, staging, &fd, staging, nullptr, 0, error_message);
+        error = sign_staged(cache, staging, &fd, nullptr, 0, error_message);
     }
     if (fd >= 0) {
         close(fd);
@@ -790,7 +790,7 @@ int darwin_signed_cache_open(darwin_signed_cache *cache, int source_fd, off_t sl
 }
 
 int darwin_signed_cache_create(const char *directory, uint64_t capacity, const darwin_signer *signer,
-                               darwin_signed_cache **cache_out, char **error_message) {
+                               const char *identifier, darwin_signed_cache **cache_out, char **error_message) {
     int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         int error = errno;
@@ -823,6 +823,7 @@ int darwin_signed_cache_create(const char *directory, uint64_t capacity, const d
     }
     cache->capacity = capacity;
     cache->signer = signer;
+    cache->identifier = strdup(identifier);
     cache->total_bytes = total_bytes;
     size_t fd_lru_cap = FD_LRU_MIN_SLOTS;
     struct rlimit rl;
@@ -845,9 +846,15 @@ int darwin_signed_cache_create(const char *directory, uint64_t capacity, const d
         }
     }
     cache->fd_lru_cap = fd_lru_cap;
-    char certificate[HASH_TEXT_SIZE];
-    format_hash(darwin_signer_certificate_digest(signer), certificate);
-    snprintf(cache->copy_suffix, sizeof(cache->copy_suffix), "-%s-%d", certificate, TRANSFORM_VERSION);
+    CC_SHA256_CTX hash;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Init(&hash);
+    CC_SHA256_Update(&hash, darwin_signer_certificate_digest(signer), CC_SHA256_DIGEST_LENGTH);
+    CC_SHA256_Update(&hash, identifier, (CC_LONG)strlen(identifier));
+    CC_SHA256_Final(digest, &hash);
+    char identity[HASH_TEXT_SIZE];
+    format_hash(digest, identity);
+    snprintf(cache->copy_suffix, sizeof(cache->copy_suffix), "-%s-%d", identity, TRANSFORM_VERSION);
     pthread_mutex_init(&cache->lock, nullptr);
     pthread_mutex_init(&cache->evict_lock, nullptr);
     *cache_out = cache;
@@ -865,5 +872,6 @@ void darwin_signed_cache_destroy(darwin_signed_cache *cache) {
     close(cache->directory);
     pthread_mutex_destroy(&cache->evict_lock);
     pthread_mutex_destroy(&cache->lock);
+    free(cache->identifier);
     free(cache);
 }

@@ -21,9 +21,10 @@ int darwin_signer_import(const void *pkcs12, size_t size, const char *password, 
 void darwin_signer_free(darwin_signer *signer);
 
 // Keeps signed copies in `directory`, which one cache uses at a time, and removes the least recently used ones once the
-// sum of their file sizes exceeds `capacity`. The signer must outlive the cache.
+// sum of their file sizes exceeds `capacity`. The signer must outlive the cache. The kernel of iOS refuses signatures
+// whose `identifier` no installed provisioning profile of the certificate allows.
 int darwin_signed_cache_create(const char *directory, uint64_t capacity, const darwin_signer *signer,
-                               darwin_signed_cache **cache_out, char **error_message);
+                               const char *identifier, darwin_signed_cache **cache_out, char **error_message);
 void darwin_signed_cache_destroy(darwin_signed_cache *cache);
 int darwin_signed_cache_validate(const darwin_signed_cache *cache, char **error_message);
 // Opens the signed copy of a Mach-O slice for reading, with its signature registered with the kernel. The slice starts

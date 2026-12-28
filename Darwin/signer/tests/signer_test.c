@@ -95,7 +95,7 @@ static int import(const char *path, const char *password, const char *team, darw
 static darwin_signed_cache *create_cache(uint64_t capacity, const darwin_signer *signer) {
     darwin_signed_cache *cache = nullptr;
     CHECK(run("rm -rf cache && mkdir cache") == 0);
-    CHECK(darwin_signed_cache_create("cache", capacity, signer, &cache, nullptr) == 0);
+    CHECK(darwin_signed_cache_create("cache", capacity, signer, "io.nekohasekai.swipterm", &cache, nullptr) == 0);
     return cache;
 }
 
@@ -302,7 +302,7 @@ static void test_cache(const darwin_signer *signer) {
     // Copies outlast the cache object.
     darwin_signed_cache_destroy(cache);
     CHECK(run("touch cache/staging.0") == 0);
-    CHECK(darwin_signed_cache_create("cache", unlimited, signer, &cache, nullptr) == 0);
+    CHECK(darwin_signed_cache_create("cache", unlimited, signer, "io.nekohasekai.swipterm", &cache, nullptr) == 0);
     CHECK(access("cache/staging.0", F_OK) != 0);
     fd = open_signed(cache, "thin", first);
     CHECK(status_of(fd).st_ino == inode);

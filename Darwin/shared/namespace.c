@@ -3,6 +3,7 @@
 #include "shared/container.h"
 #include "shared/descriptors.h"
 #include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -41,133 +42,17 @@ static const char *mount_relative(const darwin_mount *mount, const char *guest) 
     return *suffix == '/' ? suffix + 1 : mount->directory ? strrchr(guest, '/') + 1 : guest;
 }
 
-typedef struct {
-    directory_entry *directory;
-    darwin_attr manifest;
-    darwin_lookup mode;
-    int base_fd;
-    size_t base_offset;
-    bool has_base_fd;
-    bool link;
-    char target[DARWIN_PATH_MAX];
-} lookup_walk;
+void darwin_node_place(darwin_node *node, darwin_mount *mount) {
+    node->mount = mount;
+    strcpy(node->rel, mount_relative(mount, node->guest));
+}
 
-static void walk_set_directory(lookup_walk *walk, directory_entry *entry) {
+static void walk_leave(darwin_walk *walk) {
     if (walk->directory != nullptr) {
         atomic_fetch_sub_explicit(&walk->directory->readers, 1, memory_order_release);
+        walk->directory = nullptr;
     }
-    walk->directory = entry;
-}
-
-static bool same_directory_entry(const struct stat *cached, const struct stat *current) {
-    return cached->st_dev == current->st_dev && cached->st_ino == current->st_ino &&
-           cached->st_gen == current->st_gen && cached->st_birthtimespec.tv_sec == current->st_birthtimespec.tv_sec &&
-           cached->st_birthtimespec.tv_nsec == current->st_birthtimespec.tv_nsec && cached->st_nlink != 0;
-}
-
-static int directory_stat_cached(darwin_mounts *mounts, darwin_node *node, darwin_at at, const char *name,
-                                 lookup_walk *walk, directory_entry **opened) {
-    directory_id parent = {
-        .device = node->host.st_dev,
-        .generation = node->host.st_gen,
-        .inode = node->host.st_ino,
-        .birth = node->host.st_birthtimespec,
-        .change = node->host.st_ctimespec,
-    };
-    directory_bucket *bucket = &mounts->directories[(parent.inode ^ (path_inode(name) >> 1)) % DIRECTORY_BUCKETS];
-    if (strlen(name) > NAME_MAX || atomic_exchange_explicit(&bucket->busy, true, memory_order_acquire)) {
-        return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
-    }
-    directory_entry *matched = nullptr;
-    directory_entry *oldest = nullptr;
-    for (size_t i = 0; i < DIRECTORY_WAYS; ++i) {
-        directory_entry *entry = &bucket->entries[i];
-        if (entry->mount == node->mount && entry->parent.device == parent.device &&
-            entry->parent.inode == parent.inode && strcmp(entry->name, name) == 0) {
-            if (memcmp(&entry->parent, &parent, sizeof(parent)) == 0) {
-                entry->used = ++bucket->clock;
-                if (entry->target[0] != '\0') {
-                    strcpy(walk->target, entry->target);
-                    atomic_store_explicit(&bucket->busy, false, memory_order_release);
-                    return 0;
-                }
-                if (entry->fd < 0) {
-                    entry->fd =
-                        darwin_fd_private(openat(at.fd, at.name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY));
-                    if (entry->fd < 0) {
-                        atomic_store_explicit(&bucket->busy, false, memory_order_release);
-                        return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
-                    }
-                }
-                atomic_fetch_add_explicit(&entry->readers, 1, memory_order_relaxed);
-                atomic_store_explicit(&bucket->busy, false, memory_order_release);
-                if (fstat(entry->fd, &node->host) == 0 && node->host.st_nlink != 0) {
-                    *opened = entry;
-                    return 0;
-                }
-                atomic_fetch_sub_explicit(&entry->readers, 1, memory_order_release);
-                return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
-            }
-            matched = entry;
-            break;
-        }
-        if ((oldest == nullptr || entry->used < oldest->used) &&
-            atomic_load_explicit(&entry->readers, memory_order_acquire) == 0) {
-            oldest = entry;
-        }
-    }
-    struct stat info;
-    int status = fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW);
-    if (matched != nullptr) {
-        if (status == 0 && S_ISDIR(info.st_mode) && matched->fd >= 0) {
-            struct stat current;
-            if (fstat(matched->fd, &current) == 0 && same_directory_entry(&current, &info)) {
-                matched->parent = parent;
-                matched->used = ++bucket->clock;
-                atomic_fetch_add_explicit(&matched->readers, 1, memory_order_relaxed);
-                atomic_store_explicit(&bucket->busy, false, memory_order_release);
-                node->host = current;
-                *opened = matched;
-                return 0;
-            }
-        }
-        oldest = atomic_load_explicit(&matched->readers, memory_order_acquire) == 0 ? matched : nullptr;
-        if (oldest != nullptr && (status != 0 || (!S_ISDIR(info.st_mode) && !S_ISLNK(info.st_mode)))) {
-            if (oldest->fd >= 0) {
-                (close)(oldest->fd);
-                oldest->fd = -1;
-            }
-            oldest->mount = nullptr;
-            oldest->used = 0;
-            oldest->target[0] = '\0';
-        }
-    }
-    if (status == 0 && oldest != nullptr && (S_ISDIR(info.st_mode) || S_ISLNK(info.st_mode))) {
-        if (oldest->fd >= 0) {
-            (close)(oldest->fd);
-            oldest->fd = -1;
-        }
-        oldest->mount = node->mount;
-        oldest->parent = parent;
-        oldest->used = ++bucket->clock;
-        strcpy(oldest->name, name);
-        oldest->target[0] = '\0';
-        if (S_ISLNK(info.st_mode)) {
-            ssize_t length = readlinkat(at.fd, at.name, walk->target, sizeof(walk->target) - 1);
-            if (length > 0) {
-                walk->target[length] = '\0';
-                strcpy(oldest->target, walk->target);
-            } else {
-                walk->target[0] = '\0';
-                oldest->mount = nullptr;
-            }
-        }
-    }
-    atomic_store_explicit(&bucket->busy, false, memory_order_release);
-    if (status == 0 && walk->target[0] == '\0') {
-        node->host = info;
-    }
-    return status;
+    walk->has_base_fd = false;
 }
 
 static int descriptor_number(const char *name) {
@@ -179,33 +64,46 @@ static int descriptor_number(const char *name) {
     return *end == '\0' && fd <= INT_MAX ? (int)fd : -1;
 }
 
-static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *parent, bool intermediate,
-                     lookup_walk *walk) {
+static bool classify(darwin_node *node, darwin_mount *parent, size_t guest_length, darwin_walk *walk) {
+    const darwin_mounts *mounts = node->mounts;
     const char *guest = node->guest;
     node->exists = false;
     node->has_base_fd = false;
-    walk->manifest.mode = 0;
     walk->link = false;
     walk->target[0] = '\0';
     darwin_mount *mount = parent;
-    if (terminal_slave(guest)) {
+    if (guest[0] == '/' && guest[1] == 'd' && terminal_slave(guest)) {
         mount = darwin_mount_covering(mounts, "/dev/tty");
-    } else if (mount == nullptr || (mounts->path_lengths & (UINT64_C(1) << (strlen(guest) % 64))) != 0) {
+    } else if (mount == nullptr) {
         mount = darwin_mount_covering(mounts, guest);
+    } else if ((mounts->path_lengths & (UINT64_C(1) << (guest_length % 64))) != 0) {
+        for (size_t i = 0; i < mounts->count; ++i) {
+            darwin_mount *candidate = mounts->entries[i];
+            if (candidate->guest_length == guest_length && memcmp(guest, candidate->guest, guest_length) == 0) {
+                mount = candidate;
+                break;
+            }
+        }
     }
-    if (mount != parent) {
-        walk_set_directory(walk, nullptr);
-        walk->has_base_fd = false;
+    walk->from_parent = mount == parent;
+    if (!walk->from_parent) {
+        walk_leave(walk);
     }
-    node->mount = mount;
-    strcpy(node->rel, mount_relative(mount, guest));
+    darwin_node_place(node, mount);
     if (mount->options.fd_directory == DARWIN_FD_DIR_PROCESS && guest[mount->guest_length] != '\0') {
         int fd = descriptor_number(node->rel);
         if (fd < 0) {
             errno = ENOENT;
             return false;
         }
-        node->exists = darwin_fd_visible(fd) && fstat(fd, &node->host) == 0;
+        if (darwin_fd_visible(fd)) {
+            darwin_node file = {};
+            int located = mounts->locate == nullptr ? 0 : mounts->locate(mounts, fd, &file);
+            if (located > 0) {
+                node->host = file.host;
+            }
+            node->exists = located > 0 || (located == 0 && fstat(fd, &node->host) == 0);
+        }
 #ifdef DARWIN_WORKER
         if (node->exists) {
             terminal_stat(fd, &node->host);
@@ -215,103 +113,68 @@ static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *par
     }
 #ifdef DARWIN_WORKER
     if (terminal_stat_path(guest, &node->host)) {
-        walk_set_directory(walk, nullptr);
-        walk->has_base_fd = false;
+        walk_leave(walk);
         node->exists = true;
         return true;
     }
 #endif
-    if (intermediate && mount->options.metadata == DARWIN_METADATA_MANIFEST &&
-        (mount->options.flags & MNT_RDONLY) != 0 && (!mount->options.mount_points || guest[0] == '\0') &&
-        darwin_manifest_attr(mount, node->rel, &walk->manifest) && S_ISDIR(walk->manifest.mode)) {
-        walk_set_directory(walk, nullptr);
-        return true;
-    }
-    int saved = errno;
-    darwin_at at = {.fd = node->mount->fd, .name = node->rel};
-    directory_entry *opened = nullptr;
-    int status = -1;
-    if (parent == mount && mount->directory) {
-        const char *slash = strrchr(node->rel, '/');
-        const char *name = slash == nullptr ? node->rel : slash + 1;
-        if (walk->directory != nullptr) {
-            at = (darwin_at){.fd = walk->directory->fd, .name = name};
-        } else if (walk->has_base_fd) {
-            at = (darwin_at){.fd = walk->base_fd, .name = node->rel + walk->base_offset};
-        }
-        if (mount->options.metadata == DARWIN_METADATA_XATTR) {
-            if (intermediate) {
-                status = directory_stat_cached(mounts, node, at, name, walk, &opened);
-            } else {
-                if (walk->mode != LOOKUP_EXCLUSIVE) {
-                    status = fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
-                }
-                if (status != 0 || !S_ISLNK(node->host.st_mode)) {
-                    node->directory = walk->directory;
-                    walk->directory = nullptr;
-                }
-                if (node->directory == nullptr && walk->has_base_fd) {
-                    node->base_fd = walk->base_fd;
-                    node->base_offset = walk->base_offset;
-                    node->has_base_fd = true;
-                }
-            }
-        } else {
-            status = fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
-            if (!intermediate && walk->has_base_fd) {
-                node->base_fd = walk->base_fd;
-                node->base_offset = walk->base_offset;
-                node->has_base_fd = true;
-            }
-        }
-    } else {
-        status = guest[mount->guest_length] == '\0' && mount->directory
-                     ? fstat(mount->fd, &node->host)
-                     : fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
-    }
-    if (walk->target[0] == '\0') {
-        walk_set_directory(walk, opened);
-    }
-    if (status == 0) {
-        node->exists = true;
-        walk->link = walk->target[0] != '\0' || S_ISLNK(node->host.st_mode);
-    } else {
-        errno = saved;
-    }
-    return true;
+    return mount->ops->find(node, walk) == 0;
 }
 
-// The mount that shows the part of the data volume which `host` is in, or nullptr when only the volume itself does.
+// The mount that shows the part of the volume which `host` is in, or nullptr when only the volume itself does.
 static const darwin_mount *firmlink(const darwin_mounts *mounts, const darwin_mount *volume, const char *host) {
+    const darwin_mount *best = nullptr;
     for (size_t index = 0; index < mounts->count; ++index) {
         const darwin_mount *mount = mounts->entries[index];
-        if (mount != volume && mount->volume == volume && path_within(host, mount->host, mount->host_length)) {
-            return mount;
+        if (mount != volume && mount->volume == volume && mount->ops == volume->ops &&
+            (best == nullptr || mount->host_length > best->host_length) &&
+            path_within(host, mount->host, mount->host_length)) {
+            best = mount;
         }
     }
-    return nullptr;
+    return best;
 }
 
-// XNU leaves the data volume where a firmlink leads into it.
-static bool cross_firmlink(const darwin_mounts *mounts, darwin_node *node) {
+static bool guest_path_in_volume(const darwin_mounts *mounts, const darwin_mount *volume, const char *path,
+                                 char guest[DARWIN_PATH_MAX]) {
+    char host[PATH_MAX];
+    if (snprintf(host, sizeof(host), "%s%s", volume->host, path) >= (int)sizeof(host)) {
+        return false;
+    }
+    const darwin_mount *mount = firmlink(mounts, volume, host) ?: volume;
+    return snprintf(guest, DARWIN_PATH_MAX, "%s%s", mount->guest, host + mount->host_length) < DARWIN_PATH_MAX;
+}
+
+static bool cross_firmlink(darwin_node *node) {
     const darwin_mount *volume = node->mount;
     if (strcmp(volume->guest, DARWIN_DATA_VOLUME) != 0) {
         return false;
     }
-    char host[PATH_MAX];
-    if (snprintf(host, sizeof(host), "%s%s", volume->host, node->guest + volume->guest_length) >= (int)sizeof(host)) {
+    char guest[DARWIN_PATH_MAX];
+    if (!guest_path_in_volume(node->mounts, volume, node->guest + volume->guest_length, guest) ||
+        strcmp(guest, node->guest) == 0) {
         return false;
     }
-    const darwin_mount *mount = firmlink(mounts, volume, host);
-    if (mount == nullptr) {
-        return false;
-    }
-    strcpy(node->guest, mount->guest);
+    strcpy(node->guest, guest);
     return true;
 }
 
-static bool append_component(char *guest, const char *component, size_t length) {
-    size_t used = strlen(guest);
+darwin_mount *darwin_mount_of_image(const darwin_mounts *mounts, const void *image) {
+    darwin_mount *part = nullptr;
+    for (size_t index = 0; index < mounts->count; ++index) {
+        darwin_mount *mount = mounts->entries[index];
+        if (mount->options.image == image) {
+            if (mount->host_length == 0) {
+                return mount;
+            }
+            part = part ?: mount;
+        }
+    }
+    return part;
+}
+
+static bool append_component(char *guest, size_t *used_io, const char *component, size_t length) {
+    size_t used = *used_io;
     if (used + 1 + length >= DARWIN_PATH_MAX) {
         errno = ENAMETOOLONG;
         return false;
@@ -319,25 +182,30 @@ static bool append_component(char *guest, const char *component, size_t length) 
     guest[used] = '/';
     memcpy(guest + used + 1, component, length);
     guest[used + 1 + length] = '\0';
+    *used_io = used + 1 + length;
     return true;
 }
 
-static void pop_component(char *guest) {
-    char *slash = strrchr(guest, '/');
-    if (slash != nullptr) {
-        *slash = '\0';
+static void pop_component(char *guest, size_t *used_io) {
+    size_t pos = *used_io;
+    while (pos > 0 && guest[pos - 1] != '/') {
+        --pos;
+    }
+    if (pos > 0) {
+        guest[pos - 1] = '\0';
+        *used_io = pos - 1;
     }
 }
 
 void darwin_node_attr(const darwin_node *node, darwin_attr *attr) {
-    darwin_meta_get(node->mount, -1, node->rel, &node->host, attr);
+    bool base = node->has_base_fd && node->rel[node->base_offset] == '\0';
+    darwin_meta_get(node->mount, base ? node->base_fd : -1, node->rel, &node->host, attr);
 }
 
-static bool enter_directory(const darwin_cred *cred, const darwin_node *node, const lookup_walk *walk,
+static bool enter_directory(const darwin_cred *cred, const darwin_node *node, const darwin_walk *walk,
                             darwin_attr *attr) {
-    if (S_ISDIR(walk->manifest.mode)) {
-        *attr = walk->manifest;
-    } else if (node->exists && S_ISDIR(node->host.st_mode)) {
+    (void)walk;
+    if (node->exists && S_ISDIR(node->host.st_mode)) {
         darwin_node_attr(node, attr);
     } else {
         errno = node->exists ? ENOTDIR : ENOENT;
@@ -378,14 +246,31 @@ void darwin_cwd_invalidate(darwin_mounts *mounts) {
     atomic_store_explicit(&mounts->cwd.busy, false, memory_order_release);
 }
 
-static bool resolve_cwd(darwin_mounts *mounts, uint64_t generation, darwin_node *node) {
+// Places a directory that has no path any more, which ".." still leads out of.
+static bool place_removed(int dirfd, darwin_node *node) {
+    int fd = openat(dirfd, "..", O_SEARCH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    bool located = darwin_node_locate(fd, node);
+    (close)(fd);
+    size_t length = strlen(node->guest);
+    if (!located || snprintf(node->guest + length, sizeof(node->guest) - length, "/%llu", node->host.st_ino) >=
+                        (int)(sizeof(node->guest) - length)) {
+        errno = ENOENT;
+        return false;
+    }
+    darwin_node_place(node, node->mount);
+    return true;
+}
+
+static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
     if (fstatat(AT_FDCWD, ".", &node->host, 0) != 0) {
         return false;
     }
     if (node->host.st_nlink != 0 && !atomic_exchange_explicit(&mounts->cwd.busy, true, memory_order_acquire)) {
-        bool hit = mounts->cwd.valid && mounts->cwd.generation == generation &&
-                   mounts->cwd.device == node->host.st_dev && mounts->cwd.inode == node->host.st_ino &&
-                   mounts->cwd.file_gen == node->host.st_gen &&
+        bool hit = mounts->cwd.valid && mounts->cwd.device == node->host.st_dev &&
+                   mounts->cwd.inode == node->host.st_ino && mounts->cwd.file_gen == node->host.st_gen &&
                    mounts->cwd.birth.tv_sec == node->host.st_birthtimespec.tv_sec &&
                    mounts->cwd.birth.tv_nsec == node->host.st_birthtimespec.tv_nsec;
         if (hit) {
@@ -399,7 +284,7 @@ static bool resolve_cwd(darwin_mounts *mounts, uint64_t generation, darwin_node 
     }
     char host[PATH_MAX];
     if (getcwd(host, sizeof(host)) == nullptr) {
-        return false;
+        return errno == ENOENT && place_removed(AT_FDCWD, node);
     }
     node->mount = darwin_mount_of_host(mounts, host, node->guest);
     if (node->mount == nullptr) {
@@ -411,10 +296,10 @@ static bool resolve_cwd(darwin_mounts *mounts, uint64_t generation, darwin_node 
     }
     strcpy(node->rel, mount_relative(node->mount, node->guest));
     struct stat verify;
-    if (fstatat(AT_FDCWD, ".", &verify, 0) == 0 && verify.st_nlink != 0 && same_directory_entry(&verify, &node->host) &&
+    if (fstatat(AT_FDCWD, ".", &verify, 0) == 0 && verify.st_nlink != 0 &&
+        darwin_same_directory(&verify, &node->host) &&
         !atomic_exchange_explicit(&mounts->cwd.busy, true, memory_order_acquire)) {
         mounts->cwd.valid = true;
-        mounts->cwd.generation = generation;
         mounts->cwd.device = verify.st_dev;
         mounts->cwd.inode = verify.st_ino;
         mounts->cwd.file_gen = verify.st_gen;
@@ -427,44 +312,60 @@ static bool resolve_cwd(darwin_mounts *mounts, uint64_t generation, darwin_node 
     return true;
 }
 
-static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const darwin_cred *cred, const char *root,
-                         int dirfd, const char *path, darwin_node *node, lookup_walk *walk) {
+// Finds the directory that a relative path starts from.
+static bool resolve_base(int dirfd, darwin_node *node, darwin_walk *walk) {
+    int located = node->mounts->locate == nullptr ? 0 : node->mounts->locate(node->mounts, dirfd, node);
+    if (located != 0) {
+        if (located > 0 && !S_ISDIR(node->host.st_mode)) {
+            errno = ENOTDIR;
+            return false;
+        }
+        return located > 0;
+    }
+    if (dirfd == AT_FDCWD) {
+        if (!resolve_cwd(node->mounts, node)) {
+            return false;
+        }
+    } else {
+        if (fstat(dirfd, &node->host) != 0) {
+            return false;
+        }
+        if (!S_ISDIR(node->host.st_mode)) {
+            errno = ENOTDIR;
+            return false;
+        }
+        if (!darwin_node_locate(dirfd, node) && !place_removed(dirfd, node)) {
+            errno = ENOENT;
+            return false;
+        }
+        if (strcmp(node->guest, "/") == 0) {
+            node->guest[0] = '\0';
+        }
+    }
+    node->exists = true;
+    walk->base_fd = dirfd;
+    walk->base_offset = strcmp(node->rel, node->mount->leaf) == 0 ? 0 : strlen(node->rel) + 1;
+    walk->has_base_fd = true;
+    node->base_fd = dirfd;
+    node->base_offset = strlen(node->rel);
+    node->has_base_fd = true;
+    return true;
+}
+
+static bool resolve_with(const darwin_cred *cred, const char *root, int dirfd, const char *path, darwin_lookup mode,
+                         darwin_node *node, darwin_walk *walk) {
     char pending[DARWIN_PATH_MAX];
     const char *cursor = path;
     node->has_parent = false;
     node->has_base_fd = false;
-    strcpy(node->guest, root);
-    bool classified = false;
+    size_t guest_length = strlen(root);
+    memcpy(node->guest, root, guest_length + 1);
     if (path[0] != '/') {
-        if (dirfd == AT_FDCWD) {
-            if (!resolve_cwd(mounts, mount_generation, node)) {
-                return false;
-            }
-        } else {
-            if (fstat(dirfd, &node->host) != 0) {
-                return false;
-            }
-            if (!S_ISDIR(node->host.st_mode)) {
-                errno = ENOTDIR;
-                return false;
-            }
-            if (!darwin_node_locate(dirfd, node)) {
-                errno = ENOENT;
-                return false;
-            }
-            if (strcmp(node->guest, "/") == 0) {
-                node->guest[0] = '\0';
-            }
+        if (!resolve_base(dirfd, node, walk)) {
+            return false;
         }
-        if (node->mount->directory && S_ISDIR(node->host.st_mode)) {
-            node->exists = true;
-            walk->base_fd = dirfd;
-            walk->base_offset = strcmp(node->rel, node->mount->leaf) == 0 ? 0 : strlen(node->rel) + 1;
-            walk->has_base_fd = true;
-            classified = true;
-        }
-    }
-    if (!classified && !classify(mounts, node, nullptr, path[0] == '/', walk)) {
+        guest_length = strlen(node->guest);
+    } else if (!classify(node, nullptr, guest_length, walk)) {
         return false;
     }
     int links = 0;
@@ -478,38 +379,63 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
         const char *end = strchr(cursor, '/');
         size_t component_length = end == nullptr ? strlen(cursor) : (size_t)(end - cursor);
         const char *rest = cursor + component_length;
-        bool last = rest[strspn(rest, "/")] == '\0';
-        bool trailing_slash = last && *rest == '/';
+        walk->last = rest[strspn(rest, "/")] == '\0';
+        walk->creating = false;
+        bool trailing_slash = walk->last && *rest == '/';
         darwin_attr parent;
         if (!enter_directory(cred, node, walk, &parent)) {
             return false;
         }
+        const char *component = cursor;
         cursor = rest;
-        if (component_length == 1 && cursor[-1] == '.') {
+        if (component_length == 1 && component[0] == '.') {
             continue;
         }
-        if (component_length == 2 && cursor[-1] == '.' && cursor[-2] == '.') {
+        if (component_length == 2 && component[0] == '.' && component[1] == '.') {
             if (strcmp(node->guest, root) != 0) {
-                pop_component(node->guest);
+                pop_component(node->guest, &guest_length);
             }
             node->has_parent = false;
-            if (!classify(mounts, node, nullptr, !last, walk)) {
+            if (!classify(node, nullptr, guest_length, walk)) {
                 return false;
             }
             continue;
         }
-        if (!append_component(node->guest, cursor - component_length, component_length) ||
-            !classify(mounts, node, cross_firmlink(mounts, node) ? nullptr : node->mount, !last, walk)) {
+
+        struct {
+            darwin_mount *mount;
+            bool exists;
+            struct stat host;
+            apfs_ino_t ino;
+            apfs_ino_t parent_ino;
+        } directory = {
+            .mount = node->mount,
+            .exists = node->exists,
+            .host = node->host,
+            .ino = node->ino,
+            .parent_ino = node->parent_ino,
+        };
+
+        if (!append_component(node->guest, &guest_length, component, component_length)) {
+            return false;
+        }
+        if (cross_firmlink(node)) {
+            guest_length = strlen(node->guest);
+            directory.mount = nullptr;
+        }
+        walk->creating = walk->last && !trailing_slash && mode == LOOKUP_EXCLUSIVE &&
+                         (cred == nullptr || darwin_cred_permits(cred, &parent, W_OK | X_OK, true));
+        if (!classify(node, directory.mount, guest_length, walk)) {
             return false;
         }
         node->has_parent = true;
         node->parent = parent;
-        if (walk->link && (walk->mode == LOOKUP_NOFOLLOW_ANY ||
-                           (walk->mode == LOOKUP_NOFOLLOW_ANCESTORS && (!last || trailing_slash)))) {
+        if (walk->link &&
+            (mode == LOOKUP_NOFOLLOW_ANY || (mode == LOOKUP_NOFOLLOW_ANCESTORS && (!walk->last || trailing_slash)))) {
             errno = ELOOP;
             return false;
         }
-        if (!walk->link || (last && walk->mode != LOOKUP_FOLLOW && !trailing_slash)) {
+        if (!walk->link || (walk->last && mode != LOOKUP_FOLLOW && !trailing_slash)) {
             if (trailing_slash && node->exists && !S_ISDIR(node->host.st_mode)) {
                 errno = ENOTDIR;
                 return false;
@@ -520,17 +446,16 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
             errno = ELOOP;
             return false;
         }
-        bool kept_parent = walk->target[0] != '\0';
-        if (!kept_parent) {
-            darwin_at at = darwin_node_location(node);
-            ssize_t target_length = readlinkat(at.fd, at.name, walk->target, sizeof(walk->target) - 1);
-            if (target_length <= 0) {
-                errno = target_length == 0 ? ENOENT : errno;
+        size_t target_length = strlen(walk->target);
+        if (target_length == 0) {
+            ssize_t length = darwin_node_ops(node)->readlink(node, -1, walk->target, sizeof(walk->target) - 1);
+            if (length <= 0) {
+                errno = length == 0 ? ENOENT : errno;
                 return false;
             }
+            target_length = (size_t)length;
             walk->target[target_length] = '\0';
         }
-        size_t target_length = strlen(walk->target);
         size_t rest_length = strlen(cursor);
         if (target_length + rest_length >= sizeof(pending)) {
             errno = ENAMETOOLONG;
@@ -538,25 +463,32 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
         }
         memmove(pending + target_length, cursor, rest_length + 1);
         memcpy(pending, walk->target, target_length);
-        if (walk->target[0] == '/') {
-            strcpy(node->guest, root);
-            kept_parent = false;
-        } else {
-            pop_component(node->guest);
-        }
+        cursor = pending;
         node->has_parent = false;
-        if (kept_parent) {
-            if (node->guest[node->mount->guest_length] == '\0') {
-                strcpy(node->rel, node->mount->leaf);
-            } else {
-                pop_component(node->rel);
-            }
-        } else if (!classify(mounts, node, nullptr, true, walk)) {
+        walk->last = false;
+        if (*pending != '/' && node->mount == directory.mount) {
+            pop_component(node->guest, &guest_length);
+            darwin_node_place(node, directory.mount);
+            node->has_base_fd = false;
+            node->exists = directory.exists;
+            node->host = directory.host;
+            node->ino = directory.ino;
+            node->parent_ino = directory.parent_ino;
+            continue;
+        }
+        if (*pending == '/') {
+            guest_length = strlen(root);
+            memcpy(node->guest, root, guest_length + 1);
+        } else {
+            pop_component(node->guest, &guest_length);
+        }
+        if (!classify(node, nullptr, guest_length, walk)) {
             return false;
         }
-        cursor = pending;
     }
-    return !S_ISDIR(walk->manifest.mode) || classify(mounts, node, nullptr, false, walk);
+    walk->last = true;
+    walk->creating = false;
+    return true;
 }
 
 void darwin_node_release(darwin_node *node) {
@@ -569,68 +501,102 @@ void darwin_node_release(darwin_node *node) {
     node->mounts = nullptr;
 }
 
+// Takes over `mounts`.
+static bool resolve(darwin_mounts *mounts, const darwin_cred *cred, const char *root, int dirfd, const char *path,
+                    darwin_lookup mode, darwin_node *node) {
+    darwin_node_release(node);
+    node->mounts = mounts;
+    size_t length = strnlen(path, DARWIN_PATH_MAX);
+    if (length == 0 || length == DARWIN_PATH_MAX) {
+        errno = length == 0 ? ENOENT : ENAMETOOLONG;
+        return false;
+    }
+    darwin_walk walk;
+    walk.directory = nullptr;
+    walk.has_base_fd = false;
+    walk.last = false;
+    walk.creating = false;
+    bool resolved =
+        resolve_with(cred, root, dirfd, path,
+                     mode == LOOKUP_EXCLUSIVE && path[length - 1] == '/' ? LOOKUP_NOFOLLOW : mode, node, &walk);
+    walk_leave(&walk);
+    return resolved;
+}
+
 bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, const char *root, int dirfd,
                          const char *path, darwin_lookup mode, darwin_node *node) {
-    if (path[0] == '\0') {
-        errno = ENOENT;
-        return false;
-    }
-    size_t length = strnlen(path, DARWIN_PATH_MAX);
-    if (length == DARWIN_PATH_MAX) {
-        errno = ENAMETOOLONG;
-        return false;
-    }
-    darwin_node_release(node);
-    darwin_mounts *mounts = darwin_mounts_acquire(container);
-    uint64_t mount_generation = container->registry != nullptr
-                                    ? atomic_load_explicit(&container->registry->mount_generation, memory_order_acquire)
-                                    : 0;
-    node->mounts = mounts;
-    lookup_walk walk;
-    walk.directory = nullptr;
-    walk.manifest.mode = 0;
-    walk.has_base_fd = false;
-    walk.link = false;
-    walk.target[0] = '\0';
-    walk.mode = mode == LOOKUP_EXCLUSIVE && path[length - 1] == '/' ? LOOKUP_NOFOLLOW : mode;
-    bool resolved = resolve_with(mounts, mount_generation, cred, root, dirfd, path, node, &walk);
-    walk_set_directory(&walk, nullptr);
-    return resolved;
+    return resolve(darwin_mounts_acquire(container), cred, root, dirfd, path, mode, node);
+}
+
+bool darwin_mounts_resolve(darwin_mounts *mounts, const char *path, bool follow, darwin_node *node) {
+    atomic_fetch_add_explicit(&mounts->refs, 1, memory_order_relaxed);
+    return resolve(mounts, nullptr, "", AT_FDCWD, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
 }
 
 bool darwin_namespace_resolve(darwin_container *container, const char *path, bool follow, darwin_node *node) {
     return darwin_node_resolve(container, nullptr, "", AT_FDCWD, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
 }
 
-bool darwin_node_sibling(const darwin_node *source, const char *name, darwin_node *target) {
-    darwin_node_release(target);
-    strcpy(target->guest, source->guest);
-    pop_component(target->guest);
-    if (!append_component(target->guest, name, strlen(name))) {
+static bool neighbor(const darwin_node *source, const char *name, darwin_node *target, size_t guest_length,
+                     darwin_walk *walk) {
+    darwin_mount *mount = source->mount;
+    if (!append_component(target->guest, &guest_length, name, strlen(name))) {
         return false;
     }
     target->mounts = source->mounts;
     atomic_fetch_add_explicit(&target->mounts->refs, 1, memory_order_relaxed);
-    target->parent = source->parent;
     target->has_parent = true;
-    lookup_walk walk = {
-        .directory = source->directory,
-        .base_fd = source->base_fd,
-        .base_offset = source->base_offset,
-        .has_base_fd = source->has_base_fd,
-    };
+    target->mount = mount;
+    if (cross_firmlink(target)) {
+        guest_length = strlen(target->guest);
+        mount = nullptr;
+    }
+    bool found = classify(target, mount, guest_length, walk);
+    walk_leave(walk);
+    return found;
+}
+
+bool darwin_node_sibling(const darwin_node *source, const char *name, darwin_node *target) {
+    darwin_node_release(target);
+    size_t guest_length = strlen(source->guest);
+    memcpy(target->guest, source->guest, guest_length + 1);
+    pop_component(target->guest, &guest_length);
+    target->parent = source->parent;
+    target->ino = source->parent_ino;
+    darwin_walk walk;
+    walk.directory = source->directory;
+    walk.base_fd = source->base_fd;
+    walk.base_offset = source->base_offset;
+    walk.has_base_fd = source->has_base_fd;
+    walk.last = true;
+    walk.creating = false;
     if (walk.directory != nullptr) {
         atomic_fetch_add_explicit(&walk.directory->readers, 1, memory_order_relaxed);
     }
-    bool resolved = classify(target->mounts, target, source->mount, false, &walk);
-    walk_set_directory(&walk, nullptr);
-    return resolved;
+    return neighbor(source, name, target, guest_length, &walk);
+}
+
+bool darwin_node_child(const darwin_node *directory, const char *name, darwin_node *target) {
+    darwin_node_release(target);
+    size_t guest_length = strlen(directory->guest);
+    memcpy(target->guest, directory->guest, guest_length + 1);
+    darwin_node_attr(directory, &target->parent);
+    target->ino = directory->ino;
+    target->host = directory->host;
+    darwin_walk walk;
+    walk.directory = nullptr;
+    walk.has_base_fd = false;
+    walk.last = true;
+    walk.creating = false;
+    return neighbor(directory, name, target, guest_length, &walk);
 }
 
 // MARK: - Guest paths
 
-bool darwin_guest_in_mount(const darwin_mount *mount, const char *host, char guest[DARWIN_PATH_MAX]) {
-    if (!path_within(host, mount->host, mount->host_length)) {
+// `path` is one of the host, or one in the image.
+static bool guest_in_mount(const darwin_mount *mount, const void *image, const char *host,
+                           char guest[DARWIN_PATH_MAX]) {
+    if (mount->options.image != image || !path_within(host, mount->host, mount->host_length)) {
         return false;
     }
     int written = snprintf(guest, DARWIN_PATH_MAX, "%s%s", mount->guest, host + mount->host_length);
@@ -643,18 +609,18 @@ bool darwin_guest_in_mount(const darwin_mount *mount, const char *host, char gue
     return true;
 }
 
-static darwin_mount *mount_of_host(const darwin_mounts *mounts, const char *host, bool covered,
+bool darwin_guest_in_mount(const darwin_mount *mount, const char *host, char guest[DARWIN_PATH_MAX]) {
+    return guest_in_mount(mount, nullptr, host, guest);
+}
+
+static darwin_mount *mount_of_path(const darwin_mounts *mounts, const void *image, const char *host, bool covered,
                                    char guest[DARWIN_PATH_MAX]) {
-    if (terminal_slave(host)) {
-        return strlcpy(guest, host, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? darwin_mount_covering(mounts, "/dev/tty")
-                                                                       : nullptr;
-    }
     darwin_mount *best = nullptr;
     char candidate[DARWIN_PATH_MAX];
     for (size_t index = 0; index < mounts->count; ++index) {
         darwin_mount *mount = mounts->entries[index];
         if ((best != nullptr && mount->host_length <= best->host_length) ||
-            !darwin_guest_in_mount(mount, host, candidate) ||
+            !guest_in_mount(mount, image, host, candidate) ||
             (!covered && darwin_mount_covering(mounts, candidate) != mount) ||
             (strcmp(mount->guest, DARWIN_DATA_VOLUME) == 0 && firmlink(mounts, mount, host) != nullptr)) {
             continue;
@@ -665,8 +631,23 @@ static darwin_mount *mount_of_host(const darwin_mounts *mounts, const char *host
     return best;
 }
 
+static darwin_mount *mount_of_host(const darwin_mounts *mounts, const char *host, bool covered,
+                                   char guest[DARWIN_PATH_MAX]) {
+    if (terminal_slave(host)) {
+        return strlcpy(guest, host, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? darwin_mount_covering(mounts, "/dev/tty")
+                                                                       : nullptr;
+    }
+    return mount_of_path(mounts, nullptr, host, covered, guest);
+}
+
 darwin_mount *darwin_mount_of_host(const darwin_mounts *mounts, const char *host, char guest[DARWIN_PATH_MAX]) {
     return mount_of_host(mounts, host, false, guest);
+}
+
+bool darwin_guest_path_in_image(const darwin_mounts *mounts, const void *image, const char *path,
+                                char guest[DARWIN_PATH_MAX]) {
+    return mount_of_path(mounts, image, path, false, guest) != nullptr ||
+           mount_of_path(mounts, image, path, true, guest) != nullptr;
 }
 
 bool darwin_guest_path_from_host(darwin_container *container, const char *host, char guest[DARWIN_PATH_MAX]) {
@@ -689,33 +670,45 @@ bool darwin_guest_path_from_host(darwin_container *container, const char *host, 
 
 // MARK: - Node operations
 
-int darwin_node_host_path(const darwin_node *node, char host[PATH_MAX]) {
-    const darwin_mount *mount = node->mount;
-    int length;
-    if (strcmp(node->rel, mount->leaf) == 0) {
-        length = snprintf(host, PATH_MAX, "%s", mount->host);
-    } else if (mount->directory) {
-        length = snprintf(host, PATH_MAX, "%s/%s", mount->host, node->rel);
-    } else {
-        length = snprintf(host, PATH_MAX, "%s", node->rel);
-    }
-    if (length >= PATH_MAX) {
-        errno = ENAMETOOLONG;
+int darwin_namespace_open(darwin_container *container, const char *path, int flags) {
+    DARWIN_NODE(node);
+    if (!darwin_namespace_resolve(container, path, true, &node)) {
         return -1;
     }
-    return 0;
-}
-
-int darwin_node_open_host(const darwin_node *node, int flags) {
-    if (!node->exists) {
+    if (!node.exists) {
         errno = ENOENT;
         return -1;
     }
-    darwin_at at = darwin_node_location(node);
-    return openat(at.fd, at.name, flags | O_CLOEXEC | (S_ISLNK(node->host.st_mode) ? 0 : O_NOFOLLOW_ANY));
+    return darwin_node_ops(&node)->open(&node, flags, nullptr);
 }
 
-int darwin_namespace_open(darwin_container *container, const char *path, int flags) {
-    DARWIN_NODE(node);
-    return darwin_namespace_resolve(container, path, true, &node) ? darwin_node_open_host(&node, flags) : -1;
+int darwin_node_load(const darwin_node *node, void **content, size_t *size) {
+    if (!node->exists) {
+        return ENOENT;
+    }
+    // Reads up to the end instead of the size, which can change.
+    size_t capacity = (size_t)node->host.st_size + 1;
+    char *buffer = nullptr;
+    for (*size = 0;;) {
+        char *grown = realloc(buffer, capacity);
+        if (grown == nullptr) {
+            free(buffer);
+            return ENOMEM;
+        }
+        buffer = grown;
+        ssize_t length = darwin_node_ops(node)->read_at(node, buffer + *size, capacity - *size, (off_t)*size);
+        if (length < 0) {
+            int error = errno;
+            free(buffer);
+            return error;
+        }
+        *size += (size_t)length;
+        if (*size < capacity) {
+            break;
+        }
+        capacity *= 2;
+    }
+    buffer[*size] = '\0';
+    *content = buffer;
+    return 0;
 }

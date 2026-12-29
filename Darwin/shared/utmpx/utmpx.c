@@ -26,7 +26,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -211,18 +210,18 @@ struct utmpx *darwin_getutxent(struct _utmpx *U) {
     struct utmpx32 ut32;
 
     if (U->fp == NULL) {
-        struct stat st;
+        off_t size;
 
-        if ((U->fp = darwin_utmpx_open(U)) == NULL) {
+        if ((U->fp = U->open(U)) == NULL) {
             goto fail;
         }
 
         /* get file size in order to check if new file */
-        if (fstat(fileno(U->fp), &st) == -1) {
+        if (fseeko(U->fp, 0, SEEK_END) == -1 || (size = ftello(U->fp)) == -1 || fseeko(U->fp, 0, SEEK_SET) == -1) {
             goto failclose;
         }
 
-        if (st.st_size == 0) {
+        if (size == 0) {
             /* new file, add signature record */
             (void)memset(&ut32, 0, sizeof(ut32));
             ut32.ut_type = SIGNATURE;
@@ -361,13 +360,13 @@ struct utmpx *darwin_pututxline(struct _utmpx *U, const struct utmpx *utx) {
              * Replace lockf() with fcntl() and a fixed start
              * value.  We should already be at EOF.
              */
-            if ((fl.l_start = lseek(fileno(U->fp), 0, SEEK_CUR)) < 0) {
+            if ((fl.l_start = ftello(U->fp)) < 0) {
                 return NULL;
             }
             fl.l_len = 0;
             fl.l_whence = SEEK_SET;
             fl.l_type = F_WRLCK;
-            if (fcntl(fileno(U->fp), F_SETLKW, &fl) == -1) {
+            if (U->lock(U, F_SETLKW, &fl) == -1) {
                 return NULL;
             }
             if (fseeko(U->fp, (off_t)0, SEEK_END) == -1) {
@@ -409,7 +408,7 @@ fail:
     if (gotlock) {
         int save = errno;
         fl.l_type = F_UNLCK;
-        if (fcntl(fileno(U->fp), F_SETLK, &fl) == -1) {
+        if (U->lock(U, F_SETLK, &fl) == -1) {
             return NULL;
         }
         errno = save;

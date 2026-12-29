@@ -2,10 +2,11 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/kqueue.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/system/usb.h"
 #include "worker/control.h"
-#include "worker/events.h"
 #include "worker/shim.h"
 #include "worker/stdio.h"
 #include "worker/process.h"
@@ -125,7 +126,7 @@ void terminal_mark_non_terminal(int fd) {
 }
 
 static bool enter(int fd, darwin_pty_handle *handle) {
-    if ((unsigned)fd >= TERMINAL_FDS || !darwin_fd_public(fd)) {
+    if ((unsigned)fd >= TERMINAL_FDS || !darwin_fd_public(fd) || darwin_vfd_is_virtual(fd)) {
         return false;
     }
     if (atomic_load_explicit(&terminals[fd], memory_order_relaxed) == &not_terminal) {
@@ -284,22 +285,41 @@ static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
 }
 
 int guest_close(int fd) {
+    if (darwin_vfd_is_virtual(fd)) {
+        terminal_forget(fd);
+        return darwin_vfd_close(fd);
+    }
     if (!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) {
         return shim_fail(EBADF);
     }
     terminal_forget(fd);
-    events_forget(fd);
+    darwin_kqueue_forget(fd);
     return close(fd);
 }
 
 int guest_dup2(int fd, int target) {
+    bool src_virtual = darwin_vfd_is_virtual(fd);
+    bool dst_virtual = darwin_vfd_is_virtual(target);
+    if (src_virtual || dst_virtual) {
+        if ((!src_virtual &&
+             (!darwin_fd_public(fd) || (!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) ||
+              fcntl(fd, F_GETFD) < 0)) ||
+            (!dst_virtual &&
+             (!darwin_fd_public(target) ||
+              (!terminal_known_fd(target) && (program_host_file(target) || program_guarded_fd(target)))))) {
+            return shim_fail(EBADF);
+        }
+        int vfd_res = darwin_vfd_dup2(fd, target, false);
+        if (vfd_res != -2) {
+            return vfd_res;
+        }
+    }
     if ((!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) ||
         (!terminal_known_fd(target) && (program_host_file(target) || program_guarded_fd(target)))) {
         return shim_fail(EBADF);
     }
     if (fd != target) {
         terminal_forget(target);
-        events_forget(target);
     }
     int result = dup2(fd, target);
     if (result >= 0 && fd != target) {
@@ -430,6 +450,9 @@ bool darwin_terminal_identity(const struct stat *slave, uint32_t *identity) {
 }
 
 static int shim_ttyname_r(int fd, char *buffer, size_t size) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return ENOTTY;
+    }
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
         return isatty(fd) ? ttyname_r(fd, buffer, size) : errno;
@@ -457,6 +480,9 @@ int shim_ptsname_r(int fd, char *buffer, size_t size) {
     darwin_pty_handle handle;
     if (!buffer) {
         return shim_fail(EINVAL);
+    }
+    if (darwin_vfd_is_virtual(fd)) {
+        return shim_fail(ENOTTY);
     }
     if (!enter(fd, &handle)) {
         return shim_fail(fcntl(fd, F_GETFD) < 0 ? EBADF : ENOTTY);
@@ -495,6 +521,9 @@ static char *shim_devname(dev_t device, mode_t type) {
 WORKER_SHIM(devname)
 
 static int check_master(int fd) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return shim_fail(ENOTTY);
+    }
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
         return shim_fail(fcntl(fd, F_GETFD) < 0 ? EBADF : ENOTTY);
@@ -586,6 +615,9 @@ static ssize_t read_terminal(const darwin_pty_handle *handle, int fd, void *buff
 }
 
 ssize_t guest_read(int fd, void *buffer, size_t size) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_read(fd, buffer, size);
+    }
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
         return read(fd, buffer, size);
@@ -597,6 +629,9 @@ ssize_t guest_read(int fd, void *buffer, size_t size) {
 WORKER_SHIM_AS(read, guest_read)
 
 static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_readv(fd, vectors, count);
+    }
     darwin_pty_handle handle;
     if (count <= 0 || !enter(fd, &handle)) {
         return readv(fd, vectors, count);
@@ -642,16 +677,25 @@ static ssize_t written(int fd, ssize_t result) {
 }
 
 ssize_t guest_write(int fd, const void *buffer, size_t size) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_write(fd, buffer, size);
+    }
     return may_write(fd) ? written(fd, write(fd, buffer, size)) : -1;
 }
 WORKER_SHIM_AS(write, guest_write)
 
 static ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_writev(fd, vectors, count);
+    }
     return may_write(fd) ? written(fd, writev(fd, vectors, count)) : -1;
 }
 WORKER_SHIM(writev)
 
 static ssize_t shim_pwrite(int fd, const void *buffer, size_t size, off_t offset) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_pwrite(fd, buffer, size, offset);
+    }
     return may_write(fd) ? pwrite(fd, buffer, size, offset) : -1;
 }
 WORKER_SHIM(pwrite)
@@ -789,6 +833,9 @@ int guest_ioctl(int fd, unsigned long request, ...) {
     va_start(arguments, request);
     void *argument = va_arg(arguments, void *);
     va_end(arguments);
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_ioctl(fd, request, argument);
+    }
     darwin_pty_handle handle;
     if (request == FIONBIO || request == FIOASYNC || request == FIOCLEX || request == FIONCLEX || !enter(fd, &handle)) {
         return ioctl(fd, request, argument);
@@ -808,6 +855,10 @@ int guest_ioctl(int fd, unsigned long request, ...) {
 WORKER_SHIM_AS(ioctl, guest_ioctl)
 
 int guest_isatty(int fd) {
+    if (darwin_vfd_is_virtual(fd)) {
+        errno = ENOTTY;
+        return 0;
+    }
     darwin_pty_handle handle;
     if (enter(fd, &handle)) {
         terminal_leave();
@@ -895,6 +946,9 @@ static int shim_tcflow(int fd, int action) {
 WORKER_SHIM(tcflow)
 
 static int shim_tcsendbreak(int fd, int) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return shim_fail(ENOTTY);
+    }
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
         return isatty(fd) ? 0 : -1;

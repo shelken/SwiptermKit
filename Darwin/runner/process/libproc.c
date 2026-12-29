@@ -2,9 +2,11 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/resolve.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/fs_client.h"
 #include "shared/ports.h"
 #include "shared/proc_info.h"
 #ifdef DARWIN_WORKER
@@ -188,6 +190,12 @@ static bool fd_listed(pid_t pid, int fd) {
     return pid == (getpid)() ? darwin_fd_visible(fd) : darwin_fd_public(fd);
 }
 
+static int fd_info_compare(const void *a, const void *b) {
+    int left = ((const darwin_fd_info *)a)->fd;
+    int right = ((const darwin_fd_info *)b)->fd;
+    return (left > right) - (left < right);
+}
+
 int darwin_member_fds(pid_t pid, darwin_fd_info **out) {
     *out = nullptr;
 #ifdef DARWIN_WORKER
@@ -213,10 +221,14 @@ int darwin_member_fds(pid_t pid, darwin_fd_info **out) {
         }
         capacity *= 2;
     }
+    int saved = errno;
     darwin_fd_info *files = *out;
     int visible = 0;
     bool self = pid == (getpid)();
     for (int i = 0; i < bytes / (int)sizeof(*files); ++i) {
+        if (self && darwin_vfd_is_virtual(files[i].fd)) {
+            continue;
+        }
 #ifdef DARWIN_WORKER
         bool listed =
             self ? darwin_fd_public(files[i].fd) &&
@@ -230,6 +242,24 @@ int darwin_member_fds(pid_t pid, darwin_fd_info **out) {
             files[visible++] = files[i];
         }
     }
+    if (self) {
+        int virtual_count = darwin_vfd_list(nullptr, 0);
+        if (virtual_count > 0) {
+            int *virtual_fds = calloc((size_t)virtual_count, sizeof(int));
+            darwin_fd_info *grown =
+                virtual_fds ? realloc(files, (size_t)(visible + virtual_count) * sizeof(*files)) : nullptr;
+            if (grown) {
+                files = *out = grown;
+                int got = darwin_vfd_list(virtual_fds, virtual_count);
+                for (int i = 0; i < got; ++i) {
+                    files[visible++] = (darwin_fd_info){.fd = virtual_fds[i], .type = XNU_PROX_FDTYPE_VNODE};
+                }
+                qsort(files, (size_t)visible, sizeof(*files), fd_info_compare);
+            }
+            free(virtual_fds);
+        }
+    }
+    errno = saved;
     return visible;
 }
 
@@ -352,6 +382,52 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
     if (call == XNU_PROC_INFO_CALL_PIDFDINFO && !fd_listed(darwin_host_pid(slot, pid), (int)argument)) {
         return shim_fail(EBADF);
     }
+    if (call == XNU_PROC_INFO_CALL_PIDFDINFO && darwin_host_pid(slot, pid) == (getpid)() &&
+        darwin_vfd_is_virtual((int)argument)) {
+        int fd = (int)argument;
+        darwin_vfd_file file;
+        if (!darwin_vfd_get_file(fd, &file)) {
+            return shim_fail(EBADF);
+        }
+        if (flavor == XNU_PROC_PIDFDVNODEINFO || flavor == XNU_PROC_PIDFDVNODEPATHINFO) {
+            int needed = flavor == XNU_PROC_PIDFDVNODEINFO ? (int)sizeof(darwin_vnode_fd_info)
+                                                           : (int)sizeof(darwin_vnode_fd_info) + MAXPATHLEN;
+            if (!buffer) {
+                return needed;
+            }
+            if (size < needed) {
+                return shim_fail(ENOMEM);
+            }
+            struct stat st = {};
+            if (darwin_vfd_fstat(fd, &st) != 0) {
+                return -1;
+            }
+            memset(buffer, 0, (size_t)needed);
+            darwin_vnode_fd_info *vi = buffer;
+            vi->file.fi_openflags = (uint32_t)darwin_vfd_get_status_flags(fd);
+            vi->file.fi_offset = darwin_vfd_lseek(fd, 0, SEEK_CUR);
+            vi->file.fi_type = XNU_PROX_FDTYPE_VNODE;
+            vi->vnode.stat.vst_dev = (uint32_t)st.st_dev;
+            vi->vnode.stat.vst_mode = st.st_mode;
+            vi->vnode.stat.vst_nlink = st.st_nlink;
+            vi->vnode.stat.vst_ino = st.st_ino;
+            vi->vnode.stat.vst_uid = st.st_uid;
+            vi->vnode.stat.vst_gid = st.st_gid;
+            vi->vnode.stat.vst_size = st.st_size;
+            vi->vnode.stat.vst_blocks = st.st_blocks;
+            vi->vnode.stat.vst_blksize = st.st_blksize;
+            vi->vnode.stat.vst_flags = st.st_flags;
+            vi->vnode.fsid[0] = (int32_t)st.st_dev;
+            if (flavor == XNU_PROC_PIDFDVNODEPATHINFO) {
+                char guest[DARWIN_PATH_MAX];
+                if (darwin_vfd_get_path(&file, guest) == 0) {
+                    strlcpy((char *)buffer + sizeof(darwin_vnode_fd_info), guest, MAXPATHLEN);
+                }
+            }
+            return needed;
+        }
+        return shim_fail(ENOTSUP);
+    }
     if (call == XNU_PROC_INFO_CALL_PIDINFO && flavor == XNU_PROC_PIDLISTFDS) {
         if (buffer && size < (int)sizeof(darwin_fd_info)) {
             return shim_fail(ENOMEM);
@@ -392,7 +468,7 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
             struct xnu_socket_fdinfo *info = buffer;
             if (info->soi_family == AF_INET || info->soi_family == AF_INET6) {
                 bool external = false;
-                if (pid == (getpid)() && info->insi_fport != 0) {
+                if (darwin_host_pid(slot, pid) == (getpid)() && info->insi_fport != 0) {
                     struct sockaddr_storage remote = {};
                     socklen_t remote_len = sizeof(remote);
                     external = getpeername((int)argument, (struct sockaddr *)&remote, &remote_len) == 0 &&
@@ -433,7 +509,14 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
     }
     case XNU_PROC_PIDVNODEPATHINFO:
         if (bytes >= 2 * MAXPATHLEN) {
-            guest_path((char *)buffer + bytes / 2 - MAXPATHLEN);
+            char *cwd_slot = (char *)buffer + bytes / 2 - MAXPATHLEN;
+            char cwd_guest[DARWIN_PATH_MAX];
+            if (darwin_host_pid(slot, pid) == (getpid)() && darwin_vfd_getcwd(cwd_guest, sizeof(cwd_guest)) == 0) {
+                memset(cwd_slot, 0, MAXPATHLEN);
+                strlcpy(cwd_slot, cwd_guest, MAXPATHLEN);
+            } else {
+                guest_path(cwd_slot);
+            }
             guest_path((char *)buffer + bytes - MAXPATHLEN);
         }
         break;

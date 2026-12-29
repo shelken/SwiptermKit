@@ -4,8 +4,7 @@
 #include "runner/shim.h"
 #include "runner/system/environment.h"
 #include "runner/system/users.h"
-#include "shared/metadata.h"
-#include "shared/namespace.h"
+#include "shared/volume.h"
 
 #include <crt_externs.h>
 #include <errno.h>
@@ -47,14 +46,7 @@ static int folder_create(const char *path, const darwin_attr *attr) {
     if ((node.mount->options.flags & MNT_RDONLY) != 0) {
         return EROFS;
     }
-    if (mkdirat(node.mount->fd, node.rel, darwin_meta_host_mode(attr->mode)) != 0) {
-        return errno;
-    }
-    struct stat info;
-    if (fstatat(node.mount->fd, node.rel, &info, AT_SYMLINK_NOFOLLOW) == 0) {
-        darwin_meta_set(node.mount, -1, node.rel, &info, attr);
-    }
-    return 0;
+    return darwin_node_ops(&node)->make(&node, attr) == 0 ? 0 : errno;
 }
 
 static char directory_suffix[NAME_MAX + 1];
@@ -124,7 +116,8 @@ void darwin_host_temporary_init(void) {
     char *variables[] = {variable, nullptr};
     DARWIN_NODE(node);
     shim_confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-    if (darwin_node_resolve_at(AT_FDCWD, path, true, &node) && node.exists && darwin_node_host_path(&node, host) == 0) {
+    if (darwin_node_resolve_at(AT_FDCWD, path, true, &node) && node.exists &&
+        darwin_node_ops(&node)->host_path(&node, host) == 0) {
         snprintf(variable, sizeof(variable), "TMPDIR=%s", host);
         *environment = variables;
     } else {

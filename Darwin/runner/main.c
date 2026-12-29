@@ -2,6 +2,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/mounts.h"
 #include "runner/filesystem/root.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/loader.h"
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
@@ -11,7 +12,9 @@
 #include "runner/system/environment.h"
 #include "runner/system/ports.h"
 #include "shared/directory.h"
+#include "shared/fs_client.h"
 #include "shared/log.h"
+#include "shared/volume.h"
 
 #include <crt_externs.h>
 #include <errno.h>
@@ -79,7 +82,11 @@ static int start(const char *run_path, unsigned index, char **error_message) {
             }
         }
     }
+    fs_clients_init(darwin_runtime.run_path, nullptr);
     if ((code = darwin_fd_init()) || (code = darwin_mounts_attach(error_message))) {
+        return code;
+    }
+    if ((code = darwin_vfd_import(getpid(), darwin_guest.transfer))) {
         return code;
     }
     darwin_users_init(&darwin_runtime);
@@ -111,7 +118,7 @@ static void set_locale_path(void) {
     char host[PATH_MAX];
     // Libc appends the names of the encoding and the category to it in a buffer of PATH_MAX.
     if (darwin_node_resolve_at(AT_FDCWD, guest, true, &node) && node.exists &&
-        darwin_node_host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host)) {
+        darwin_node_ops(&node)->host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host)) {
         _PathLocale = strdup(host);
     }
 }

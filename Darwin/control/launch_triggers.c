@@ -1,13 +1,11 @@
 #include "control/launchd.h"
 #include "shared/container.h"
-#include "shared/namespace.h"
+#include "shared/volume.h"
 
-#include <dirent.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <time.h>
-#include <unistd.h>
 
 // MARK: - Times
 
@@ -118,7 +116,9 @@ struct launch_watch {
     char *path;
     watch_kind kind;
     bool exists;
-    dispatch_source_t source;
+    // On the volume of `ops`.
+    darwin_watch *files;
+    const darwin_volume_ops *ops;
     launch_watch *next;
 };
 
@@ -128,16 +128,16 @@ bool launch_path_exists(launch_job *job, const char *path) {
 }
 
 static bool directory_filled(launch_job *job, const char *path) {
-    int fd = darwin_namespace_open(job->domain->server->container, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *listing = fd < 0 ? nullptr : fdopendir(fd);
-    if (!listing) {
+    darwin_container *container = job->domain->server->container;
+    DARWIN_NODE(node);
+    if (!darwin_namespace_resolve(container, path, true, &node) || !node.exists || !S_ISDIR(node.host.st_mode)) {
         return false;
     }
-    bool filled = false;
-    for (struct dirent *entry; !filled && (entry = readdir(listing));) {
-        filled = strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..");
-    }
-    closedir(listing);
+    __block bool filled = false;
+    node.mount->ops->list(&node, ^bool(const char *, uint8_t) {
+        filled = true;
+        return false;
+    });
     return filled;
 }
 
@@ -152,37 +152,48 @@ bool launch_queue_pending(launch_job *job) {
     return false;
 }
 
-static void watch_event(launch_watch *watch);
+static void watch_event(launch_watch *watch, uint32_t events);
+
+static void watch_disarm(launch_watch *watch) {
+    if (watch->files != nullptr) {
+        watch->ops->unwatch(watch->files);
+        watch->files = nullptr;
+    }
+}
 
 // Watches the closest directory that exists until the path does.
 static void watch_arm(launch_watch *watch) {
-    source_cancel(&watch->source);
+    watch_disarm(watch);
     char path[DARWIN_PATH_MAX];
     strlcpy(path, watch->path, sizeof(path));
     darwin_services *server = watch->job->domain->server;
-    int fd = darwin_namespace_open(server->container, path, O_EVTONLY | O_CLOEXEC);
-    watch->exists = fd >= 0;
-    while (fd < 0) {
+    static const uint32_t mask = NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME | NOTE_REVOKE;
+    bool first = true;
+    for (;;) {
+        DARWIN_NODE(node);
+        if (darwin_namespace_resolve(server->container, path, true, &node) && node.exists) {
+            watch->exists = first;
+            watch->ops = node.mount->ops;
+            watch->files =
+                watch->ops->watch(&node, mask, server->queue, ^(uint32_t events) { watch_event(watch, events); });
+            if (watch->files != nullptr) {
+                return;
+            }
+        }
+        first = false;
         char *slash = strrchr(path, '/');
         if (!slash || !slash[1]) {
+            watch->exists = false;
             return;
         }
         slash[slash == path] = '\0';
-        fd = darwin_namespace_open(server->container, path, O_EVTONLY | O_CLOEXEC);
     }
-    unsigned long mask = DISPATCH_VNODE_DELETE | DISPATCH_VNODE_WRITE | DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_ATTRIB |
-                         DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
-    watch->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, mask, server->queue);
-    dispatch_source_set_event_handler(watch->source, ^{ watch_event(watch); });
-    dispatch_source_set_cancel_handler(watch->source, ^{ close(fd); });
-    dispatch_activate(watch->source);
 }
 
-static void watch_event(launch_watch *watch) {
+static void watch_event(launch_watch *watch, uint32_t events) {
     launch_job *job = watch->job;
     bool existed = watch->exists;
-    if (!existed || dispatch_source_get_data(watch->source) &
-                        (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE)) {
+    if (!existed || (events & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE))) {
         watch_arm(watch);
     }
     if (watch->kind == WATCH_STATE) {
@@ -250,7 +261,7 @@ void launch_triggers_stop(launch_job *job) {
     while (job->watches) {
         launch_watch *watch = job->watches;
         job->watches = watch->next;
-        source_cancel(&watch->source);
+        watch_disarm(watch);
         free(watch->path);
         free(watch);
     }

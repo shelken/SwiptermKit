@@ -1,11 +1,14 @@
 #include "control/mount.h"
 
+#include "control/data.h"
 #include "shared/container.h"
 #include "shared/namespace.h"
 #include "shared/proc_info.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/param.h>
 
 static int query_error(int size) {
@@ -103,6 +106,14 @@ static int accept_denial(const darwin_container *container, int error) {
 }
 
 int darwin_mount_check_use(darwin_container *container, const darwin_mount *mount, pid_t *busy) {
+    if (!mount->ops->host_files) {
+        const darwin_data *data = darwin_data_of_device(container, mount->options.image_device);
+        pid_t user = darwin_fs_server_user_of(data->server, mount->host + strspn(mount->host, "/"));
+        if (user != 0 && busy != nullptr) {
+            *busy = user;
+        }
+        return user != 0 ? EBUSY : 0;
+    }
     const darwin_slot *slot = nullptr;
     pid_t member;
     while (darwin_member_next(container->registry, &slot, &member)) {

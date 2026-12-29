@@ -1,4 +1,5 @@
 #include "broker/message.h"
+#include "runner/filesystem/host_files.h"
 #include "worker/events.h"
 #include "worker/process.h"
 #include "worker/shim.h"
@@ -9,6 +10,7 @@
 #include <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <unistd.h>
 
 static void *take_signals(void *) {
@@ -57,6 +59,7 @@ static process_source *process_watch(dispatch_source_t source) {
 static dispatch_source_t shim_dispatch_source_create(dispatch_source_type_t type, uintptr_t handle, uintptr_t mask,
                                                      dispatch_queue_t queue) __attribute__((ns_returns_retained)) {
     if (type != DISPATCH_SOURCE_TYPE_PROC) {
+        darwin_host_file_source(type, handle);
         return dispatch_source_create(type, handle, mask, queue);
     }
     const uintptr_t flags = NOTE_EXIT | NOTE_FORK | NOTE_EXEC | NOTE_SIGNAL | NOTE_EXITSTATUS;

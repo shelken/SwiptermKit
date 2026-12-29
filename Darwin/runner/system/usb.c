@@ -1,5 +1,7 @@
 #include "runner/system/usb.h"
 
+#include "runner/filesystem/vfd.h"
+
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
@@ -209,6 +211,9 @@ static int shim_ioctl(int fd, unsigned long request, ...) {
     va_start(arguments, request);
     void *argument = va_arg(arguments, void *);
     va_end(arguments);
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_ioctl(fd, request, argument);
+    }
     uint32_t terminal;
     if (!serial_port(fd, &terminal)) {
         int result = ioctl(fd, request, argument);
@@ -224,7 +229,7 @@ DARWIN_SHIM(ioctl)
 
 static int shim_tcsetattr(int fd, int action, const struct termios *attributes) {
     uint32_t terminal;
-    if (!serial_port(fd, &terminal)) {
+    if (!darwin_vfd_is_virtual(fd) && !serial_port(fd, &terminal)) {
         return tcsetattr(fd, action, attributes);
     }
     switch (action & ~TCSASOFT) {

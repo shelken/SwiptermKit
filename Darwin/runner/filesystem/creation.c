@@ -1,15 +1,21 @@
 // Host code creates files as the user of the app, which stands for the owner of the container. The guest libraries in
 // front of host libraries call these functions around such code, to give the files to the current user.
-#include "runner/filesystem/resolve.h"
+#include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/nodes.h"
+#include "runner/filesystem/resolve.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     // The length of the part of the path that existed before, and the file if it was the whole path.
@@ -31,8 +37,9 @@ static bool owned(const char *host) {
            (darwin_cred_current()->uid == options->owner && node.has_parent && node.parent.gid == options->group);
 }
 
-static void *creation_begin(const char *host) {
-    if (host == nullptr || *host != '/' || strnlen(host, PATH_MAX) == PATH_MAX) {
+void *darwin_creation_begin(const char *host) {
+    // The program itself creates what is on an image.
+    if (host == nullptr || *host != '/' || strnlen(host, PATH_MAX) == PATH_MAX || darwin_host_path_alias(host)) {
         return nullptr;
     }
     int saved = errno;
@@ -66,16 +73,18 @@ static void *creation_begin(const char *host) {
     errno = saved;
     return token;
 }
-DARWIN_SHIM_AS(swipterm_creation_begin, creation_begin)
+DARWIN_SHIM_AS(swipterm_creation_begin, darwin_creation_begin)
 
 void darwin_host_created(const char *host) {
     char guest[DARWIN_PATH_MAX];
     DARWIN_NODE(node);
     // What moved here can carry the record of its owner.
-    if (darwin_path_to_guest(host, guest) && darwin_node_resolve_at(AT_FDCWD, guest, false, &node) && node.exists &&
-        (node.host.st_flags & darwin_meta_hidden_flags()) == 0) {
-        darwin_node_created(&node, node.host.st_mode);
+    if (!darwin_path_to_guest(host, guest) || !darwin_node_resolve_at(AT_FDCWD, guest, false, &node) || !node.exists ||
+        (node.host.st_flags & darwin_meta_hidden_flags()) != 0) {
+        return;
     }
+    darwin_attr attr = {.uid = darwin_cred_current()->uid, .gid = node.parent.gid, .mode = node.host.st_mode};
+    darwin_node_ops(&node)->set_attr(&node, -1, &attr);
 }
 
 static void give_tree(char *host) {
@@ -92,7 +101,7 @@ static void give_tree(char *host) {
     fts_close(tree);
 }
 
-static void creation_end(void *token) {
+void darwin_creation_end(void *token) {
     creation *created = token;
     if (created == nullptr) {
         return;
@@ -112,4 +121,4 @@ static void creation_end(void *token) {
     free(created);
     errno = saved;
 }
-DARWIN_SHIM_AS(swipterm_creation_end, creation_end)
+DARWIN_SHIM_AS(swipterm_creation_end, darwin_creation_end)

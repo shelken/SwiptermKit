@@ -227,9 +227,13 @@ static int perform(launch_request *request, const launch_verb *verb) {
     }
     request->domain = launch_domain_find(request->server, request->uid);
     char user[256];
-    if (!request->domain && permitted &&
-        darwin_users_name(request->server->container, request->uid, user, sizeof(user))) {
-        request->domain = launch_domain_open(request->server, request->uid);
+    if (!request->domain && permitted) {
+        int error = darwin_users_name(request->server->container, request->uid, user, sizeof(user));
+        if (error == 0) {
+            request->domain = launch_domain_open(request->server, request->uid);
+        } else if (error != ENOENT) {
+            return error;
+        }
     }
     if (!request->domain) {
         return LAUNCH_ERROR_NO_DOMAIN;

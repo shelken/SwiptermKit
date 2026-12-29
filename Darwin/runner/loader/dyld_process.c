@@ -1,5 +1,7 @@
 #include "runner/loader/dyld_process.h"
 
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
@@ -300,7 +302,7 @@ static image_view *image_create(const image_info *record) {
 static void image_release(image_view *image) {
     if (!--image->references) {
         if (image->backing.file) {
-            munmap(image->backing.file, image->backing.file_size);
+            darwin_fd_unmap(image->backing.file, image->backing.file_size);
         }
         free(image);
     }
@@ -309,17 +311,13 @@ static void image_release(image_view *image) {
 static const darwin_image *backing_file(image_view *image) {
     dispatch_once(&image->once, ^{
         const image_info *record = &image->record;
-        DARWIN_NODE(node);
-        if (!darwin_namespace_resolve(&darwin_runtime, record->path, true, &node) || !node.exists) {
-            return;
-        }
-        int fd = darwin_node_open_host(&node, O_RDONLY | O_CLOEXEC);
+        int fd = darwin_namespace_open(&darwin_runtime, record->path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             if (darwin_image_read(&image->backing, fd) != 0 || image->backing.dev != record->dev ||
                 image->backing.ino != record->ino) {
                 image->backing.header = nullptr;
             }
-            close(fd);
+            shim_close(fd);
         }
     });
     return image->backing.header ? &image->backing : nullptr;

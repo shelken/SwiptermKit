@@ -59,10 +59,8 @@ struct xnu_proc_fileinfo {
 
 static_assert(sizeof(struct xnu_proc_fileinfo) == 24);
 
-// struct vnode_fdinfo
+// struct vnode_info
 typedef struct {
-    struct xnu_proc_fileinfo file;
-
     struct {
         uint32_t vst_dev;
         uint16_t vst_mode;
@@ -83,6 +81,23 @@ typedef struct {
     int32_t type;
     int32_t pad;
     int32_t fsid[2];
+} darwin_vnode_info;
+
+// struct proc_regionwithpathinfo
+typedef struct {
+    uint8_t attributes[80];
+    uint64_t address;
+    uint64_t size;
+    darwin_vnode_info vnode;
+    char path[PATH_MAX];
+} darwin_region_info;
+
+static_assert(sizeof(darwin_region_info) == 1272);
+
+// struct vnode_fdinfo
+typedef struct {
+    struct xnu_proc_fileinfo file;
+    darwin_vnode_info vnode;
 } darwin_vnode_fd_info;
 
 static_assert(sizeof(darwin_vnode_fd_info) == 176);

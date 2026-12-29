@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/fs_protocol.h"
 #include "shared/jit_traits.h"
 #include "shared/registry.h"
 
@@ -27,6 +28,7 @@ typedef struct {
     bool session;
     bool proxy;
     bool prepared;
+    fs_transfer_ref transfer;
     darwin_jit_traits jit;
     darwin_program_attributes attributes;
 } darwin_program;

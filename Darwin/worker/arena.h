@@ -66,6 +66,7 @@ void arena_lock(void);
 void arena_unlock(void);
 
 void *arena_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset);
+void *arena_mmap_host(void *address, size_t size, int protection, int flags, int fd, off_t offset);
 void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flags);
 int arena_munmap(void *address, size_t size);
 // Reserves a range that something is about to be mapped at.
@@ -101,6 +102,7 @@ typedef struct {
     uint64_t image_id;
     uint64_t base;
     uint64_t size;
+    off_t data_offset;
 } arena_cached_image;
 
 // Code that comes from a file, which a forked child maps again since the kernel only trusts pages of the file.
@@ -117,7 +119,7 @@ int arena_map_code(void *address, size_t size, int protection, int fd, off_t off
 
 bool arena_find_cached_by_source(const arena_source_key *key, arena_cached_image *out);
 bool arena_find_cached_by_id(uint64_t image_id, arena_cached_image *out);
-void arena_cache_update_source(uint64_t image_id, const arena_source_key *key);
+void arena_cache_update_source(uint64_t image_id, const arena_source_key *key, off_t data_offset);
 bool arena_can_cache_image(void);
 bool arena_can_activate_image(void);
 bool arena_slot_active(uintptr_t base);
@@ -128,8 +130,9 @@ int arena_activate_cached_image(uint64_t image_id);
 int arena_map_image_data(void *address, size_t size, int protection, int fd, off_t offset);
 int arena_map_image_code(uint64_t image_id, void *address, size_t size, int protection, int fd, off_t offset);
 void arena_undo_image_code(uint64_t image_id, uintptr_t address);
-int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key, int code_fd);
+int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key, int code_fd, off_t data_offset);
 int arena_record_image_port(uint64_t image_id, int code_fd);
+int arena_dup_cached_fd(uint64_t image_id);
 void arena_release_image(uintptr_t base, size_t size);
 
 // Require arena_lock() to be held by the caller.

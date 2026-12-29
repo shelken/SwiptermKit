@@ -1,6 +1,7 @@
 #include "runner/sandbox/sandbox.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/profile.h"
 #include "runner/shim.h"
@@ -151,7 +152,7 @@ static char *read_guest_profile(const char *guest_path) {
     }
     struct stat info;
     char *content = nullptr;
-    if (fstat(fd, &info) == 0) {
+    if (shim_fstat(fd, &info) == 0) {
         if (!S_ISREG(info.st_mode)) {
             errno = EINVAL;
         } else {
@@ -159,7 +160,7 @@ static char *read_guest_profile(const char *guest_path) {
         }
     }
     for (size_t offset = 0; content != nullptr;) {
-        ssize_t count = read(fd, content + offset, (size_t)info.st_size - offset);
+        ssize_t count = darwin_fd_read(fd, content + offset, (size_t)info.st_size - offset);
         if (count > 0) {
             offset += (size_t)count;
         } else if (count == 0) {
@@ -170,9 +171,7 @@ static char *read_guest_profile(const char *guest_path) {
             content = nullptr;
         }
     }
-    int saved = errno;
-    (close)(fd);
-    errno = saved;
+    darwin_close_keep_errno(fd);
     return content;
 }
 

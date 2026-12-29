@@ -1,5 +1,6 @@
 #ifndef DARWIN_WORKER
 
+#include "runner/filesystem/vfd.h"
 #include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
@@ -7,6 +8,7 @@
 
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 #include <util.h>
 
@@ -26,7 +28,7 @@ static bool holds_master(pid_t pid, int number) {
         darwin_vnode_fd_info info;
         found = files[i].type == XNU_PROX_FDTYPE_VNODE &&
                 proc_pidfdinfo(pid, files[i].fd, XNU_PROC_PIDFDVNODEINFO, &info, sizeof(info)) == sizeof(info) &&
-                S_ISCHR(info.stat.vst_mode) && (dev_t)info.stat.vst_rdev == makedev(MASTER_MAJOR, number);
+                S_ISCHR(info.vnode.stat.vst_mode) && (dev_t)info.vnode.stat.vst_rdev == makedev(MASTER_MAJOR, number);
     }
     free(files);
     return found;
@@ -91,5 +93,10 @@ static pid_t shim_forkpty(int *master, char *name, struct termios *termios, stru
     return pid;
 }
 DARWIN_SHIM(forkpty)
+
+static int shim_tcgetattr(int fd, struct termios *attributes) {
+    return darwin_vfd_is_virtual(fd) ? darwin_vfd_ioctl(fd, TIOCGETA, attributes) : tcgetattr(fd, attributes);
+}
+DARWIN_SHIM(tcgetattr)
 
 #endif

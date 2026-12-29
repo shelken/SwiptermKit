@@ -4,6 +4,7 @@
 #include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "runner/system/environment.h"
+#include "shared/volume.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 
@@ -173,7 +174,7 @@ static void set_locale_path(void) {
     // Libc appends the names of the encoding and the category to it in a buffer of PATH_MAX.
     // Libc may initialize _PathLocale to a read-only string literal and never frees it.
     bool valid = darwin_node_resolve_at(AT_FDCWD, use_default ? _PATH_LOCALE : guest, true, &node) && node.exists &&
-                 S_ISDIR(node.host.st_mode) && darwin_node_host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host);
+                 S_ISDIR(node.host.st_mode) && darwin_node_ops(&node)->host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host);
     errno = saved;
     if (valid) {
         if (cache_default) {

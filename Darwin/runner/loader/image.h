@@ -29,7 +29,10 @@ typedef struct {
 
 struct darwin_image {
     char *path;
+    // The path of the host, or `path` when the host has no such file.
     char *host_path;
+    // Where the file is in the container after symbolic links.
+    char *real_path;
     const char *install_name;
     dev_t dev;
     ino_t ino;
@@ -73,6 +76,8 @@ struct darwin_image {
     uint32_t minimum_version;
     uint32_t sdk_version;
     bool macos;
+    // Whether it belongs to the system volume.
+    bool system;
     darwin_class_fixup *class_fixups;
     bool header_owned;
     bool exports_owned;

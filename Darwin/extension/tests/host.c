@@ -2,6 +2,7 @@
 
 #include "signer/macho.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -227,24 +228,22 @@ static int run(char *const argv[]) {
 }
 
 // Signs an ad hoc copy, as the kernel of a Mac refuses team identifiers that Apple did not issue.
-static int sign_copy(int source, off_t offset, size_t size, int *fd_out, char path_out[PATH_MAX],
-                     char **error_message) {
+static int sign_copy(const darwin_code_source *source, off_t offset, size_t size, int *fd_out, char path_out[PATH_MAX],
+                     uint8_t digest_out[32], char **error_message) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/extension-test.XXXXXX", getenv("TMPDIR") ?: "/tmp");
     int fd = mkstemp(path);
     if (fd < 0) {
         return errno;
     }
-    static const size_t chunk = 1 << 20;
-    char *buffer = malloc(chunk);
-    int error = 0;
-    for (size_t done = 0; done < size && !error;) {
-        size_t wanted = size - done < chunk ? size - done : chunk;
-        ssize_t count = pread(source, buffer, wanted, offset + (off_t)done);
-        error = count <= 0 || write(fd, buffer, (size_t)count) != count ? EIO : 0;
-        done += count > 0 ? (size_t)count : 0;
+    uint8_t *page_hashes, *buffer;
+    size_t page_count;
+    int error = darwin_hash_slice(source, offset, size, digest_out, &page_hashes, &page_count, &buffer, size);
+    if (!error) {
+        error = darwin_write_exactly(fd, buffer, size, 0);
+        free(page_hashes);
+        free(buffer);
     }
-    free(buffer);
     close(fd);
     if (!error) {
         error = run((char *const[]){"codesign", "--force", "--sign", "-", path, nullptr});
@@ -266,18 +265,18 @@ static int sign_copy(int source, off_t offset, size_t size, int *fd_out, char pa
     return 0;
 }
 
-static int sign(void *context, int source, off_t offset, size_t size, int *fd_out, uint8_t digest_out[32],
-                char **error_message) {
+static int sign(void *context, const darwin_code_source *source, off_t offset, size_t size, int *fd_out,
+                uint8_t digest_out[32], char **error_message) {
     host *host = ((host_async *)context)->owner;
     if (host->refuses) {
         *error_message = strdup("the host refuses to sign");
         return EPERM;
     }
     struct stat info;
-    if (fstat(source, &info) != 0) {
-        return errno;
+    int error = darwin_source_stat(source, &info);
+    if (error) {
+        return error;
     }
-    int error = 0;
     pthread_mutex_lock(&host->signing);
     size_t index = 0;
     while (index < host->signature_count &&
@@ -291,14 +290,7 @@ static int sign(void *context, int source, off_t offset, size_t size, int *fd_ou
         uint8_t digest[32] = {};
         error = index == sizeof(host->signatures) / sizeof(*host->signatures)
                     ? ENOSPC
-                    : sign_copy(source, offset, size, &fd, path, error_message);
-        if (!error) {
-            error = darwin_hash_range(source, offset, size, digest);
-            if (error) {
-                close(fd);
-                unlink(path);
-            }
-        }
+                    : sign_copy(source, offset, size, &fd, path, digest, error_message);
         if (!error) {
             host->signatures[host->signature_count] =
                 (typeof(*host->signatures)){.device = info.st_dev, .file = info.st_ino, .offset = offset, .fd = fd};

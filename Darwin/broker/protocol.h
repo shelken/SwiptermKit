@@ -32,6 +32,7 @@ typedef enum : int32_t {
     BROKER_SET_TIMER,
     BROKER_WATCH_PROC,
     BROKER_UNWATCH_PROC,
+    BROKER_FS_ATTACH,
     BROKER_SIGN_PREPARE,
     BROKER_JIT_AVAILABLE,
     BROKER_USE_JIT,
@@ -47,6 +48,12 @@ typedef enum : int32_t {
     BROKER_PTY_REARM_MARKER,
     BROKER_PTY_MODE,
 } broker_kind;
+
+// Comes with the rights and files of darwin_fs_attachment.
+typedef struct {
+    uint64_t shm_size;
+    uint64_t ring_size;
+} broker_fs_attachment;
 
 typedef struct {
     darwin_assignment_kind kind;
@@ -88,6 +95,7 @@ typedef struct {
     uint32_t flags;
 } broker_watch;
 
+// Comes with a port for the source unless that is a file of an image volume.
 typedef struct {
     int64_t offset;
     uint64_t size;

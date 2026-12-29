@@ -58,9 +58,10 @@ void darwin_services_shutdown(darwin_container *container);
 void darwin_services_free(darwin_container *container);
 void darwin_services_stop(darwin_container *container);
 
+// Takes over `transfer`.
 int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options,
-                         const darwin_cred *cred, const darwin_program_attributes *attributes, pid_t *pid_out,
-                         char **error_message);
+                         const darwin_cred *cred, const darwin_program_attributes *attributes, fs_transfer_ref transfer,
+                         pid_t *pid_out, char **error_message);
 
 bool darwin_command_receive(client *peer, ipc_packet *packet);
 void darwin_command_disconnect(client *peer);

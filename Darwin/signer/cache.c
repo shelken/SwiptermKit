@@ -34,9 +34,10 @@ enum {
 static_assert(CC_SHA256_DIGEST_LENGTH == 32);
 
 static const char staging_prefix[] = "staging.";
-static const char recent_name[] = ".recent-1";
+static const char recent_name[] = ".recent-2";
 
 typedef struct {
+    uint8_t volume_uuid[16];
     dev_t device;
     ino_t inode;
     off_t size;
@@ -48,6 +49,7 @@ typedef struct {
     file_version version;
     off_t offset;
     _Atomic size_t size;
+    uint8_t default_slice;
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     uint64_t last_used;
 } recent_file;
@@ -90,7 +92,7 @@ struct darwin_signed_cache {
 };
 
 typedef struct {
-    int fd;
+    const darwin_code_source *file;
     file_version version;
     off_t offset;
     size_t size;
@@ -149,13 +151,20 @@ static uint64_t next_lru_timestamp(darwin_signed_cache *cache) {
 
 // MARK: - Source files
 
-static int read_version(int fd, file_version *version) {
+static int read_version(const darwin_code_source *file, file_version *version) {
     struct stat status;
-    if (fstat(fd, &status) != 0) {
-        return errno;
+    int error = darwin_source_stat(file, &status);
+    if (error == 0) {
+        *version = (file_version){
+            .device = status.st_dev,
+            .inode = status.st_ino,
+            .size = status.st_size,
+            .modified = status.st_mtimespec,
+            .changed = status.st_ctimespec,
+        };
+        memcpy(version->volume_uuid, file->volume_uuid, sizeof(version->volume_uuid));
     }
-    *version = (file_version){status.st_dev, status.st_ino, status.st_size, status.st_mtimespec, status.st_ctimespec};
-    return 0;
+    return error;
 }
 
 static bool same_time(struct timespec left, struct timespec right) {
@@ -163,13 +172,14 @@ static bool same_time(struct timespec left, struct timespec right) {
 }
 
 static bool same_version(const file_version *left, const file_version *right) {
-    return left->device == right->device && left->inode == right->inode && left->size == right->size &&
+    return memcmp(left->volume_uuid, right->volume_uuid, sizeof(left->volume_uuid)) == 0 &&
+           left->device == right->device && left->inode == right->inode && left->size == right->size &&
            same_time(left->modified, right->modified) && same_time(left->changed, right->changed);
 }
 
 static bool source_changed(const source_slice *source) {
     file_version version;
-    return read_version(source->fd, &version) != 0 || !same_version(&version, &source->version);
+    return read_version(source->file, &version) != 0 || !same_version(&version, &source->version);
 }
 
 static int find_slice(source_slice *source) {
@@ -184,17 +194,24 @@ static int find_slice(source_slice *source) {
     if (page == nullptr) {
         return ENOMEM;
     }
-    ssize_t length = pread(source->fd, page, DARWIN_PAGE_SIZE, 0);
+    size_t length = MIN((size_t)DARWIN_PAGE_SIZE, file_size);
+    int error = darwin_source_read(source->file, page, length, 0);
     size_t offset = 0;
-    int error = length < 0 ? errno : darwin_select_slice(page, (size_t)length, file_size, &offset, &source->size);
+    if (error == 0) {
+        error = darwin_select_slice(page, length, file_size, &offset, &source->size);
+    }
     source->offset = (off_t)offset;
     free(page);
     return error;
 }
 
-static size_t recent_set_index(const source_slice *source) {
+static size_t recent_set_index(const source_slice *source, off_t key_offset) {
+    uint64_t u0 = 0, u1 = 0;
+    memcpy(&u0, source->version.volume_uuid, sizeof(u0));
+    memcpy(&u1, source->version.volume_uuid + sizeof(u0), sizeof(u1));
     uint64_t hash =
-        ((uint64_t)source->version.inode ^ (uint64_t)source->version.device << 32 ^ (uint64_t)source->offset << 16) *
+        (u0 ^ u1 ^ (uint64_t)source->version.inode ^ (uint64_t)source->version.device << 32 ^
+         (uint64_t)key_offset << 16) *
         0x9e3779b97f4a7c15ULL;
     return (size_t)((hash >> 32) % RECENT_SETS);
 }
@@ -213,13 +230,16 @@ static int map_recent(darwin_signed_cache *cache) {
     return error;
 }
 
-static bool recall_digest(darwin_signed_cache *cache, source_slice *source) {
+static bool recall_digest(darwin_signed_cache *cache, source_slice *source, bool default_slice) {
+    off_t key_offset = default_slice ? 0 : source->offset;
     pthread_mutex_lock(&cache->lock);
-    recent_file *set = cache->recent[recent_set_index(source)];
+    recent_file *set = cache->recent[recent_set_index(source, key_offset)];
     bool found = false;
     for (size_t i = 0; i < RECENT_WAYS && !found; ++i) {
-        if (set[i].size == source->size && set[i].offset == source->offset &&
-            same_version(&set[i].version, &source->version)) {
+        size_t entry_size = atomic_load_explicit(&set[i].size, memory_order_acquire);
+        bool matches = default_slice ? (entry_size != 0 && set[i].default_slice != 0)
+                                     : (entry_size == source->size && set[i].offset == source->offset);
+        if (matches && same_version(&set[i].version, &source->version)) {
             memcpy(source->digest, set[i].digest, sizeof(source->digest));
             set[i].last_used = next_lru_timestamp(cache);
             found = true;
@@ -229,13 +249,15 @@ static bool recall_digest(darwin_signed_cache *cache, source_slice *source) {
     return found;
 }
 
-static void remember_digest(darwin_signed_cache *cache, const source_slice *source) {
+static void remember_digest(darwin_signed_cache *cache, const source_slice *source, bool default_slice) {
+    off_t key_offset = default_slice ? 0 : source->offset;
     pthread_mutex_lock(&cache->lock);
-    recent_file *set = cache->recent[recent_set_index(source)];
+    recent_file *set = cache->recent[recent_set_index(source, key_offset)];
     recent_file *entry = &set[0];
     for (size_t i = 0; i < RECENT_WAYS; ++i) {
-        if (set[i].version.inode == source->version.inode && set[i].version.device == source->version.device &&
-            set[i].offset == source->offset) {
+        if (memcmp(set[i].version.volume_uuid, source->version.volume_uuid, sizeof(source->version.volume_uuid)) == 0 &&
+            set[i].version.inode == source->version.inode && set[i].version.device == source->version.device &&
+            set[i].offset == key_offset && set[i].default_slice == (default_slice ? 1u : 0u)) {
             entry = &set[i];
             break;
         }
@@ -246,7 +268,8 @@ static void remember_digest(darwin_signed_cache *cache, const source_slice *sour
     atomic_store_explicit(&entry->size, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     entry->version = source->version;
-    entry->offset = source->offset;
+    entry->offset = key_offset;
+    entry->default_slice = default_slice ? 1u : 0u;
     memcpy(entry->digest, source->digest, sizeof(entry->digest));
     entry->last_used = next_lru_timestamp(cache);
     atomic_store_explicit(&entry->size, source->size, memory_order_release);
@@ -413,20 +436,6 @@ static int open_copy(darwin_signed_cache *cache, const char *name, time_t *last_
     return fd;
 }
 
-static int write_buffer(int fd, const uint8_t *buffer, size_t size) {
-    for (size_t done = 0; done < size;) {
-        ssize_t count = pwrite(fd, buffer + done, size - done, (off_t)done);
-        if (count > 0) {
-            done += (size_t)count;
-        } else if (count == 0) {
-            return EIO;
-        } else if (errno != EINTR) {
-            return errno;
-        }
-    }
-    return 0;
-}
-
 static int copy_slice(const source_slice *source, int fd) {
     uint8_t *buffer = malloc(COPY_SIZE);
     if (buffer == nullptr) {
@@ -434,17 +443,12 @@ static int copy_slice(const source_slice *source, int fd) {
     }
     int error = 0;
     for (size_t done = 0; done < source->size && error == 0;) {
-        ssize_t count = pread(source->fd, buffer, MIN(source->size - done, COPY_SIZE), source->offset + (off_t)done);
-        if (count > 0) {
-            count = pwrite(fd, buffer, (size_t)count, (off_t)done);
-        } else if (count == 0) {
-            error = EIO;
+        size_t chunk = MIN(source->size - done, COPY_SIZE);
+        error = darwin_source_read(source->file, buffer, chunk, source->offset + (off_t)done);
+        if (error == 0) {
+            error = darwin_write_exactly(fd, buffer, chunk, (off_t)done);
         }
-        if (count > 0) {
-            done += (size_t)count;
-        } else if (count < 0 && errno != EINTR) {
-            error = errno;
-        }
+        done += chunk;
     }
     free(buffer);
     return error;
@@ -452,8 +456,8 @@ static int copy_slice(const source_slice *source, int fd) {
 
 static int stage_slice(const darwin_signed_cache *cache, const source_slice *source, const uint8_t *source_buffer,
                        const char *name, int *fd) {
-    if (source->offset == 0 && source->size == (size_t)source->version.size) {
-        if (fclonefileat(source->fd, cache->directory, name, 0) == 0) {
+    if (source->file->fd >= 0 && source->offset == 0 && source->size == (size_t)source->version.size) {
+        if (fclonefileat(source->file->fd, cache->directory, name, 0) == 0) {
             if (fchmodat(cache->directory, name, S_IRUSR | S_IWUSR, 0) != 0) {
                 return errno;
             }
@@ -469,7 +473,8 @@ static int stage_slice(const darwin_signed_cache *cache, const source_slice *sou
     if (*fd < 0) {
         return errno;
     }
-    return source_buffer != nullptr ? write_buffer(*fd, source_buffer, source->size) : copy_slice(source, *fd);
+    return source_buffer != nullptr ? darwin_write_exactly(*fd, source_buffer, source->size, 0)
+                                    : copy_slice(source, *fd);
 }
 
 static int sign_staged(const darwin_signed_cache *cache, const char *staging, int *fd, const uint8_t *page_hashes,
@@ -702,15 +707,22 @@ static void unlock_content(darwin_signed_cache *cache, content_lock *content) {
 }
 
 static int open_version(darwin_signed_cache *cache, source_slice *source, int *fd_out, char **error_message) {
-    int error = find_slice(source);
+    bool default_slice = source->offset == 0 && source->size == 0;
+    int error = default_slice ? 0 : find_slice(source);
     if (error != 0) {
         return error;
     }
     uint8_t *page_hashes = nullptr;
     size_t page_count = 0;
     uint8_t *source_buffer = nullptr;
-    if (!recall_digest(cache, source)) {
-        error = darwin_hash_slice(source->fd, source->offset, source->size, source->digest, &page_hashes, &page_count,
+    if (!recall_digest(cache, source, default_slice)) {
+        if (default_slice) {
+            error = find_slice(source);
+            if (error != 0) {
+                return error;
+            }
+        }
+        error = darwin_hash_slice(source->file, source->offset, source->size, source->digest, &page_hashes, &page_count,
                                   &source_buffer, INLINE_COPY_LIMIT);
         if (error != 0) {
             return error;
@@ -720,7 +732,7 @@ static int open_version(darwin_signed_cache *cache, source_slice *source, int *f
             free(source_buffer);
             return EAGAIN;
         }
-        remember_digest(cache, source);
+        remember_digest(cache, source, default_slice);
     }
     int cached_fd = fd_lru_get(cache, source->digest);
     if (cached_fd >= 0) {
@@ -740,8 +752,13 @@ static int open_version(darwin_signed_cache *cache, source_slice *source, int *f
         bool made = *fd_out < 0;
         uint64_t made_size = 0;
         if (made) {
-            error = make_copy(cache, source, source_buffer, page_hashes, page_count, name, fd_out, &made_size,
-                              error_message);
+            if (source->size == 0) {
+                error = find_slice(source);
+            }
+            if (error == 0) {
+                error = make_copy(cache, source, source_buffer, page_hashes, page_count, name, fd_out, &made_size,
+                                  error_message);
+            }
             last_touched = monotonic_sec();
         }
         if (error == 0) {
@@ -764,17 +781,17 @@ static int open_version(darwin_signed_cache *cache, source_slice *source, int *f
     return error;
 }
 
-int darwin_signed_cache_open(darwin_signed_cache *cache, int source_fd, off_t slice_offset, size_t slice_size,
-                             int *fd_out, uint8_t digest_out[32], char **error_message) {
+int darwin_signed_cache_open(darwin_signed_cache *cache, const darwin_code_source *file, off_t slice_offset,
+                             size_t slice_size, int *fd_out, uint8_t digest_out[32], char **error_message) {
     int error = EAGAIN;
     source_slice source = {};
     for (int attempt = 0; attempt < SOURCE_ATTEMPTS && error == EAGAIN; ++attempt) {
-        source = (source_slice){.fd = source_fd, .offset = slice_offset, .size = slice_size};
+        source = (source_slice){.file = file, .offset = slice_offset, .size = slice_size};
         if (error_message != nullptr) {
             free(*error_message);
             *error_message = nullptr;
         }
-        error = read_version(source_fd, &source.version);
+        error = read_version(file, &source.version);
         if (error != 0) {
             break;
         }

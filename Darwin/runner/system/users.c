@@ -82,13 +82,16 @@ static const user_entry *user_query(const struct darwin_directory *directory, co
 static int passwd_find(const query *request, struct passwd *out, char *buffer, size_t size) {
     const struct darwin_directory *directory = darwin_directory_lock(&darwin_runtime);
     const user_entry *user = user_query(directory, request);
-    int result = user == nullptr ? -1 : passwd_out(user, out, buffer, size);
+    int result = user != nullptr ? passwd_out(user, out, buffer, size) : directory->error ?: -1;
     darwin_directory_unlock(&darwin_runtime);
     return result;
 }
 
 static struct passwd *passwd_static(const query *request) {
     int error = passwd_find(request, &records.passwd, records.passwd_buffer, sizeof(records.passwd_buffer));
+    if (error > 0) {
+        errno = error;
+    }
     return error == 0 ? &records.passwd : nullptr;
 }
 
@@ -187,6 +190,9 @@ static struct group *group_static(const query *request) {
     bool found = group != nullptr && group_out(group, &records.group, records.group_members,
                                                sizeof(records.group_members) / sizeof(records.group_members[0]),
                                                records.group_buffer, sizeof(records.group_buffer)) == 0;
+    if (group == nullptr && directory->error != 0) {
+        errno = directory->error;
+    }
     darwin_directory_unlock(&darwin_runtime);
     return found ? &records.group : nullptr;
 }
@@ -194,7 +200,7 @@ static struct group *group_static(const query *request) {
 static int group_reentrant(const query *request, struct group *out, char *buffer, size_t size, struct group **result) {
     const struct darwin_directory *directory = darwin_directory_lock(&darwin_runtime);
     const group_entry *group = group_query(directory, request);
-    int error = 0;
+    int error = group == nullptr ? directory->error : 0;
     *result = nullptr;
     if (group != nullptr) {
         size_t strings = strlen(group->name) + 3 + strlen(group->members) + 1;
@@ -362,9 +368,9 @@ static void shim_setusershell(void) {
     shim_endusershell();
     int fd = darwin_open_at(AT_FDCWD, "/etc/shells", O_RDONLY | O_CLOEXEC, 0);
     if (fd >= 0) {
-        shells.file = fdopen(fd, "r");
+        shells.file = darwin_fdopen(fd, "r");
         if (!shells.file) {
-            close(fd);
+            shim_close(fd);
         }
     }
     shells.opened = true;

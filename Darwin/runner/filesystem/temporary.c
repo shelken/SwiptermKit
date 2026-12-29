@@ -75,7 +75,7 @@ static char *shim_mkdtempat_np(int dirfd, char *name) {
 }
 DARWIN_SHIM(mkdtempat_np)
 
-static char *shim_mkdtemp(char *name) {
+char *shim_mkdtemp(char *name) {
     return shim_mkdtempat_np(AT_FDCWD, name);
 }
 DARWIN_SHIM(mkdtemp)
@@ -140,9 +140,9 @@ static FILE *shim_tmpfile(void) {
         return nullptr;
     }
     shim_unlink(path);
-    FILE *stream = fdopen(fd, "w+");
+    FILE *stream = darwin_fdopen(fd, "w+");
     if (stream == nullptr) {
-        darwin_close(fd);
+        darwin_close_keep_errno(fd);
     }
     return stream;
 }

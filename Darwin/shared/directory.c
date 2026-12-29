@@ -1,17 +1,14 @@
 #include "shared/directory.h"
 
 #include "shared/container.h"
-#include "shared/descriptors.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
+#include "shared/volume.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 void darwin_users_init(darwin_container *container) {
     pthread_mutex_init(&container->directory_lock, nullptr);
@@ -20,9 +17,6 @@ void darwin_users_init(darwin_container *container) {
 static void directory_free(struct darwin_directory *directory) {
     if (directory == nullptr) {
         return;
-    }
-    if (directory->base >= 0) {
-        (close)(directory->base);
     }
     for (size_t index = 0; index < directory->user_count; ++index) {
         user_entry *user = &directory->users[index];
@@ -133,42 +127,29 @@ static char *shadow_setting(xpc_object_t record) {
     return setting;
 }
 
-static record_stamp directory_stamp(int base, const char *name) {
-    struct stat info;
-    if (fstatat(base, name, &info, 0) != 0) {
-        return (record_stamp){};
-    }
-    return (record_stamp){
-        .id = {.device = info.st_dev, .inode = info.st_ino},
-        .modified = info.st_mtimespec,
-    };
-}
-
 typedef void (*record_visitor)(struct darwin_directory *directory, xpc_object_t record);
 
-static void records_read(int base, const char *kind, struct darwin_directory *directory, record_visitor visit) {
-    int fd = openat(base, kind, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *listing = fd < 0 ? nullptr : fdopendir(fd);
-    if (listing == nullptr) {
-        if (fd >= 0) {
-            (close)(fd);
-        }
-        return;
+static int records_read(const darwin_node *records, struct darwin_directory *directory, record_visitor visit) {
+    if (!records->exists) {
+        return 0;
     }
-    struct dirent *entry;
-    while ((entry = readdir(listing)) != nullptr) {
-        size_t length = strlen(entry->d_name);
-        if (entry->d_name[0] == '.' || length < 7 || strcmp(entry->d_name + length - 6, ".plist") != 0) {
-            continue;
+    __block int error = 0;
+    int listed = darwin_node_ops(records)->list(records, ^bool(const char *name, uint8_t) {
+        size_t length = strlen(name);
+        if (*name == '.' || length < 7 || strcmp(name + length - 6, ".plist") != 0) {
+            return true;
         }
-        xpc_object_t record =
-            darwin_plist_read(openat(dirfd(listing), entry->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        DARWIN_NODE(node);
+        xpc_object_t record = darwin_node_child(records, name, &node) ? darwin_plist_load(&node) : nullptr;
         if (record != nullptr) {
             visit(directory, record);
             xpc_release(record);
+        } else if (errno != ENOENT && errno != EFTYPE) {
+            error = errno;
         }
-    }
-    closedir(listing);
+        return error == 0;
+    });
+    return listed != 0 ? errno : error;
 }
 
 static void user_record_add(struct darwin_directory *directory, xpc_object_t record) {
@@ -212,44 +193,48 @@ static int group_order(const void *left, const void *right) {
     return a->gid < b->gid ? -1 : a->gid > b->gid ? 1 : strcmp(a->name, b->name);
 }
 
+static record_stamp stamp_of(const darwin_node *records) {
+    if (!records->exists) {
+        return (record_stamp){};
+    }
+    return (record_stamp){records->host.st_dev, records->host.st_ino, records->host.st_mtimespec};
+}
+
 static bool same_stamp(record_stamp left, record_stamp right) {
-    return left.id.device == right.id.device && left.id.inode == right.id.inode &&
-           left.modified.tv_sec == right.modified.tv_sec && left.modified.tv_nsec == right.modified.tv_nsec;
+    return left.device == right.device && left.inode == right.inode && darwin_same_time(left.modified, right.modified);
 }
 
 struct darwin_directory *darwin_directory_lock(darwin_container *container) {
     pthread_mutex_lock(&container->directory_lock);
     struct darwin_directory *directory = container->directory;
-    DARWIN_NODE(node);
-    bool present = darwin_namespace_resolve(container, DARWIN_DIRECTORY_PATH, true, &node) && node.exists &&
-                   S_ISDIR(node.host.st_mode);
-    if (!present && directory != nullptr && directory->base < 0) {
-        return directory;
+    DARWIN_NODE(base);
+    DARWIN_NODE(users);
+    DARWIN_NODE(groups);
+    dev_t device = 0;
+    int error = 0;
+    if (!darwin_namespace_resolve(container, DARWIN_DIRECTORY_PATH, true, &base)) {
+        error = errno == ENOENT || errno == ENOTDIR ? 0 : errno;
+    } else if (base.exists && S_ISDIR(base.host.st_mode)) {
+        device = base.mount->device;
+        if (!darwin_node_child(&base, "users", &users) || !darwin_node_child(&base, "groups", &groups)) {
+            error = errno;
+        }
     }
-    if (present && directory != nullptr && directory->base >= 0 && directory->device == node.mount->device &&
-        directory->base_id.device == node.host.st_dev && directory->base_id.inode == node.host.st_ino &&
-        same_stamp(directory->users_stamp, directory_stamp(directory->base, "users")) &&
-        same_stamp(directory->groups_stamp, directory_stamp(directory->base, "groups"))) {
+    record_stamp users_stamp = stamp_of(&users);
+    record_stamp groups_stamp = stamp_of(&groups);
+    if (directory != nullptr && directory->error == 0 && error == 0 && directory->device == device &&
+        same_stamp(directory->users_stamp, users_stamp) && same_stamp(directory->groups_stamp, groups_stamp)) {
         return directory;
     }
     directory_free(directory);
     directory = calloc(1, sizeof(*directory));
-    directory->base = present ? darwin_fd_private(darwin_node_open_host(&node, O_RDONLY | O_DIRECTORY)) : -1;
-    struct stat info;
-    if (directory->base >= 0 && fstat(directory->base, &info) != 0) {
-        (close)(directory->base);
-        directory->base = -1;
-    }
-    if (directory->base >= 0) {
-        directory->device = node.mount->device;
-        directory->base_id = (directory_file_id){.device = info.st_dev, .inode = info.st_ino};
-        directory->users_stamp = directory_stamp(directory->base, "users");
-        directory->groups_stamp = directory_stamp(directory->base, "groups");
-        records_read(directory->base, "users", directory, user_record_add);
-        records_read(directory->base, "groups", directory, group_record_add);
-        qsort(directory->users, directory->user_count, sizeof(user_entry), user_order);
-        qsort(directory->groups, directory->group_count, sizeof(group_entry), group_order);
-    }
+    directory->device = device;
+    directory->users_stamp = users_stamp;
+    directory->groups_stamp = groups_stamp;
+    directory->error = error ?: records_read(&users, directory, user_record_add);
+    directory->error = directory->error ?: records_read(&groups, directory, group_record_add);
+    qsort(directory->users, directory->user_count, sizeof(user_entry), user_order);
+    qsort(directory->groups, directory->group_count, sizeof(group_entry), group_order);
     container->directory = directory;
     return directory;
 }
@@ -335,7 +320,11 @@ int darwin_memberships_locked(const struct darwin_directory *directory, const ch
     return count;
 }
 
-bool darwin_users_login(darwin_container *container, const char *name, darwin_cred *cred) {
+static int lookup_error(const struct darwin_directory *directory, bool found) {
+    return found ? 0 : directory->error ?: ENOENT;
+}
+
+int darwin_users_login(darwin_container *container, const char *name, darwin_cred *cred) {
     const struct darwin_directory *directory = darwin_directory_lock(container);
     const user_entry *user = darwin_user_by_name(directory, name);
     if (user != nullptr) {
@@ -351,22 +340,24 @@ bool darwin_users_login(darwin_container *container, const char *name, darwin_cr
         cred->ngroups = count < (int)DARWIN_NGROUPS ? (uint32_t)count : DARWIN_NGROUPS;
         strlcpy(cred->login, name, sizeof(cred->login));
     }
+    // Without all groups, the program would lack permissions.
+    int error = directory->error ?: (user != nullptr ? 0 : ENOENT);
     darwin_directory_unlock(container);
-    return user != nullptr;
+    return error;
 }
 
-bool darwin_users_name(darwin_container *container, uid_t uid, char *name, size_t size) {
+int darwin_users_name(darwin_container *container, uid_t uid, char *name, size_t size) {
     const struct darwin_directory *directory = darwin_directory_lock(container);
     const user_entry *user = darwin_user_by_uid(directory, uid);
     if (user != nullptr) {
         strlcpy(name, user->name, size);
     }
+    int error = lookup_error(directory, user != nullptr);
     darwin_directory_unlock(container);
-    return user != nullptr;
+    return error;
 }
 
-bool darwin_users_home(darwin_container *container, uid_t uid, char home[DARWIN_PATH_MAX],
-                       char shell[DARWIN_PATH_MAX]) {
+int darwin_users_home(darwin_container *container, uid_t uid, char home[DARWIN_PATH_MAX], char shell[DARWIN_PATH_MAX]) {
     const struct darwin_directory *directory = darwin_directory_lock(container);
     const user_entry *user = darwin_user_by_uid(directory, uid);
     bool found = user != nullptr && user->home != nullptr;
@@ -376,6 +367,7 @@ bool darwin_users_home(darwin_container *container, uid_t uid, char home[DARWIN_
     if (found && shell != nullptr) {
         strlcpy(shell, user->shell != nullptr ? user->shell : "", DARWIN_PATH_MAX);
     }
+    int error = lookup_error(directory, found);
     darwin_directory_unlock(container);
-    return found;
+    return error;
 }

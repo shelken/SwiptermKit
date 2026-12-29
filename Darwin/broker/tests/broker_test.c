@@ -516,16 +516,58 @@ static int program_openpty(void) {
 static const char sign_error[] = "the slice is unknown";
 static const char start_error[] = "the module is missing";
 
+static const uint64_t fs_shm_magic = 0x5357495041504653ULL;
+
+static const dev_t fs_device = 0x5150;
+
+static int program_attach_volume(void) {
+    darwin_fs_attachment fs;
+    CHECK(darwin_client_fs_attach(guest.broker, fs_device + 1, &fs) == ENXIO);
+    CHECK(!darwin_client_fs_attach(guest.broker, fs_device, &fs));
+    CHECK(fs.shm_size == vm_page_size && fs.ring_size == vm_page_size);
+    vm_address_t address = 0;
+    CHECK(vm_map(mach_task_self(), &address, fs.shm_size, 0, VM_FLAGS_ANYWHERE, fs.shm_ro_entry, 0, false, VM_PROT_READ,
+                 VM_PROT_READ, VM_INHERIT_NONE) == KERN_SUCCESS);
+    CHECK(*(const uint64_t *)address == fs_shm_magic);
+    vm_deallocate(mach_task_self(), address, fs.shm_size);
+    address = 0;
+    CHECK(vm_map(mach_task_self(), &address, fs.ring_size, 0, VM_FLAGS_ANYWHERE, fs.ring_rw_entry, 0, false,
+                 VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) == KERN_SUCCESS);
+    *(uint64_t *)address = 0x1234;
+    vm_deallocate(mach_task_self(), address, fs.ring_size);
+    mach_port_deallocate(mach_task_self(), fs.shm_ro_entry);
+    mach_port_deallocate(mach_task_self(), fs.ring_rw_entry);
+    close(fs.doorbell_fd);
+    close(fs.vnode_fd);
+    close(fs.image_ro_fd);
+    return 0;
+}
+
+static int program_sign_volume(void) {
+    struct stat source = {.st_dev = fs_device, .st_ino = 777, .st_size = 4096};
+    darwin_prepared_image prepared = {};
+    darwin_prepared_image again = {};
+    char *message = nullptr;
+    CHECK(!darwin_client_sign_prepare(guest.broker, -1, &source, 64, 128, 16384, &prepared, &message) && !message);
+    CHECK(prepared.fd >= 0 && prepared.image_id != 0 && prepared.slot_base != 0 && prepared.slot_size >= 16384);
+    CHECK(!darwin_client_sign_prepare(guest.broker, -1, &source, 64, 128, 16384, &again, &message) && !message);
+    CHECK(again.fd >= 0 && again.image_id == prepared.image_id && again.slot_base == prepared.slot_base);
+    close(again.fd);
+    close(prepared.fd);
+    return 0;
+}
+
 static int program_sign(void) {
     struct stat source, copy;
     int fd = open("/bin/ls", O_RDONLY);
     darwin_prepared_image prepared = {};
     darwin_prepared_image rejected = {};
     char *message = nullptr;
-    CHECK(fd >= 0 && !darwin_client_sign_prepare(guest.broker, fd, 64, 128, 16384, &prepared, &message) && !message);
+    CHECK(fd >= 0 && !fstat(fd, &source));
+    CHECK(!darwin_client_sign_prepare(guest.broker, fd, &source, 64, 128, 16384, &prepared, &message) && !message);
     CHECK(prepared.fd >= 0 && prepared.image_id != 0 && prepared.slot_base != 0 && prepared.slot_size >= 16384);
-    CHECK(!fstat(fd, &source) && !fstat(prepared.fd, &copy) && source.st_ino == copy.st_ino);
-    CHECK(darwin_client_sign_prepare(guest.broker, fd, 0, 0, 16384, &rejected, &message) == EINVAL);
+    CHECK(!fstat(prepared.fd, &copy) && source.st_ino == copy.st_ino);
+    CHECK(darwin_client_sign_prepare(guest.broker, fd, &source, 0, 0, 16384, &rejected, &message) == EINVAL);
     CHECK(message && !strcmp(message, sign_error));
     free(message);
     close(prepared.fd);
@@ -538,6 +580,8 @@ static const struct {
     int (*run)(void);
 } programs[] = {
     {"sign", program_sign},
+    {"attach_volume", program_attach_volume},
+    {"sign_volume", program_sign_volume},
     {"exit", program_exit},
     {"tainted_exit", program_tainted_exit},
     {"crash", program_crash},
@@ -646,6 +690,8 @@ typedef struct {
     char executable[PATH_MAX];
     pid_t workers[1024];
     bool broken;
+    int fs_attached;
+    int fs_ended;
     int launches;
     int start_error;
     pid_t exited;
@@ -662,7 +708,8 @@ static void worker_launch(void *context, uint64_t worker, mach_port_t bootstrap)
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
-    char *const arguments[] = {host->executable, host->broken ? "broken-worker" : "worker", nullptr};
+    const char *mode = host->broken ? "broken-worker" : "worker";
+    char *const arguments[] = {host->executable, (char *)mode, nullptr};
     pid_t process;
     CHECK(posix_spawn(&process, host->executable, &actions, &attributes, arguments, environ) == 0);
     posix_spawn_file_actions_destroy(&actions);
@@ -713,17 +760,61 @@ static void pty_changed(void *context, uint32_t, darwin_pty_event events) {
     pthread_mutex_unlock(&host->lock);
 }
 
-static int sign(void *, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out, uint8_t digest_out[32],
-                char **error_message) {
-    if (slice_offset != 64 || slice_size != 128) {
+static int sign(void *, int source_fd, dev_t device, ino_t inode, off_t slice_offset, size_t slice_size, int *fd_out,
+                uint8_t digest_out[32], char **error_message) {
+    if (slice_offset != 64 || slice_size != 128 || (source_fd < 0 && (device != fs_device || inode != 777))) {
         *error_message = strdup(sign_error);
         return EINVAL;
     }
-    if (digest_out) {
-        memset(digest_out, 0x42, 32);
-    }
-    *fd_out = dup(source_fd);
+    memset(digest_out, 0x42, 32);
+    *fd_out = source_fd < 0 ? open("/bin/ls", O_RDONLY | O_CLOEXEC) : dup(source_fd);
     return *fd_out < 0 ? errno : 0;
+}
+
+static int fs_attach_worker(void *context, uint64_t, dev_t device, darwin_fs_attachment *out) {
+    if (device != fs_device) {
+        return ENXIO;
+    }
+    host *host = context;
+    vm_address_t shm = 0, ring = 0;
+    CHECK(vm_allocate(mach_task_self(), &shm, vm_page_size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
+    CHECK(vm_allocate(mach_task_self(), &ring, vm_page_size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
+    *(uint64_t *)shm = fs_shm_magic;
+    memory_object_size_t size = vm_page_size;
+    mach_port_t shm_entry = MACH_PORT_NULL, ring_entry = MACH_PORT_NULL;
+    CHECK(mach_make_memory_entry_64(mach_task_self(), &size, shm, VM_PROT_READ, &shm_entry, MACH_PORT_NULL) ==
+          KERN_SUCCESS);
+    size = vm_page_size;
+    CHECK(mach_make_memory_entry_64(mach_task_self(), &size, ring, VM_PROT_READ | VM_PROT_WRITE, &ring_entry,
+                                    MACH_PORT_NULL) == KERN_SUCCESS);
+    vm_deallocate(mach_task_self(), shm, vm_page_size);
+    vm_deallocate(mach_task_self(), ring, vm_page_size);
+    int d_pipe[2], v_pipe[2];
+    CHECK(pipe(d_pipe) == 0 && pipe(v_pipe) == 0);
+    close(d_pipe[0]);
+    close(v_pipe[1]);
+    int img_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(img_fd >= 0);
+    *out = (darwin_fs_attachment){
+        .shm_ro_entry = shm_entry,
+        .shm_size = vm_page_size,
+        .ring_rw_entry = ring_entry,
+        .ring_size = vm_page_size,
+        .doorbell_fd = d_pipe[1],
+        .vnode_fd = v_pipe[0],
+        .image_ro_fd = img_fd,
+    };
+    pthread_mutex_lock(&host->lock);
+    ++host->fs_attached;
+    pthread_mutex_unlock(&host->lock);
+    return 0;
+}
+
+static void fs_worker_ended(void *context, uint64_t) {
+    host *host = context;
+    pthread_mutex_lock(&host->lock);
+    ++host->fs_ended;
+    pthread_mutex_unlock(&host->lock);
 }
 
 static void open_host(host *host, size_t idle, bool broken) {
@@ -738,6 +829,8 @@ static void open_host(host *host, size_t idle, bool broken) {
         .callbacks = {worker_launch, worker_kill, worker_ended, process_started, process_ended, process_exited,
                       pty_changed, nullptr},
         .sign = sign,
+        .fs_attach_worker = fs_attach_worker,
+        .fs_worker_ended = fs_worker_ended,
         .process_used = process_used,
         .context = host,
         .worker_data = worker_data,
@@ -847,6 +940,16 @@ static int count_launches(host *host) {
     return launches;
 }
 
+static void run_fs(void) {
+    static host host;
+    open_host(&host, 2, false);
+    run(&host, "attach_volume", 0);
+    run(&host, "sign_volume", 0);
+    darwin_broker_destroy(host.broker);
+    CHECK(host.fs_attached > 0 && host.fs_ended == host.fs_attached);
+    printf("ok fs attach\n");
+}
+
 // Workers that cannot start are not launched over and over, and a process that needs one learns why.
 static void run_broken(void) {
     static host host;
@@ -894,6 +997,7 @@ int main(int argc, char **argv) {
     run(&host, "openpty", 0);
     run_terminal(&host);
     darwin_broker_destroy(host.broker);
+    run_fs();
     run_broken();
     printf("all passed\n");
     return 0;

@@ -1,6 +1,5 @@
 #include "extension/tests/host.h"
 
-#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <removefile.h>
@@ -259,21 +258,23 @@ static const struct {
     {"signed", test_signed, true},
 };
 
-static bool prepare_data(const char *data, char **files) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/opt", data);
-    char *message = nullptr;
-    if (swipterm_darwin_data_create(data, &message) != 0) {
-        fprintf(stderr, "%s\n", message);
-        return false;
-    }
-    if (mkdir(path, 0755) != 0) {
+static bool install_files(swipterm_darwin_container *container, char **files) {
+    int err = swipterm_darwin_make_directory(container, "/opt", 0755, true);
+    if (err != 0) {
+        errno = err;
         return false;
     }
     for (; *files; ++files) {
+        struct stat st;
+        if (stat(*files, &st) != 0) {
+            return false;
+        }
         const char *name = strrchr(*files, '/');
-        snprintf(path, sizeof(path), "%s/opt/%s", data, name ? name + 1 : *files);
-        if (copyfile(*files, path, nullptr, COPYFILE_ALL) != 0) {
+        char guest[PATH_MAX];
+        snprintf(guest, sizeof(guest), "/opt/%s", name ? name + 1 : *files);
+        err = swipterm_darwin_copy_from_host(container, *files, guest, st.st_mode & ALLPERMS);
+        if (err != 0) {
+            errno = err;
             return false;
         }
     }
@@ -293,14 +294,24 @@ int main(int argc, char **argv) {
         return 1;
     }
     snprintf(data, sizeof(data), "%s/data", directory);
-    if (!prepare_data(data, argv + 4)) {
-        perror(data);
+    char *message = nullptr;
+    if (swipterm_darwin_data_create(data, SWIPTERM_DARWIN_DATA_APFS, &message) != 0 ||
+        swipterm_darwin_data_prepare(argv[3], data, nullptr, nullptr, &message) != 0) {
+        fprintf(stderr, "%s\n", message ?: data);
+        free(message);
+        removefile(directory, nullptr, REMOVEFILE_RECURSIVE);
         return 1;
     }
     for (size_t index = 0; index < sizeof(parts) / sizeof(*parts); ++index) {
         if (strcmp(parts[index].name, argv[1]) == 0) {
             static host host;
             host_open(&host, argv[2], argv[3], data, parts[index].sign);
+            if (!install_files(host.container, argv + 4)) {
+                perror("/opt");
+                host_close(&host);
+                removefile(directory, nullptr, REMOVEFILE_RECURSIVE);
+                return 1;
+            }
             parts[index].run(&host);
             host_close(&host);
         }

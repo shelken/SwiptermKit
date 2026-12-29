@@ -9,21 +9,22 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let run: URL
         let hostname: String
         let workers: DarwinWorkers?
-        let systemRoot: URL?
+        let systemImage: URL?
         let listenersHandler: @Sendable ([DarwinListener]) -> Void
+        let failureHandler: @Sendable (any Error) -> Void
 
-        /// Runs processes in `workers`, or else with the runner in the app's bundle, which needs
-        /// ``DarwinRuntime/isSupported``. Without a `systemRoot`, the app's bundle must contain the system.
         public init(
-            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, systemRoot: URL? = nil,
-            listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in }
+            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, systemImage: URL? = nil,
+            listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in },
+            failureHandler: @escaping @Sendable (any Error) -> Void
         ) {
             self.data = data
             self.run = run
             self.hostname = hostname
             self.workers = workers
-            self.systemRoot = systemRoot
+            self.systemImage = systemImage
             self.listenersHandler = listenersHandler
+            self.failureHandler = failureHandler
         }
     }
 
@@ -33,6 +34,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     private let state = NSLock()
     private var registeredCommands: [CommandBox] = []
     private var isInstallingXcode = false
+    private var memoryPressure: (any DispatchSourceMemoryPressure)?
 
     public var fileSystem: DarwinFileSystem {
         DarwinFileSystem(runtime: self)
@@ -46,14 +48,22 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         runner.map { swipterm_darwin_supported($0.path) } ?? false
     }
 
-    public static func cleanup(run: URL) throws {
-        var message: UnsafeMutablePointer<CChar>?
-        let code = swipterm_darwin_cleanup(run.path, &message)
-        try checkDarwin(code, message: message)
+    public static func cleanup(run: URL) async throws {
+        try await withVolumeAccess {
+            var message: UnsafeMutablePointer<CChar>?
+            let code = swipterm_darwin_cleanup(run.path, &message)
+            try checkDarwin(code, message: message)
+        }
     }
 
-    public init(_ configuration: Configuration) throws {
-        callbacks = ContainerCallbacks(listenersHandler: configuration.listenersHandler)
+    public init(_ configuration: Configuration) async throws {
+        guard let systemImage = configuration.systemImage ?? DarwinSystem.imageURL else {
+            throw POSIXError(.ENOENT)
+        }
+        try await DarwinDataVolume(url: configuration.data).prepare(systemImage: systemImage)
+        await VolumeAccess.shared.begin()
+        defer { VolumeAccess.shared.end() }
+        callbacks = ContainerCallbacks(configuration)
         let callbacks = swipterm_darwin_callbacks(
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
                 CommandBox.start(context, DarwinInvocationEndpoint(pointer: invocation!), argc, argv, envp, workingDirectory, (input, output, error))
@@ -68,6 +78,10 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             usb_released: { context in
                 Unmanaged<USBAttachment>.fromOpaque(context!).takeRetainedValue().released()
             },
+            data_failed: { context, code, message in
+                Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue()
+                    .fail(darwinError(code, message: message))
+            },
             context: Unmanaged.passUnretained(callbacks).toOpaque()
         )
         guard let runner = configuration.workers == nil ? Self.runner?.path : "" else {
@@ -77,7 +91,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
         let code = runner.withCString { runner in
-            (configuration.systemRoot ?? DarwinSystem.root).withUnsafeFileSystemRepresentation { system in
+            systemImage.withUnsafeFileSystemRepresentation { system in
                 configuration.data.withUnsafeFileSystemRepresentation { data in
                     configuration.run.withUnsafeFileSystemRepresentation { run in
                         configuration.hostname.withCString { hostname in
@@ -102,15 +116,75 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         }
         try checkDarwin(code, message: message)
         container.open(handle!)
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, let event = self.state.withLock({ self.memoryPressure?.data }) else {
+                return
+            }
+            self.handleMemoryPressure(critical: event.contains(.critical))
+        }
+        state.withLock { memoryPressure = source }
+        source.activate()
+        VolumeAccess.shared.add(self)
     }
 
-    public func shutdown() {
-        guard let handle = container.close() else {
-            return
+    deinit {
+        memoryPressure?.cancel()
+    }
+
+    func suspend() async throws {
+        try await withContainer { handle in
+            var message: UnsafeMutablePointer<CChar>?
+            let code = swipterm_darwin_suspend(handle, &message)
+            try checkDarwin(code, message: message)
         }
-        swipterm_darwin_destroy(handle)
+    }
+
+    func resume() async throws {
+        try await withContainer { handle in
+            var message: UnsafeMutablePointer<CChar>?
+            let code = swipterm_darwin_resume(handle, &message)
+            try checkDarwin(code, message: message)
+        }
+    }
+
+    func fail(_ error: any Error) {
+        callbacks.fail(error)
+    }
+
+    public func handleMemoryPressure(critical: Bool) {
+        try? container.use { handle in
+            swipterm_darwin_memory_pressure(handle, critical)
+        }
+    }
+
+    /// Throws when the container couldn't store all of its changes, though it is shut down nevertheless.
+    public func shutdown() async throws {
+        await VolumeAccess.shared.begin()
+        defer { VolumeAccess.shared.end() }
+        VolumeAccess.shared.remove(self)
+        let source = state.withLock {
+            let existing = memoryPressure
+            memoryPressure = nil
+            return existing
+        }
+        source?.cancel()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { [container] in
+                if let handle = container.close() {
+                    swipterm_darwin_destroy(handle)
+                }
+                continuation.resume()
+            }
+        }
         workers?.stop()
         registeredCommands.removeAll()
+        if let error = callbacks.failure {
+            throw error
+        }
     }
 
     func withContainer<Result: Sendable>(
@@ -259,11 +333,30 @@ public struct DarwinListener: Sendable {
     }
 }
 
-private final class ContainerCallbacks: Sendable {
+private final class ContainerCallbacks: @unchecked Sendable {
     let listenersHandler: @Sendable ([DarwinListener]) -> Void
+    private let lock = NSLock()
+    private let failureHandler: @Sendable (any Error) -> Void
+    private var reportedFailure: (any Error)?
 
-    init(listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void) {
-        self.listenersHandler = listenersHandler
+    var failure: (any Error)? {
+        lock.withLock { reportedFailure }
+    }
+
+    init(_ configuration: DarwinRuntime.Configuration) {
+        listenersHandler = configuration.listenersHandler
+        failureHandler = configuration.failureHandler
+    }
+
+    func fail(_ error: any Error) {
+        let isFirst = lock.withLock {
+            guard reportedFailure == nil else { return false }
+            reportedFailure = error
+            return true
+        }
+        if isFirst {
+            failureHandler(error)
+        }
     }
 }
 
@@ -344,9 +437,12 @@ func checkDarwin(_ code: Int32, message: UnsafeMutablePointer<CChar>? = nil) thr
     defer {
         free(message)
     }
-    guard code != 0 else {
-        return
+    if code != 0 {
+        throw darwinError(code, message: message)
     }
+}
+
+func darwinError(_ code: Int32, message: UnsafePointer<CChar>?) -> POSIXError {
     let description = message.map { [NSLocalizedDescriptionKey: String(cString: $0)] } ?? [:]
-    throw POSIXError(POSIXErrorCode(rawValue: code)!, userInfo: description)
+    return POSIXError(POSIXErrorCode(rawValue: code)!, userInfo: description)
 }

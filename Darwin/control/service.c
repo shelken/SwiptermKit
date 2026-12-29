@@ -1,11 +1,9 @@
 #include "control/backend.h"
-#include "control/files.h"
 #include "control/launchd.h"
 #include "shared/directory.h"
 #include "shared/log.h"
-#include "shared/metadata.h"
-#include "shared/namespace.h"
 #include "shared/usage.h"
+#include "shared/volume.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
@@ -93,7 +91,7 @@ static const char **service_environment(darwin_container *container, const servi
     xpc_dictionary_set_string(environment, "USER", user);
     xpc_dictionary_set_string(environment, "LOGNAME", user);
     char home[DARWIN_PATH_MAX], shell[DARWIN_PATH_MAX];
-    if (darwin_users_home(container, uid, home, shell)) {
+    if (darwin_users_home(container, uid, home, shell) == 0) {
         xpc_dictionary_set_string(environment, "HOME", home);
         xpc_dictionary_set_string(environment, "SHELL", shell);
     }
@@ -171,26 +169,31 @@ static darwin_program_attributes service_attributes(xpc_object_t plist) {
     return attributes;
 }
 
-static int open_output(darwin_container *container, const char *path, const darwin_cred *cred, mode_t mask) {
+static int open_standard_file(darwin_container *container, const char *path, int target, const darwin_cred *cred,
+                              mode_t mask, int *host_out, fs_transfer_ref *transfer) {
     DARWIN_NODE(node);
     if (!darwin_namespace_resolve(container, path, true, &node)) {
-        return -1;
+        return errno;
     }
+    bool output = target != STDIN_FILENO;
     if (!node.exists) {
-        mode_t mode = S_IFREG | (DEFFILEMODE & ~mask);
-        int error = node.mount->options.flags & MNT_RDONLY
-                        ? EROFS
-                        : darwin_file_provide(node.mount->fd, node.rel, "", 0, darwin_meta_host_mode(mode));
-        if (error) {
-            errno = error;
-            return -1;
+        if (!output) {
+            return ENOENT;
         }
-        darwin_attr attr = {.uid = cred->uid, .gid = cred->groups[0], .mode = mode};
-        if (fstatat(node.mount->fd, node.rel, &node.host, AT_SYMLINK_NOFOLLOW) == 0) {
-            darwin_meta_set(node.mount, -1, node.rel, &node.host, &attr);
+        if ((node.mount->options.flags & MNT_RDONLY) != 0) {
+            return EROFS;
+        }
+        darwin_attr attr = {
+            .uid = cred->uid,
+            .gid = cred->groups[0],
+            .mode = S_IFREG | (DEFFILEMODE & ~mask),
+        };
+        if (node.mount->ops->make(&node, &attr) != 0) {
+            return errno;
         }
     }
-    return darwin_namespace_open(container, path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    return darwin_spawn_file_open(container, &node, output ? O_WRONLY | O_APPEND : O_RDONLY, target, host_out,
+                                  transfer);
 }
 
 static int service_spawn(darwin_container *container, const service_options *options, uid_t *uid, pid_t *pid,
@@ -198,25 +201,33 @@ static int service_spawn(darwin_container *container, const service_options *opt
     xpc_object_t plist = options->plist;
     char user[256], path[DARWIN_PATH_MAX];
     const char *name = options->uid == LAUNCH_SYSTEM ? plist_string(plist, "UserName") : nullptr;
+    int error = 0;
     if (name) {
         strlcpy(user, name, sizeof(user));
-    } else if (!darwin_users_name(container, options->uid == LAUNCH_SYSTEM ? 0 : options->uid, user, sizeof(user))) {
-        return ENOENT;
+    } else {
+        error = darwin_users_name(container, options->uid == LAUNCH_SYSTEM ? 0 : options->uid, user, sizeof(user));
+    }
+    if (error != 0) {
+        return error;
     }
     darwin_cred cred;
-    if (!darwin_users_login(container, user, &cred)) {
-        return darwin_error(error_message, "find the user", user, ENOENT);
+    error = darwin_users_login(container, user, &cred);
+    if (error != 0) {
+        return darwin_error(error_message, "find the user", user, error);
     }
     *uid = cred.uid;
     const char *group = options->uid == LAUNCH_SYSTEM ? plist_string(plist, "GroupName") : nullptr;
     if (group) {
-        const group_entry *entry = darwin_group_by_name(darwin_directory_lock(container), group);
+        const struct darwin_directory *directory = darwin_directory_lock(container);
+        const group_entry *entry = darwin_group_by_name(directory, group);
         if (entry) {
             cred.rgid = cred.svgid = cred.groups[0] = entry->gid;
+        } else {
+            error = directory->error ?: ENOENT;
         }
         darwin_directory_unlock(container);
-        if (!entry) {
-            return darwin_error(error_message, "find the group", group, ENOENT);
+        if (error != 0) {
+            return darwin_error(error_message, "find the group", group, error);
         }
     }
     xpc_object_t arguments = xpc_dictionary_get_array(plist, "ProgramArguments");
@@ -242,7 +253,7 @@ static int service_spawn(darwin_container *container, const service_options *opt
     };
     static const char *const descriptors[] = {"_StandardInFd", "_StandardOutFd", "_StandardErrorFd"};
     static const char *const files[] = {"StandardInPath", "StandardOutPath", "StandardErrorPath"};
-    int error = 0;
+    fs_transfer_ref transfer = {};
     for (int i = 0; !error && i < 3; ++i) {
         int fd = xpc_dictionary_dup_fd(plist, descriptors[i]);
         if (fd >= 0) {
@@ -254,14 +265,17 @@ static int service_spawn(darwin_container *container, const service_options *opt
         if (!file) {
             continue;
         }
-        spawn.stdio[i] = i ? open_output(container, file, &cred, attributes.umask)
-                           : darwin_namespace_open(container, file, O_RDONLY | O_CLOEXEC);
-        if (spawn.stdio[i] < 0 && (i || errno != ENOENT)) {
-            error = darwin_error(error_message, "open", file, errno);
+        spawn.stdio[i] = -1;
+        error = open_standard_file(container, file, i, &cred, attributes.umask, &spawn.stdio[i], &transfer);
+        if (error == ENOENT && i == STDIN_FILENO) {
+            error = 0;
         }
+        darwin_error(error_message, "open", file, error);
     }
     if (!error) {
-        error = darwin_spawn_service(container, &spawn, &cred, &attributes, pid, error_message);
+        error = darwin_spawn_service(container, &spawn, &cred, &attributes, transfer, pid, error_message);
+    } else {
+        darwin_spawn_transfer_abort(container, transfer);
     }
     for (int i = 0; i < 3; ++i) {
         if (spawn.stdio[i] >= 0 && spawn.stdio[i] != options->socket) {

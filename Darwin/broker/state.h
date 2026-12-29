@@ -121,6 +121,7 @@ struct worker {
     worker_state state;
     bool recycling;
     bool killed;
+    bool fs_attached;
     mach_port_t channel;
     mach_port_t control;
     mach_port_t task;
@@ -249,6 +250,7 @@ typedef enum {
     CALLBACK_LAUNCH,
     CALLBACK_KILL,
     CALLBACK_ENDED,
+    CALLBACK_FS_WORKER_ENDED,
     CALLBACK_STARTED,
     CALLBACK_PROCESS_ENDED,
     CALLBACK_EXITED,

@@ -1,5 +1,6 @@
 #include "runner/loader/signature.h"
 
+#include "runner/filesystem/vfd.h"
 #include "shared/plist.h"
 
 #include <fcntl.h>
@@ -143,7 +144,8 @@ void darwin_signature_detach(darwin_image *image) {
 }
 
 static bool read_exactly(int fd, void *buffer, size_t size, off_t offset) {
-    return pread(fd, buffer, size, offset) == (ssize_t)size;
+    ssize_t n = darwin_fd_pread(fd, buffer, size, offset);
+    return n == (ssize_t)size;
 }
 
 static xpc_object_t read_entitlements(int fd, off_t offset, size_t available) {
@@ -171,7 +173,8 @@ static xpc_object_t read_entitlements(int fd, off_t offset, size_t available) {
 
 void darwin_signature_read_jit(int fd, off_t offset, size_t size, darwin_jit_traits *jit) {
     uint8_t slots[SUPERBLOB_HEADER + READ_SLOTS * SLOT_SIZE];
-    ssize_t length = pread(fd, slots, size < sizeof(slots) ? size : sizeof(slots), offset);
+    size_t want = size < sizeof(slots) ? size : sizeof(slots);
+    ssize_t length = darwin_fd_pread(fd, slots, want, offset);
     if (length < (ssize_t)SUPERBLOB_HEADER || OSReadBigInt32(slots, 0) != DARWIN_CSMAGIC_EMBEDDED_SIGNATURE) {
         return;
     }
@@ -265,11 +268,11 @@ static uint8_t *adhoc_signature(const darwin_image *image, size_t *size) {
     return output;
 }
 
-bool darwin_signature_register(const darwin_image *image, int fd) {
-    if (image->signature == nullptr) {
+bool darwin_signature_register(const darwin_image *image, int fd, off_t file_start) {
+    if (image->signature == nullptr || darwin_vfd_is_virtual(fd)) {
         return false;
     }
-    fsignatures_t request = {.fs_file_start = image->slice - image->file};
+    fsignatures_t request = {.fs_file_start = file_start};
     uint8_t *signature = adhoc_signature(image, &request.fs_blob_size);
     if (signature != nullptr) {
         request.fs_blob_start = signature;

@@ -2,9 +2,11 @@
 #include "control/launchd.h"
 #include "control/mount.h"
 #include "shared/log.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -30,8 +32,6 @@ static int mount_directory(darwin_container *container, ipc_packet *packet) {
     if (!source || !path) {
         return EINVAL;
     }
-    char host[PATH_MAX];
-    int error = swipterm_darwin_host_path(container, source, true, false, host);
     darwin_mount_options options = {
         .flags = MNT_RDONLY | MNT_NOSUID,
         .metadata = DARWIN_METADATA_NONE,
@@ -39,7 +39,30 @@ static int mount_directory(darwin_container *container, ipc_packet *packet) {
         .removable = true,
         .device = (dev_t)packet->header.id,
     };
-    return error ?: darwin_mount_add(container, host, path, &options, nullptr);
+    DARWIN_NODE(node);
+    char shown[PATH_MAX];
+    if (!darwin_namespace_resolve(container, source, true, &node)) {
+        return errno;
+    }
+    if (!node.exists) {
+        return ENOENT;
+    }
+    const darwin_mount *mount = node.mount;
+    if (mount->ops->host_files) {
+        if (mount->ops->host_path(&node, shown) != 0) {
+            return errno;
+        }
+    } else {
+        if (snprintf(shown, sizeof(shown), "%s%s", mount->host, node.guest + mount->guest_length) >=
+            (int)sizeof(shown)) {
+            return ENAMETOOLONG;
+        }
+        options.metadata = DARWIN_METADATA_NATIVE;
+        options.ops = mount->ops;
+        options.image = mount->options.image;
+        options.image_device = mount->options.image_device;
+    }
+    return darwin_mount_add(container, shown, path, &options, nullptr);
 }
 
 static bool client_receive(client *peer, ipc_packet *packet) {

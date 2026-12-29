@@ -89,7 +89,6 @@ int darwin_registry_map(darwin_container *container, bool create, char **error_m
     }
     container->registry = registry;
     container->system_path = registry->system_path;
-    container->data_path = registry->data_path;
     container->runner_path = registry->runner_path;
     return 0;
 }

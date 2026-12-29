@@ -86,6 +86,15 @@ static int call_message(mach_port_t broker, broker_message *message, bool interr
     return error;
 }
 
+static void packet_free(broker_packet *packet) {
+    for (size_t index = 0; index < packet->message.port_count; ++index) {
+        if (MACH_PORT_VALID(packet->message.ports[index])) {
+            mach_port_deallocate(mach_task_self(), packet->message.ports[index]);
+        }
+    }
+    broker_packet_dispose(packet);
+}
+
 static int call_text(mach_port_t broker, broker_kind kind, const void *data, size_t size, const char *text, void *reply,
                      size_t reply_size) {
     broker_packet packet;
@@ -121,23 +130,14 @@ int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *ide
     if (!error && packet.message.size > capacity) {
         error = EMSGSIZE;
     }
-    if (!error && packet.message.size) {
+    if (!error) {
         memcpy(data, packet.message.data, packet.message.size);
-    }
-    size_t taken = 0;
-    if (!error && packet.message.port_count > 0) {
-        if (MACH_PORT_VALID(worker_xpc_broker_port)) {
-            mach_port_deallocate(mach_task_self(), worker_xpc_broker_port);
-        }
-        worker_xpc_broker_port = packet.message.ports[0];
-        taken = 1;
-    }
-    for (size_t index = taken; index < packet.message.port_count; ++index) {
-        if (MACH_PORT_VALID(packet.message.ports[index])) {
-            mach_port_deallocate(mach_task_self(), packet.message.ports[index]);
+        if (packet.message.port_count > 0) {
+            worker_xpc_broker_port = packet.message.ports[0];
+            packet.message.ports[0] = MACH_PORT_NULL;
         }
     }
-    broker_packet_dispose(&packet);
+    packet_free(&packet);
     mach_port_deallocate(mach_task_self(), control);
     mach_port_deallocate(mach_task_self(), ports[1]);
     if (error) {
@@ -360,45 +360,67 @@ int darwin_client_unwatch_process(mach_port_t broker, uint64_t id) {
     return call(broker, BROKER_UNWATCH_PROC, &options, sizeof(options), nullptr, 0);
 }
 
-int darwin_client_sign_prepare(mach_port_t broker, int source_fd, off_t slice_offset, size_t slice_size, size_t vmsize,
-                               darwin_prepared_image *out, char **error_message) {
-    *out = (darwin_prepared_image){.fd = -1};
-    struct stat status;
-    if (fstat(source_fd, &status) != 0) {
-        return errno;
+int darwin_client_fs_attach(mach_port_t broker, dev_t device, darwin_fs_attachment *out) {
+    broker_message message = {.kind = BROKER_FS_ATTACH, .data = &device, .size = sizeof(device)};
+    broker_packet packet;
+    int error = call_message(broker, &message, false, &packet);
+    if (!error) {
+        broker_fs_attachment reply;
+        memcpy(&reply, packet.message.data, sizeof(reply));
+        mach_port_t *ports = packet.message.ports;
+        *out = (darwin_fs_attachment){
+            .shm_ro_entry = ports[0],
+            .shm_size = reply.shm_size,
+            .ring_rw_entry = ports[1],
+            .ring_size = reply.ring_size,
+            .doorbell_fd = fileport_makefd(ports[2]),
+            .vnode_fd = fileport_makefd(ports[3]),
+            .image_ro_fd = fileport_makefd(ports[4]),
+        };
+        if (out->doorbell_fd < 0 || out->vnode_fd < 0 || out->image_ro_fd < 0) {
+            error = errno;
+            close(out->doorbell_fd);
+            close(out->vnode_fd);
+            close(out->image_ro_fd);
+        } else {
+            ports[0] = ports[1] = MACH_PORT_NULL;
+        }
     }
-    mach_port_t source;
-    if (fileport_makeport(source_fd, &source) < 0) {
+    packet_free(&packet);
+    return error;
+}
+
+int darwin_client_sign_prepare(mach_port_t broker, int source_fd, const struct stat *source, off_t slice_offset,
+                               size_t slice_size, size_t vmsize, darwin_prepared_image *out, char **error_message) {
+    *out = (darwin_prepared_image){.fd = -1};
+    mach_port_t port = MACH_PORT_NULL;
+    if (source_fd >= 0 && fileport_makeport(source_fd, &port) < 0) {
         return errno;
     }
     broker_sign_prepare options = {
         .offset = slice_offset,
         .size = slice_size,
         .vmsize = vmsize,
-        .dev = (uint64_t)status.st_dev,
-        .ino = status.st_ino,
-        .file_size = status.st_size,
-        .mtime_sec = status.st_mtimespec.tv_sec,
-        .mtime_nsec = status.st_mtimespec.tv_nsec,
-        .ctime_sec = status.st_ctimespec.tv_sec,
-        .ctime_nsec = status.st_ctimespec.tv_nsec,
+        .dev = (uint64_t)source->st_dev,
+        .ino = source->st_ino,
+        .file_size = source->st_size,
+        .mtime_sec = source->st_mtimespec.tv_sec,
+        .mtime_nsec = source->st_mtimespec.tv_nsec,
+        .ctime_sec = source->st_ctimespec.tv_sec,
+        .ctime_nsec = source->st_ctimespec.tv_nsec,
     };
     broker_message message = {
-        .kind = BROKER_SIGN_PREPARE, .data = &options, .size = sizeof(options), .ports = &source, .port_count = 1};
+        .kind = BROKER_SIGN_PREPARE,
+        .data = &options,
+        .size = sizeof(options),
+        .ports = &port,
+        .port_count = source_fd >= 0 ? 1 : 0,
+    };
     broker_packet packet;
     int error = call_message(broker, &message, false, &packet);
-    mach_port_deallocate(mach_task_self(), source);
     if (error) {
         if (error_message) {
             *error_message = broker_message_copy_text(&packet.message, 0);
-        }
-        for (size_t index = 0; index < packet.message.port_count; ++index) {
-            mach_port_deallocate(mach_task_self(), packet.message.ports[index]);
-        }
-    } else if (packet.message.size < sizeof(broker_sign_reply)) {
-        error = ECONNRESET;
-        for (size_t index = 0; index < packet.message.port_count; ++index) {
-            mach_port_deallocate(mach_task_self(), packet.message.ports[index]);
         }
     } else {
         broker_sign_reply reply;
@@ -409,12 +431,12 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, off_t slice_of
         if (packet.message.port_count > 0) {
             out->fd = fileport_makefd(packet.message.ports[0]);
             error = out->fd < 0 ? errno : 0;
-            for (size_t index = 0; index < packet.message.port_count; ++index) {
-                mach_port_deallocate(mach_task_self(), packet.message.ports[index]);
-            }
         }
     }
-    broker_packet_dispose(&packet);
+    packet_free(&packet);
+    if (source_fd >= 0) {
+        mach_port_deallocate(mach_task_self(), port);
+    }
     return error;
 }
 

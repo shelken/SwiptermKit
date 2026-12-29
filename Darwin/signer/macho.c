@@ -98,7 +98,7 @@ static int read_exactly(int fd, void *bytes, size_t size, off_t offset) {
     return 0;
 }
 
-static int write_exactly(int fd, const void *bytes, size_t size, off_t offset) {
+int darwin_write_exactly(int fd, const void *bytes, size_t size, off_t offset) {
     while (size != 0) {
         ssize_t count = pwrite(fd, bytes, size, offset);
         if (count < 0) {
@@ -114,7 +114,7 @@ static int write_exactly(int fd, const void *bytes, size_t size, off_t offset) {
     return 0;
 }
 
-int darwin_hash_range(int fd, off_t offset, size_t size, uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+static int hash_range(int fd, off_t offset, size_t size, uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
     uint8_t *buffer = malloc(READ_SIZE);
     if (buffer == nullptr) {
         return ENOMEM;
@@ -143,8 +143,32 @@ static void hash_pages(const uint8_t *bytes, size_t size, uint8_t *hashes) {
     }
 }
 
-int darwin_hash_slice(int fd, off_t offset, size_t size, uint8_t digest[CC_SHA256_DIGEST_LENGTH],
-                      uint8_t **page_hashes_out, size_t *page_count_out, uint8_t **buffer_out, size_t buffer_limit) {
+int darwin_source_stat(const darwin_code_source *source, struct stat *status) {
+    if (source->fd < 0) {
+        return source->stat(source->context, status);
+    }
+    return fstat(source->fd, status) == 0 ? 0 : errno;
+}
+
+int darwin_source_read(const darwin_code_source *source, void *bytes, size_t size, off_t offset) {
+    if (source->fd >= 0) {
+        return read_exactly(source->fd, bytes, size, offset);
+    }
+    while (size != 0) {
+        ssize_t count = source->read(source->context, offset, bytes, size);
+        if (count <= 0) {
+            return count < 0 ? (int)-count : ENOEXEC;
+        }
+        bytes = (uint8_t *)bytes + count;
+        size -= (size_t)count;
+        offset += count;
+    }
+    return 0;
+}
+
+int darwin_hash_slice(const darwin_code_source *source, off_t offset, size_t size,
+                      uint8_t digest[CC_SHA256_DIGEST_LENGTH], uint8_t **page_hashes_out, size_t *page_count_out,
+                      uint8_t **buffer_out, size_t buffer_limit) {
     size_t page_count = howmany(size, PAGE_SIZE_4K);
     size_t capacity = size <= buffer_limit ? size : READ_SIZE;
     uint8_t *page_hashes = malloc(page_count * HASH_SIZE);
@@ -152,7 +176,7 @@ int darwin_hash_slice(int fd, off_t offset, size_t size, uint8_t digest[CC_SHA25
     int error = page_hashes == nullptr || buffer == nullptr ? ENOMEM : 0;
     for (size_t done = 0; done < size && error == 0; done += capacity) {
         size_t count = MIN(size - done, capacity);
-        error = read_exactly(fd, buffer, count, offset + (off_t)done);
+        error = darwin_source_read(source, buffer, count, offset + (off_t)done);
         if (error == 0) {
             hash_pages(buffer, count, page_hashes + done / PAGE_SIZE_4K * HASH_SIZE);
         }
@@ -232,7 +256,7 @@ int darwin_macho_write_sample(int fd) {
     if (ftruncate(fd, DARWIN_PAGE_SIZE) != 0) {
         return errno;
     }
-    return write_exactly(fd, &sample, sizeof(sample), 0);
+    return darwin_write_exactly(fd, &sample, sizeof(sample), 0);
 }
 
 static bool scan_segment(macho_file *file, struct segment_command_64 *segment) {
@@ -374,7 +398,7 @@ static int fill_directory(int fd, const macho_file *file, uint32_t code_limit, c
     strcpy((char *)output + team_offset, team);
     int error = file->info_plist == nullptr
                     ? 0
-                    : darwin_hash_range(fd, file->info_plist->offset, file->info_plist->size, output + special_offset);
+                    : hash_range(fd, file->info_plist->offset, file->info_plist->size, output + special_offset);
     if (error != 0) {
         return error;
     }
@@ -423,7 +447,7 @@ static int write_signature(int fd, const macho_file *file, uint32_t code_limit, 
         memcpy(output, &super, sizeof(super));
         memcpy(output + cms_offset, &wrapper, sizeof(wrapper));
         memcpy(output + cms_offset + sizeof(wrapper), cms.bytes, cms.size);
-        error = write_exactly(fd, output, file->signature->datasize, code_limit);
+        error = darwin_write_exactly(fd, output, file->signature->datasize, code_limit);
     }
     free(cms.bytes);
     free(output);
@@ -448,7 +472,7 @@ int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifie
             &code_limit);
     }
     if (error == 0) {
-        error = write_exactly(fd, file.header, commands_size(&file), 0);
+        error = darwin_write_exactly(fd, file.header, commands_size(&file), 0);
     }
     // Truncating to the final size before writing prevents APFS speculative preallocation beyond EOF.
     if (error == 0 && (ftruncate(fd, (off_t)file.file_size) != 0 ||

@@ -19,24 +19,34 @@ public struct DarwinXcode: Identifiable, Hashable, Sendable {
         "/Applications/Xcode-\(version)" + (isBeta ? "-beta" : "")
     }
 
-    init?(at app: URL, directory: String, selected: URL? = nil) {
-        guard let info = Self.propertyList(at: app.appendingPathComponent("Contents/Info.plist")),
+    static func load(
+        at path: String,
+        fileSystem: DarwinFileSystem,
+        selected: String? = nil
+    ) async -> DarwinXcode? {
+        guard let info = await Self.propertyList(at: "\(path)/Contents/Info.plist", in: fileSystem),
               info["CFBundleIdentifier"] as? String == "com.apple.dt.Xcode",
-              let product = Self.propertyList(at: app.appendingPathComponent("Contents/version.plist")),
+              let product = await Self.propertyList(at: "\(path)/Contents/version.plist", in: fileSystem),
               let version = product["CFBundleShortVersionString"] as? String,
               let build = product["ProductBuildVersion"] as? String
         else { return nil }
-        self.path = "\(directory)/\(app.lastPathComponent)"
-        self.version = version
-        self.build = build
-        isSelected = selected?.path == app.appendingPathComponent("Contents/Developer").path
+        let developer = "\(path)/Contents/Developer"
+        let resolvedDeveloper = (try? await fileSystem.resolvedPath(for: developer)) ?? developer
+        let isSelected = selected == resolvedDeveloper
         // licenseType is "GM" or "Beta" (Xcode 27.3 27C47, SharedFrameworks/DVTSystemPrerequisites.framework).
-        let license = Self.propertyList(at: app.appendingPathComponent("Contents/Resources/LicenseInfo.plist"))
-        isBeta = license?["licenseType"] as? String == "Beta"
+        let license = await Self.propertyList(at: "\(path)/Contents/Resources/LicenseInfo.plist", in: fileSystem)
+        let isBeta = license?["licenseType"] as? String == "Beta"
+        return DarwinXcode(
+            path: path,
+            version: version,
+            build: build,
+            isSelected: isSelected,
+            isBeta: isBeta
+        )
     }
 
-    private static func propertyList(at url: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    private static func propertyList(at path: String, in fileSystem: DarwinFileSystem) async -> [String: Any]? {
+        guard let data = try? await fileSystem.contents(of: path) else { return nil }
         return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
@@ -53,19 +63,12 @@ enum XcodeChange {
 
 private struct XcodeMoves {
     let fileSystem: DarwinFileSystem
-    var undo: [() throws -> Void] = []
+    var undo: [(from: String, to: String, flags: UInt32)] = []
 
     mutating func move(_ path: String, to target: String, swap: Bool = false) async throws {
-        let source = try await fileSystem.hostURL(for: path, writable: true, followingLast: false)
-        let destination = try await fileSystem.hostURL(for: target, writable: true, followingLast: false)
         let flags = UInt32(swap ? RENAME_SWAP : RENAME_EXCL)
-        func rename(_ from: URL, _ to: URL) throws {
-            guard renamex_np(from.path, to.path, flags) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno)!)
-            }
-        }
-        try rename(source, destination)
-        undo.append { try rename(destination, source) }
+        try await fileSystem.rename(path, to: target, flags: flags)
+        undo.append((from: target, to: path, flags: flags))
     }
 
     mutating func addVersion(to xcode: inout DarwinXcode) async throws {
@@ -84,13 +87,18 @@ public extension DarwinRuntime {
     /// Returns the Xcodes in /Applications from the newest to the oldest.
     func installedXcodes() async throws -> [DarwinXcode] {
         let selected = try await selectedDeveloperDirectory()
-        let applications = try await fileSystem.hostURL(for: "/Applications")
-        return try await blocking {
-            try FileManager.default.contentsOfDirectory(at: applications, includingPropertiesForKeys: [.isDirectoryKey])
-                .filter { try $0.pathExtension == "app" && $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory! }
-                .compactMap { DarwinXcode(at: $0, directory: "/Applications", selected: selected) }
-                .sorted(by: DarwinXcode.newer)
+        let entries = try await fileSystem.contentsOfDirectory(at: "/Applications")
+        var xcodes: [DarwinXcode] = []
+        for entry in entries where entry.type == .directory && entry.name.hasSuffix(".app") {
+            if let xcode = await DarwinXcode.load(
+                at: "/Applications/\(entry.name)",
+                fileSystem: fileSystem,
+                selected: selected
+            ) {
+                xcodes.append(xcode)
+            }
         }
+        return xcodes.sorted(by: DarwinXcode.newer)
     }
 
     /// Makes the developer tools of the system those of the Xcode at `path`.
@@ -102,13 +110,8 @@ public extension DarwinRuntime {
 
     func usesAutomaticXcodeSelection() async throws -> Bool {
         for path in ["/var/select/developer_dir", "/var/db/xcode_select_link"] {
-            let link = try await fileSystem.hostURL(for: path, followingLast: false)
-            var info = stat()
-            if lstat(link.path, &info) == 0 {
+            if try await fileSystem.fileType(at: path, followingLast: false) != nil {
                 return false
-            }
-            if errno != ENOENT {
-                throw POSIXError(POSIXErrorCode(rawValue: errno)!)
             }
         }
         return true
@@ -146,10 +149,10 @@ public extension DarwinRuntime {
 
     func removeXcode(at path: String) async throws {
         try await withXcodeInstallation {
-            let trash = try await fileSystem.hostURL(for: "/Applications/.Xcode.removing", writable: true, followingLast: false)
-            try await blocking { try Self.removeIfPresent(trash) }
+            let trash = "/Applications/.Xcode.removing"
+            try await fileSystem.removeIfPresent(trash, recursive: true)
             _ = try await updateXcodes(.remove(path))
-            try await blocking { try Self.removeIfPresent(trash) }
+            try await fileSystem.removeIfPresent(trash, recursive: true)
         }
     }
 
@@ -203,7 +206,7 @@ public extension DarwinRuntime {
             return incoming?.path ?? changed.path
         } catch {
             for undo in moves.undo.reversed() {
-                try undo()
+                try await fileSystem.rename(undo.from, to: undo.to, flags: undo.flags)
             }
             if switched, let manual {
                 _ = try await Task {
@@ -214,7 +217,7 @@ public extension DarwinRuntime {
         }
     }
 
-    private func selectedDeveloperDirectory() async throws -> URL? {
+    private func selectedDeveloperDirectory() async throws -> String? {
         let path: String
         do {
             path = try await run("/usr/bin/xcode-select", arguments: ["--print-path"], as: "root")
@@ -222,6 +225,6 @@ public extension DarwinRuntime {
             // Without any developer tools, there is no path to print.
             return nil
         }
-        return try? await fileSystem.hostURL(for: path.trimmingCharacters(in: .newlines))
+        return try? await fileSystem.resolvedPath(for: path.trimmingCharacters(in: .newlines))
     }
 }

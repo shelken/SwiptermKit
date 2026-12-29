@@ -1,6 +1,7 @@
 #include "worker/stdio.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "shared/descriptors.h"
 #include "worker/control.h"
 #include "worker/shim.h"
@@ -29,7 +30,6 @@ enum : int {
     STREAM_RESERVED = (short)0x8000,
 };
 
-static fpos_t (*stream_seek)(void *, fpos_t, int);
 static stdio_glue *following;
 
 static stdio_state *state(void) {
@@ -58,6 +58,14 @@ static int stream_write(void *cookie, const char *buffer, int size) {
     return (int)guest_write(((FILE *)cookie)->_file, buffer, (size_t)size);
 }
 
+static fpos_t stream_seek(void *cookie, fpos_t offset, int whence) {
+    int fd = ((FILE *)cookie)->_file;
+    if (darwin_vfd_is_virtual(fd)) {
+        return (fpos_t)darwin_vfd_lseek(fd, (off_t)offset, whence);
+    }
+    return (fpos_t)lseek(fd, (off_t)offset, whence);
+}
+
 static int stream_close(void *cookie) {
     return guest_close(((FILE *)cookie)->_file);
 }
@@ -71,7 +79,6 @@ int stdio_init(void) {
             fclose(seed);
         }
     }
-    stream_seek = __stdinp->_seek;
     stdio_state *stdio = state();
     following = __sglue.next;
     stdio->glue = (stdio_glue){.next = following, .count = STDIO_STREAMS, .streams = stdio->streams};
@@ -153,7 +160,7 @@ static void set_buffer(size_t index, int mode, size_t size) {
 static void attach_buffer(size_t index) {
     int fd = state()->streams[index]._file;
     struct stat info;
-    bool known = fd >= 0 && fstat(fd, &info) == 0;
+    bool known = fd >= 0 && shim_fstat(fd, &info) == 0;
     size_t size = known && info.st_blksize > 0 ? (size_t)info.st_blksize : BUFSIZ;
     bool terminal = known && (S_ISCHR(info.st_mode) || S_ISSOCK(info.st_mode)) && guest_isatty(fd);
     set_buffer(index, terminal ? _IOLBF : _IOFBF, MIN(size, 128 << 10));
@@ -265,7 +272,7 @@ static int parse_mode(const char *mode, int *access) {
 FILE *stdio_open(int fd, const char *mode) {
     int access = 0;
     int flags = parse_mode(mode, &access);
-    int status = flags ? fcntl(fd, F_GETFL) : 0;
+    int status = flags ? (darwin_vfd_is_virtual(fd) ? darwin_vfd_fcntl(fd, F_GETFL, 0) : fcntl(fd, F_GETFL)) : 0;
     if (status < 0) {
         return nullptr;
     }
@@ -278,7 +285,11 @@ FILE *stdio_open(int fd, const char *mode) {
         return nullptr;
     }
     if (strchr(mode, 'e')) {
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (darwin_vfd_is_virtual(fd)) {
+            darwin_vfd_fcntl(fd, F_SETFD, FD_CLOEXEC);
+        } else {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
     }
     if (status & O_APPEND) {
         flags &= ~STREAM_APPEND;
@@ -319,6 +330,7 @@ static FILE *shim_worker_freopen(const char *path, const char *mode, FILE *strea
         if (result) {
             state()->streams[index]._read = stream_read;
             state()->streams[index]._write = stream_write;
+            state()->streams[index]._seek = stream_seek;
             state()->streams[index]._close = stream_close;
             attach_buffer((size_t)index);
             if (index < 3) {

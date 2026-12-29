@@ -1,10 +1,12 @@
 #include "runner/process/spawn.h"
 
 #include "runner/filesystem/root.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/process/executable.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "runner/system/environment.h"
+#include "shared/fs_client.h"
 #include "shared/usage.h"
 
 #include <crt_externs.h>
@@ -41,7 +43,22 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
     }
     // The variables of the request can be those of this program.
     darwin_environment();
-    int error = darwin_program_write(&darwin_runtime, slot, &request->program);
+    darwin_program program = request->program;
+#ifndef DARWIN_WORKER
+    int error;
+    if (spawn) {
+        short spawn_flags = 0;
+        if (attributes) {
+            posix_spawnattr_getflags(attributes, &spawn_flags);
+        }
+        error = darwin_vfd_export_spawn(files, spawn_flags, &program.transfer);
+    } else {
+        error = darwin_vfd_export_transfer(false, &program.transfer);
+    }
+    error = error ?: darwin_program_write(&darwin_runtime, slot, &program);
+#else
+    int error = darwin_program_write(&darwin_runtime, slot, &program);
+#endif
     if (!error) {
         if (replace) {
             darwin_slot_write(slot, &request->cred);
@@ -101,6 +118,9 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
             darwin_slot_write(slot, darwin_cred_current());
             darwin_program_write(&darwin_runtime, slot, &previous);
         }
+    }
+    if (error) {
+        fs_transfer_abort(program.transfer);
     }
     if (replace) {
         darwin_program_free(&previous);

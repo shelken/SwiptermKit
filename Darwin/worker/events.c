@@ -1,49 +1,18 @@
 #include "worker/events.h"
 
-#include "broker/message.h"
-#include "broker/protocol.h"
-#include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/vfd.h"
+#include "shared/wait_limit.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 #include "worker/process.h"
 #include "worker/terminal.h"
 
 #include <errno.h>
-#include <os/lock.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
 #include <sys/select.h>
-#include <time.h>
-
-// MARK: - Time
-
-typedef struct {
-    bool infinite;
-    uint64_t deadline;
-} wait_limit;
-
-static wait_limit limit_after(const struct timespec *timeout) {
-    if (!timeout) {
-        return (wait_limit){.infinite = true};
-    }
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), delay;
-    if (__builtin_mul_overflow((uint64_t)timeout->tv_sec, NSEC_PER_SEC, &delay) ||
-        __builtin_add_overflow(delay, now + (uint64_t)timeout->tv_nsec, &delay)) {
-        return (wait_limit){.infinite = true};
-    }
-    return (wait_limit){.deadline = delay};
-}
-
-static const struct timespec *limit_remaining(const wait_limit *limit, struct timespec *storage) {
-    if (limit->infinite) {
-        return nullptr;
-    }
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    uint64_t left = limit->deadline > now ? limit->deadline - now : 0;
-    *storage = (struct timespec){.tv_sec = (time_t)(left / NSEC_PER_SEC), .tv_nsec = (long)(left % NSEC_PER_SEC)};
-    return storage;
-}
 
 // MARK: - Terminals
 
@@ -90,12 +59,42 @@ static bool confirm(int fd, uint32_t *state) {
 enum : short { POLL_READ = POLLIN | POLLRDNORM };
 
 static int poll_files(struct pollfd *files, nfds_t count, const struct timespec *timeout) {
+    bool any_virtual = false;
+    for (nfds_t index = 0; index < count; ++index) {
+        if (files[index].fd >= 0 && darwin_vfd_is_virtual(files[index].fd)) {
+            any_virtual = true;
+            break;
+        }
+    }
+    struct pollfd stack_host[64];
+    struct pollfd *host = files;
+    if (any_virtual) {
+        host = count <= 64 ? stack_host : malloc(count * sizeof(*host));
+        if (!host) {
+            errno = ENOMEM;
+            return -1;
+        }
+    }
     wait_limit limit = limit_after(timeout);
+    int result_out = 0;
     for (;;) {
         bool ready = false;
-        for (nfds_t index = 0; index < count && !ready; ++index) {
-            uint32_t state;
-            ready = (files[index].events & POLL_READ) && peek(files[index].fd, &state) && state;
+        for (nfds_t index = 0; index < count; ++index) {
+            if (any_virtual) {
+                host[index] = files[index];
+                if (files[index].fd >= 0 && darwin_vfd_is_virtual(files[index].fd)) {
+                    host[index].fd = -1;
+                    host[index].revents = 0;
+                    if (darwin_vfd_poll_events(files[index].fd, files[index].events) != 0) {
+                        ready = true;
+                    }
+                    continue;
+                }
+            }
+            if (!ready) {
+                uint32_t state;
+                ready = (files[index].events & POLL_READ) && peek(files[index].fd, &state) && state;
+            }
         }
         struct timespec storage;
         const struct timespec *remaining = limit_remaining(&limit, &storage);
@@ -106,13 +105,22 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
             uint64_t left = (uint64_t)remaining->tv_sec * 1000 + (uint64_t)(remaining->tv_nsec + 999999) / 1000000;
             milliseconds = (int)MIN(left, (uint64_t)INT_MAX);
         }
-        int result = poll(files, count, milliseconds);
+        int result = poll(host, count, milliseconds);
         if (result < 0) {
-            return -1;
+            result_out = -1;
+            break;
         }
         int found = 0;
         for (nfds_t index = 0; index < count; ++index) {
             struct pollfd *file = &files[index];
+            if (any_virtual && file->fd >= 0 && darwin_vfd_is_virtual(file->fd)) {
+                file->revents = darwin_vfd_poll_events(file->fd, file->events);
+                found += file->revents != 0;
+                continue;
+            }
+            if (any_virtual) {
+                file->revents = host[index].revents;
+            }
             uint32_t state;
             bool terminal = file->revents & POLL_READ             ? confirm(file->fd, &state)
                             : ready && (file->events & POLL_READ) ? peek(file->fd, &state)
@@ -129,16 +137,23 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
             found += file->revents != 0;
         }
         if (found || (!ready && milliseconds == 0)) {
-            return found;
+            result_out = found;
+            break;
         }
     }
+    if (host != files && host != stack_host) {
+        int saved = errno;
+        free(host);
+        errno = saved;
+    }
+    return result_out;
 }
 
-int guest_poll(struct pollfd *files, nfds_t count, int timeout) {
+static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
     struct timespec time = {.tv_sec = timeout / 1000, .tv_nsec = timeout % 1000 * 1000000L};
     return poll_files(files, count, timeout < 0 ? nullptr : &time);
 }
-WORKER_SHIM_AS(poll, guest_poll)
+WORKER_SHIM(poll)
 
 // MARK: - select
 
@@ -158,13 +173,27 @@ static void set_change(fd_set *set, int fd, bool present) {
 
 static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *failing, const struct timespec *timeout,
                        const sigset_t *mask) {
-    if (!reading || count <= 0 || count > (1 << 16)) {
+    if ((!reading && !writing && !failing) || count <= 0 || count > (1 << 16)) {
+        return pselect(count, reading, writing, failing, timeout, mask);
+    }
+    bool any_virtual = false;
+    for (int fd = 0; fd < count; ++fd) {
+        if (darwin_vfd_is_virtual(fd) &&
+            ((reading && set_contains(reading, fd)) || (writing && set_contains(writing, fd)) ||
+             (failing && set_contains(failing, fd)))) {
+            any_virtual = true;
+            break;
+        }
+    }
+    if (!reading && !any_virtual) {
         return pselect(count, reading, writing, failing, timeout, mask);
     }
     size_t size = set_size(count);
     fd_mask wanted_read[size / sizeof(fd_mask)], wanted_write[size / sizeof(fd_mask)],
         wanted_fail[size / sizeof(fd_mask)];
-    memcpy(wanted_read, reading, size);
+    if (reading) {
+        memcpy(wanted_read, reading, size);
+    }
     if (writing) {
         memcpy(wanted_write, writing, size);
     }
@@ -174,9 +203,31 @@ static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
     wait_limit limit = limit_after(timeout);
     for (;;) {
         bool ready = false;
-        for (int fd = 0; fd < count && !ready; ++fd) {
-            uint32_t state;
-            ready = set_contains((fd_set *)wanted_read, fd) && peek(fd, &state) && state;
+        int host_count = any_virtual ? 0 : count;
+        for (int fd = 0; fd < count; ++fd) {
+            if (any_virtual && darwin_vfd_is_virtual(fd)) {
+                if (reading && set_contains((fd_set *)wanted_read, fd)) {
+                    set_change(reading, fd, false);
+                    ready = true;
+                }
+                if (writing && set_contains((fd_set *)wanted_write, fd)) {
+                    set_change(writing, fd, false);
+                    ready = true;
+                }
+                if (failing && set_contains((fd_set *)wanted_fail, fd)) {
+                    set_change(failing, fd, false);
+                }
+                continue;
+            }
+            if (any_virtual && ((reading && set_contains((fd_set *)wanted_read, fd)) ||
+                                (writing && set_contains((fd_set *)wanted_write, fd)) ||
+                                (failing && set_contains((fd_set *)wanted_fail, fd)))) {
+                host_count = fd + 1;
+            }
+            if (!ready && reading) {
+                uint32_t state;
+                ready = set_contains((fd_set *)wanted_read, fd) && peek(fd, &state) && state;
+            }
         }
         struct timespec storage;
         const struct timespec *remaining = limit_remaining(&limit, &storage);
@@ -184,12 +235,23 @@ static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
             storage = (struct timespec){};
             remaining = &storage;
         }
-        int result = pselect(count, reading, writing, failing, remaining, mask);
+        int result = pselect(host_count, reading, writing, failing, remaining, mask);
         if (result < 0) {
             return -1;
         }
         for (int fd = 0; fd < count; ++fd) {
-            if (!set_contains((fd_set *)wanted_read, fd)) {
+            if (any_virtual && darwin_vfd_is_virtual(fd)) {
+                if (reading && set_contains((fd_set *)wanted_read, fd)) {
+                    set_change(reading, fd, true);
+                    ++result;
+                }
+                if (writing && set_contains((fd_set *)wanted_write, fd)) {
+                    set_change(writing, fd, true);
+                    ++result;
+                }
+                continue;
+            }
+            if (!reading || !set_contains((fd_set *)wanted_read, fd)) {
                 continue;
             }
             bool reported = set_contains(reading, fd);
@@ -203,7 +265,9 @@ static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
         if (result || (!ready && remaining && !remaining->tv_sec && !remaining->tv_nsec)) {
             return result;
         }
-        memcpy(reading, wanted_read, size);
+        if (reading) {
+            memcpy(reading, wanted_read, size);
+        }
         if (writing) {
             memcpy(writing, wanted_write, size);
         }
@@ -240,200 +304,16 @@ WORKER_SHIM(pselect)
 
 // MARK: - kqueue
 
-typedef struct process_watch {
-    struct process_watch *next;
-    uint64_t id;
-    pid_t process;
-    uint16_t flags;
-    uint32_t wanted;
-    uint32_t pending;
-    int64_t data;
-    uint64_t context;
-    bool enabled;
-} process_watch;
-
-typedef enum {
-    KEVENT_LEGACY,
-    KEVENT_64,
-    KEVENT_QOS,
-} kevent_type;
-
-typedef struct event_queue {
-    struct event_queue *next;
-    _Atomic int fd;
-    kevent_type type;
-    mach_port_t port;
-    process_watch *processes;
-} event_queue;
-
-static os_unfair_lock queues_lock = OS_UNFAIR_LOCK_INIT;
-static _Atomic(event_queue *) queues;
-
-// The three structures begin with the same members and differ in where the others lie.
-typedef struct {
-    size_t size;
-    size_t fflags;
-    size_t data;
-    size_t context;
-} kevent_layout;
-
-static const kevent_layout layouts[] = {
-    [KEVENT_LEGACY] = {32, 12, 16, 24},
-    [KEVENT_64] = {48, 12, 16, 24},
-    [KEVENT_QOS] = {72, 24, 32, 16},
-};
-
-typedef struct {
-    uint64_t ident;
-    int16_t filter;
-    uint16_t flags;
-} kevent_head;
-
-static_assert(sizeof(struct kevent) == 32 && offsetof(struct kevent, udata) == 24);
-static_assert(sizeof(struct kevent64_s) == 48 && offsetof(struct kevent64_s, udata) == 24);
-
-typedef struct {
-    int fd;
-    kevent_type type;
-    unsigned flags;
-    void *data_out;
-    size_t *data_available;
-} kevent_call;
-
-extern int kevent_qos(int queue, const void *changes, int change_count, void *events, int event_count, void *data_out,
-                      size_t *data_available, unsigned flags);
-
-enum : unsigned { EVENTS_IMMEDIATE = 0x1 };
-
-static int native(const kevent_call *call, const void *changes, int change_count, void *events, int event_count,
-                  const struct timespec *timeout, bool immediate) {
-    static const struct timespec none;
-    switch (call->type) {
-    case KEVENT_LEGACY:
-        return kevent(call->fd, changes, change_count, events, event_count, immediate ? &none : timeout);
-    case KEVENT_64:
-        return kevent64(call->fd, changes, change_count, events, event_count, call->flags, immediate ? &none : timeout);
-    case KEVENT_QOS:
-        return kevent_qos(call->fd, changes, change_count, events, event_count, call->data_out, call->data_available,
-                          call->flags | (immediate ? EVENTS_IMMEDIATE : 0));
+terminal_input events_confirm_terminal(int fd, int64_t *size, bool *ended) {
+    darwin_pty_handle handle;
+    if (!terminal_enter(fd, &handle)) {
+        return TERMINAL_OTHER;
     }
-}
-
-static sigset_t lock_queues(void) {
-    sigset_t previous;
-    signals_block(&previous);
-    os_unfair_lock_lock(&queues_lock);
-    return previous;
-}
-
-static void unlock_queues(sigset_t previous) {
-    os_unfair_lock_unlock(&queues_lock);
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-}
-
-static event_queue *find_queue(int fd) {
-    event_queue *queue = queues;
-    while (queue && queue->fd != fd) {
-        queue = queue->next;
-    }
-    return queue;
-}
-
-static int change_wakeup(const kevent_call *call, mach_port_t port, uint16_t flags) {
-    alignas(uint64_t) uint8_t change[72] = {};
-    memcpy(change, &(kevent_head){.ident = port, .filter = EVFILT_MACHPORT, .flags = flags}, 12);
-    return native(call, change, 1, nullptr, 0, nullptr, true);
-}
-
-static void release_queue(event_queue *queue) {
-    change_wakeup(&(kevent_call){.fd = queue->fd, .type = queue->type}, queue->port, EV_DELETE);
-    while (queue->processes) {
-        process_watch *watch = queue->processes;
-        queue->processes = watch->next;
-        darwin_client_unwatch_process(worker_process.broker, watch->id);
-        free(watch);
-    }
-    queue->fd = -1;
-}
-
-void events_forget(int fd) {
-    if (fd < 0 || !find_queue(fd)) {
-        return;
-    }
-    sigset_t previous = lock_queues();
-    event_queue *queue = find_queue(fd);
-    if (queue) {
-        release_queue(queue);
-    }
-    unlock_queues(previous);
-}
-
-void events_lock(void) {
-    os_unfair_lock_lock(&queues_lock);
-}
-
-void events_unlock(void) {
-    os_unfair_lock_unlock(&queues_lock);
-}
-
-void events_reset(void) {
-    for (event_queue *queue = queues; queue; queue = queue->next) {
-        if (queue->fd >= 0) {
-            release_queue(queue);
-        }
-    }
-}
-
-static event_queue *create_queue(void) {
-    mach_port_t port;
-    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS) {
-        errno = ENOMEM;
-        return nullptr;
-    }
-    mach_port_limits_t limits = {.mpl_qlimit = MACH_PORT_QLIMIT_LARGE};
-    mach_port_set_attributes(mach_task_self(), port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits,
-                             MACH_PORT_LIMITS_INFO_COUNT);
-    event_queue *queue = calloc(1, sizeof(*queue));
-    queue->fd = -1;
-    queue->port = port;
-    queue->next = queues;
-    queues = queue;
-    return queue;
-}
-
-static event_queue *open_queue(const kevent_call *call) {
-    event_queue *queue = find_queue(call->fd);
-    if (queue) {
-        return queue;
-    }
-    queue = find_queue(-1) ?: create_queue();
-    // The kernel ties a queue to the structure that it is first used with.
-    if (!queue || change_wakeup(call, queue->port, EV_ADD) != 0) {
-        return nullptr;
-    }
-    queue->type = call->type;
-    queue->fd = call->fd;
-    return queue;
-}
-
-static process_watch **find_watch(event_queue *queue, pid_t process) {
-    process_watch **link = &queue->processes;
-    while (*link && (*link)->process != process) {
-        link = &(*link)->next;
-    }
-    return link;
-}
-
-static void remove_watch(process_watch **link) {
-    process_watch *watch = *link;
-    *link = watch->next;
-    free(watch);
-}
-
-static void announce_again(const event_queue *queue, const process_watch *watch) {
-    darwin_event event = {.kind = DARWIN_EVENT_WATCH, .watch = {.id = watch->id, .process = watch->process}};
-    broker_message message = {.kind = BROKER_EVENT, .data = &event, .size = sizeof(event)};
-    broker_send((broker_destination){.port = queue->port, .type = MACH_MSG_TYPE_MAKE_SEND, .wait = false}, &message);
+    bool ready = darwin_client_pty_readable(worker_process.broker, &handle, fd);
+    *size = (int64_t)available(&handle);
+    *ended = (state_of(&handle) & STATE_ENDED) != 0;
+    terminal_leave();
+    return ready ? TERMINAL_READABLE : TERMINAL_IDLE;
 }
 
 int events_watch_process(pid_t process, uint32_t flags, mach_port_t port, uint64_t *watch_id) {
@@ -446,267 +326,3 @@ int events_watch_process(pid_t process, uint32_t flags, mach_port_t port, uint64
     mach_port_deallocate(mach_task_self(), port);
     return error;
 }
-
-static int change_process_watch(const kevent_call *call, const kevent_head *head, uint32_t fflags, uint64_t context) {
-    pid_t process = (pid_t)head->ident;
-    event_queue *queue = open_queue(call);
-    if (!queue) {
-        return errno;
-    }
-    process_watch **link = find_watch(queue, process);
-    process_watch *watch = *link;
-    if (head->flags & EV_DELETE) {
-        if (!watch) {
-            return ENOENT;
-        }
-        darwin_client_unwatch_process(worker_process.broker, watch->id);
-        remove_watch(link);
-        return 0;
-    }
-    if (head->flags & EV_ADD) {
-        if (!watch) {
-            watch = calloc(1, sizeof(*watch));
-            watch->process = process;
-            watch->enabled = true;
-            watch->next = queue->processes;
-            queue->processes = watch;
-            link = &queue->processes;
-        } else {
-            darwin_client_unwatch_process(worker_process.broker, watch->id);
-        }
-        watch->flags = head->flags;
-        watch->wanted = fflags;
-        watch->context = context;
-        int error = events_watch_process(process, fflags, queue->port, &watch->id);
-        if (error) {
-            remove_watch(link);
-            return error;
-        }
-    } else if (!watch) {
-        return ENOENT;
-    }
-    if (head->flags & EV_DISABLE) {
-        watch->enabled = false;
-    } else if (head->flags & EV_ENABLE) {
-        watch->enabled = true;
-        if (watch->pending) {
-            announce_again(queue, watch);
-        }
-    }
-    return 0;
-}
-
-static void write_event(uint8_t *event, const kevent_layout *layout, const kevent_head *head, uint32_t fflags,
-                        int64_t data, uint64_t context) {
-    memset(event, 0, layout->size);
-    memcpy(event, head, 12);
-    memcpy(event + layout->fflags, &fflags, sizeof(fflags));
-    memcpy(event + layout->data, &data, sizeof(data));
-    memcpy(event + layout->context, &context, sizeof(context));
-}
-
-static uint16_t reported_flags(uint16_t flags) {
-    return (flags & ~(EV_ENABLE | EV_DISABLE | EV_RECEIPT)) | EV_CLEAR;
-}
-
-// Turns the next notification into an event. Returns false when there is none to report.
-static bool take_process_event(int fd, uint64_t port, const kevent_layout *layout, uint8_t *event, bool *ours) {
-    sigset_t previous = lock_queues();
-    event_queue *queue = find_queue(fd);
-    *ours = queue && queue->port == port;
-    broker_packet packet;
-    bool reported = false;
-    if (*ours && broker_receive(queue->port, MACH_RCV_TIMEOUT, &packet) == KERN_SUCCESS) {
-        darwin_event notification;
-        memcpy(&notification, packet.message.data, sizeof(notification));
-        broker_packet_dispose(&packet);
-        process_watch **link = find_watch(queue, notification.watch.process);
-        process_watch *watch = *link;
-        if (watch && watch->id == notification.watch.id) {
-            watch->pending |= notification.watch.flags;
-            if (notification.watch.flags & NOTE_EXITSTATUS) {
-                watch->data = notification.watch.data;
-            }
-            if (watch->enabled && watch->pending) {
-                bool ended = (watch->pending & NOTE_EXIT) != 0;
-                kevent_head head = {
-                    .ident = (uint64_t)watch->process,
-                    .filter = EVFILT_PROC,
-                    .flags = reported_flags(watch->flags) | (ended ? EV_EOF | EV_ONESHOT : 0),
-                };
-                write_event(event, layout, &head, watch->pending, watch->data, watch->context);
-                reported = true;
-                watch->pending = 0;
-                if (ended) {
-                    remove_watch(link);
-                } else if (watch->flags & EV_ONESHOT) {
-                    darwin_client_unwatch_process(worker_process.broker, watch->id);
-                    remove_watch(link);
-                } else if (watch->flags & EV_DISPATCH) {
-                    watch->enabled = false;
-                }
-            }
-        }
-    }
-    unlock_queues(previous);
-    return reported;
-}
-
-static void rearm(const kevent_call *call, const uint8_t *event) {
-    kevent_head head;
-    memcpy(&head, event, 12);
-    if (!(head.flags & (EV_ONESHOT | EV_DISPATCH))) {
-        return;
-    }
-    uint8_t change[72];
-    memcpy(change, event, layouts[call->type].size);
-    head.flags = (uint16_t)((head.flags & ~EV_EOF) | EV_ADD | EV_ENABLE);
-    memcpy(change, &head, 12);
-    native(call, change, 1, nullptr, 0, nullptr, true);
-}
-
-// Decides what an event of the kernel means for the program. Returns false to drop it.
-static bool accept_event(const kevent_call *call, uint8_t *event) {
-    const kevent_layout *layout = &layouts[call->type];
-    kevent_head head;
-    memcpy(&head, event, 12);
-    if (head.flags & EV_ERROR) {
-        return true;
-    }
-    if (head.filter == EVFILT_MACHPORT) {
-        bool ours;
-        bool reported = take_process_event(call->fd, head.ident, layout, event, &ours);
-        return reported || !ours;
-    }
-    if (head.filter != EVFILT_READ) {
-        return true;
-    }
-    darwin_pty_handle handle;
-    int fd = (int)head.ident;
-    if (!terminal_enter(fd, &handle)) {
-        return true;
-    }
-    bool ready = darwin_client_pty_readable(worker_process.broker, &handle, fd);
-    int64_t size = (int64_t)available(&handle);
-    bool ended = (state_of(&handle) & STATE_ENDED) != 0;
-    terminal_leave();
-    if (!ready) {
-        rearm(call, event);
-        return false;
-    }
-    memcpy(event + layout->data, &size, sizeof(size));
-    head.flags = (uint16_t)(ended ? head.flags | EV_EOF : head.flags & ~EV_EOF);
-    memcpy(event, &head, 12);
-    return true;
-}
-
-// Applies the changes one by one, since the kernel must not see those that are about processes.
-static int apply_changes(const kevent_call *call, const uint8_t *changes, int change_count, uint8_t *events,
-                         int event_count) {
-    const kevent_layout *layout = &layouts[call->type];
-    int reported = 0;
-    for (int index = 0; index < change_count; ++index) {
-        uint8_t change[72], receipt[72];
-        kevent_head head;
-        memcpy(change, changes + (size_t)index * layout->size, layout->size);
-        memcpy(&head, change, 12);
-        int64_t error;
-        if (head.filter == EVFILT_PROC) {
-            uint32_t fflags;
-            uint64_t context;
-            memcpy(&fflags, change + layout->fflags, sizeof(fflags));
-            memcpy(&context, change + layout->context, sizeof(context));
-            sigset_t previous = lock_queues();
-            error = change_process_watch(call, &head, fflags, context);
-            unlock_queues(previous);
-        } else {
-            kevent_head request = head;
-            request.flags |= EV_RECEIPT;
-            memcpy(change, &request, 12);
-            if (native(call, change, 1, receipt, 1, nullptr, true) < 0) {
-                return -1;
-            }
-            memcpy(&error, receipt + layout->data, sizeof(error));
-        }
-        if (!error && !(head.flags & EV_RECEIPT)) {
-            continue;
-        }
-        if (reported == event_count) {
-            if (error) {
-                return shim_fail((int)error);
-            }
-            continue;
-        }
-        head.flags |= EV_ERROR;
-        memcpy(change, &head, 12);
-        memcpy(change + layout->data, &error, sizeof(error));
-        memcpy(events + (size_t)reported++ * layout->size, change, layout->size);
-    }
-    return reported;
-}
-
-static int wait_events(const kevent_call *call, const uint8_t *changes, int change_count, uint8_t *events,
-                       int event_count, const struct timespec *timeout) {
-    const kevent_layout *layout = &layouts[call->type];
-    for (int index = 0; index < change_count; ++index) {
-        kevent_head head;
-        memcpy(&head, changes + (size_t)index * layout->size, 12);
-        if (head.filter == EVFILT_PROC) {
-            int reported = apply_changes(call, changes, change_count, events, event_count);
-            if (reported || !event_count) {
-                return reported;
-            }
-            change_count = 0;
-            break;
-        }
-    }
-    wait_limit limit = limit_after(timeout);
-    bool immediate = (call->type != KEVENT_LEGACY && (call->flags & EVENTS_IMMEDIATE)) ||
-                     (timeout && !timeout->tv_sec && !timeout->tv_nsec);
-    for (;;) {
-        struct timespec storage;
-        const struct timespec *remaining = limit_remaining(&limit, &storage);
-        int count =
-            native(call, change_count ? changes : nullptr, change_count, events, event_count, remaining, immediate);
-        change_count = 0;
-        if (count <= 0) {
-            return count;
-        }
-        int kept = 0;
-        for (int index = 0; index < count; ++index) {
-            uint8_t *event = events + (size_t)index * layout->size;
-            if (accept_event(call, event)) {
-                memmove(events + (size_t)kept++ * layout->size, event, layout->size);
-            }
-        }
-        if (kept) {
-            return kept;
-        }
-    }
-}
-
-int guest_kevent(int queue, const struct kevent *changes, int change_count, struct kevent *events, int event_count,
-                 const struct timespec *timeout) {
-    kevent_call call = {.fd = queue, .type = KEVENT_LEGACY};
-    return darwin_fd_visible(queue)
-               ? wait_events(&call, (const uint8_t *)changes, change_count, (uint8_t *)events, event_count, timeout)
-               : -1;
-}
-WORKER_SHIM_AS(kevent, guest_kevent)
-
-static int shim_kevent64(int queue, const struct kevent64_s *changes, int change_count, struct kevent64_s *events,
-                         int event_count, unsigned flags, const struct timespec *timeout) {
-    kevent_call call = {.fd = queue, .type = KEVENT_64, .flags = flags};
-    return darwin_fd_visible(queue)
-               ? wait_events(&call, (const uint8_t *)changes, change_count, (uint8_t *)events, event_count, timeout)
-               : -1;
-}
-WORKER_SHIM(kevent64)
-
-static int shim_kevent_qos(int queue, const void *changes, int change_count, void *events, int event_count,
-                           void *data_out, size_t *data_available, unsigned flags) {
-    kevent_call call = {
-        .fd = queue, .type = KEVENT_QOS, .flags = flags, .data_out = data_out, .data_available = data_available};
-    return darwin_fd_visible(queue) ? wait_events(&call, changes, change_count, events, event_count, nullptr) : -1;
-}
-WORKER_SHIM(kevent_qos)

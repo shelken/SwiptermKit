@@ -1,5 +1,6 @@
 #include "runner/process/spawn.h"
 
+#include "runner/filesystem/vfd.h"
 #include "runner/process/process.h"
 #include "runner/shim.h"
 

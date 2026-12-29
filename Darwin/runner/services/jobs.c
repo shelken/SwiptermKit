@@ -1,6 +1,7 @@
 #include "runner/services/jobs.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/filesystem.h"
 #include "runner/process/entitlements.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
@@ -43,22 +44,18 @@ static void publish_service(const char *path, xpc_object_t info) {
 }
 
 static xpc_object_t read_plist(const char *path) {
-    return darwin_plist_read(darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC));
+    DARWIN_NODE(node);
+    return darwin_namespace_resolve(&darwin_runtime, path, true, &node) ? darwin_plist_load(&node) : nullptr;
 }
 
 static void publish_services(const char *directory) {
-    int fd = darwin_namespace_open(&darwin_runtime, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        return;
-    }
-    DIR *listing = fdopendir(fd);
+    DIR *listing = shim_opendir(directory);
     if (!listing) {
-        close(fd);
         return;
     }
     const char *suffix = ".xpc";
     size_t length = strlen(suffix);
-    for (struct dirent *entry; (entry = readdir(listing));) {
+    for (struct dirent *entry; (entry = shim_readdir(listing));) {
         if (entry->d_name[0] == '.' || entry->d_namlen <= length ||
             strcmp(entry->d_name + entry->d_namlen - length, suffix)) {
             continue;
@@ -72,7 +69,7 @@ static void publish_services(const char *directory) {
             xpc_release(info);
         }
     }
-    closedir(listing);
+    darwin_closedir(listing);
 }
 
 static void add_image(const char *path) {
@@ -123,10 +120,7 @@ static void add_image(const char *path) {
 void darwin_xpc_images_added(darwin_image *const *images, size_t count) {
     pthread_mutex_lock(&darwin_locks.bundles);
     for (size_t i = 0; i < count; ++i) {
-        char path[DARWIN_PATH_MAX];
-        if (!darwin_guest_path_from_host(&darwin_runtime, images[i]->host_path, path)) {
-            continue;
-        }
+        const char *path = images[i]->real_path;
         if (bundle_services) {
             add_image(path);
         } else {

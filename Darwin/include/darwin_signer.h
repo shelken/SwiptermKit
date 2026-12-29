@@ -4,10 +4,23 @@
 #include <Security/SecIdentity.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 typedef struct darwin_signer darwin_signer;
 typedef struct darwin_signed_cache darwin_signed_cache;
+
+// The file whose code gets signed.
+typedef struct {
+    // A host file, or -1 for one that only the functions reach.
+    int fd;
+    // Returns 0 or an errno value. The device, the inode, the size and the times identify the content.
+    int (*stat)(void *context, struct stat *status);
+    // Returns the number of bytes, or a negative errno value.
+    ssize_t (*read)(void *context, off_t offset, void *buffer, size_t size);
+    void *context;
+    uint8_t volume_uuid[16];
+} darwin_code_source;
 
 // Functions return 0 or an errno value. A caller-freed description replaces `*error_message`, which may be NULL or
 // point to NULL.
@@ -31,7 +44,7 @@ int darwin_signed_cache_validate(const darwin_signed_cache *cache, char **error_
 // at offset 0 of the copy. With a `slice_size` of 0 the loader's choice of slice applies. When `digest_out` is not
 // NULL, it receives 32 bytes that identify the content of the source slice. The descriptor remains valid after the copy
 // is removed from the cache.
-int darwin_signed_cache_open(darwin_signed_cache *cache, int source_fd, off_t slice_offset, size_t slice_size,
-                             int *fd_out, uint8_t digest_out[32], char **error_message);
+int darwin_signed_cache_open(darwin_signed_cache *cache, const darwin_code_source *source, off_t slice_offset,
+                             size_t slice_size, int *fd_out, uint8_t digest_out[32], char **error_message);
 
 #endif

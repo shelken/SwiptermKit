@@ -68,7 +68,7 @@ void darwin_quarantine_created(int fd) {
         int saved = errno;
         char data[512];
         size_t size = quarantine_data(flags, data);
-        fsetxattr(fd, attribute, data, size, 0, XATTR_CREATE);
+        shim_fsetxattr(fd, attribute, data, size, 0, XATTR_CREATE);
         errno = saved;
     }
 }

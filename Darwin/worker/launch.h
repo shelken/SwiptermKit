@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared/common.h"
+#include "shared/fs_protocol.h"
 #include "shared/jit_traits.h"
 
 #include <signal.h>
@@ -25,6 +26,8 @@ typedef struct {
     mode_t umask;
     // Whether the resource limits are not those of a new worker.
     bool has_limits;
+    bool has_virtual_cwd;
+    fs_transfer_ref transfer;
     struct rlimit limits[RLIM_NLIMITS];
 } launch_state;
 

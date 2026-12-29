@@ -1,12 +1,12 @@
 #include "LibSwiptermDarwinExtension.h"
 
 #include "control/backend.h"
+#include "control/data.h"
 #include "control/serial.h"
 #include "control/server.h"
 #include "darwin_broker.h"
 #include "darwin_pty.h"
 #include "shared/log.h"
-#include "shared/namespace.h"
 #include "shared/usage.h"
 #include "worker/launch.h"
 
@@ -181,10 +181,65 @@ static void terminal_changed(void *context, uint32_t terminal, darwin_pty_event 
     options->terminal_changed(options->context, terminal, (swipterm_darwin_terminal_event)events);
 }
 
-static int sign(void *context, int source, off_t offset, size_t size, int *fd, uint8_t digest[32],
-                char **error_message) {
-    const swipterm_darwin_workers *options = &((workers *)context)->options;
-    return options->sign(options->context, source, offset, size, fd, digest, error_message);
+typedef struct {
+    darwin_fs_volume *volume;
+    apfs_ino_t ino;
+} volume_file;
+
+static int volume_file_stat(void *context, struct stat *status) {
+    const volume_file *file = context;
+    if (!darwin_fs_volume_lock(file->volume)) {
+        return EIO;
+    }
+    apfs_stat info;
+    int error = -darwin_fs_getattr(file->volume, file->ino, &info);
+    darwin_fs_volume_unlock(file->volume);
+    if (!error) {
+        darwin_image_stat(&info, darwin_fs_volume_device(file->volume), status);
+    }
+    return error;
+}
+
+static ssize_t volume_file_read(void *context, off_t offset, void *buffer, size_t size) {
+    const volume_file *file = context;
+    if (!darwin_fs_volume_lock(file->volume)) {
+        return -EIO;
+    }
+    ssize_t count = darwin_fs_read(file->volume, file->ino, buffer, size, (uint64_t)offset);
+    darwin_fs_volume_unlock(file->volume);
+    return count;
+}
+
+static int sign(void *context, int source, dev_t device, ino_t inode, off_t offset, size_t size, int *fd,
+                uint8_t digest[32], char **error_message) {
+    workers *workers = context;
+    volume_file file = {.ino = inode};
+    if (source < 0) {
+        const darwin_data *data = darwin_data_of_device(workers->container, device);
+        if (data == nullptr) {
+            return ENODEV;
+        }
+        file.volume = data->volume;
+    }
+    darwin_code_source code = {.fd = source, .stat = volume_file_stat, .read = volume_file_read, .context = &file};
+    if (file.volume != nullptr) {
+        darwin_fs_volume_uuid(file.volume, code.volume_uuid);
+    }
+    return workers->options.sign(workers->options.context, &code, offset, size, fd, digest, error_message);
+}
+
+static int fs_attach_worker(void *context, uint64_t worker, dev_t device, darwin_fs_attachment *out) {
+    const darwin_data *data = darwin_data_of_device(((workers *)context)->container, device);
+    return data == nullptr ? ENODEV : -darwin_fs_server_attach_worker(data->server, worker, out);
+}
+
+static void fs_worker_ended(void *context, uint64_t worker) {
+    const darwin_container *container = ((workers *)context)->container;
+    for (const darwin_data *data = container->data; data != nullptr; data = data->next) {
+        if (data->server != nullptr) {
+            darwin_fs_server_worker_ended(data->server, worker);
+        }
+    }
 }
 
 static bool jit_available(void *context) {
@@ -276,13 +331,10 @@ static int start(workers *workers, const swipterm_darwin_spawn_options *options,
     return error;
 }
 
-static int spawn_process(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                         bool service, pid_t *process, char **error_message) {
-    const char *directory = options->working_directory ?: "/";
-    int cwd = darwin_namespace_open(container, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (cwd < 0) {
-        return darwin_error(error_message, "open the working directory", directory, errno);
-    }
+static int spawn_process(darwin_container *container, const swipterm_darwin_spawn_options *options, int directory,
+                         fs_transfer_ref transfer, darwin_slot *slot, bool service, pid_t *process,
+                         char **error_message) {
+    bool has_virtual_cwd = directory < 0;
     // The process that claimed the slot is not one of the container.
     slot->pid = INT_MIN;
     uint32_t slot_index = (uint32_t)darwin_slot_index(container, slot);
@@ -292,11 +344,13 @@ static int spawn_process(darwin_container *container, const swipterm_darwin_spaw
         .slot = slot_index,
         .fd_count = 3,
         .umask = 022,
+        .has_virtual_cwd = has_virtual_cwd,
+        .transfer = transfer,
     };
     strlcpy(launch->state.name, slot->name, sizeof(launch->state.name));
     mach_port_t ports[4];
     size_t count = 0;
-    int error = add_file(cwd, ports, &count);
+    int error = has_virtual_cwd ? 0 : add_file(directory, ports, &count);
     for (int index = 0; !error && index < 3; ++index) {
         bool non_terminal = false;
         error = add_standard_file(options, index, ports, &count, &non_terminal);
@@ -311,18 +365,17 @@ static int spawn_process(darwin_container *container, const swipterm_darwin_spaw
     for (size_t index = 0; index < count; ++index) {
         mach_port_deallocate(mach_task_self(), ports[index]);
     }
-    close(cwd);
     return error;
 }
 
-static int spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                 pid_t *process, char **error_message) {
-    return spawn_process(container, options, slot, false, process, error_message);
+static int spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, int directory,
+                 fs_transfer_ref transfer, darwin_slot *slot, pid_t *process, char **error_message) {
+    return spawn_process(container, options, directory, transfer, slot, false, process, error_message);
 }
 
-static int spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                         pid_t *process, char **error_message) {
-    return spawn_process(container, options, slot, true, process, error_message);
+static int spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options, int directory,
+                         fs_transfer_ref transfer, darwin_slot *slot, pid_t *process, char **error_message) {
+    return spawn_process(container, options, directory, transfer, slot, true, process, error_message);
 }
 
 static pid_t process_of(darwin_container *container, pid_t peer) {
@@ -445,6 +498,8 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
                       .pty_changed = terminal_changed,
                       .worker_debug = callbacks->worker_debug ? worker_debug : nullptr},
         .sign = callbacks->sign ? sign : nullptr,
+        .fs_attach_worker = fs_attach_worker,
+        .fs_worker_ended = fs_worker_ended,
         .jit_available = callbacks->jit_available ? jit_available : nullptr,
         .jit_history = callbacks->jit_history,
         .process_used = process_used,

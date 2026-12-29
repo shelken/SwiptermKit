@@ -183,7 +183,9 @@ static char *shim_xpc_connection_copy_bundle_id(xpc_connection_t connection) {
     char path[DARWIN_PATH_MAX];
     if (contents != nullptr && snprintf(path, sizeof(path), "%.*s/Contents/Info.plist", (int)(contents - program.path),
                                         program.path) < (int)sizeof(path)) {
-        xpc_object_t info = darwin_plist_read(darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC));
+        DARWIN_NODE(node);
+        xpc_object_t info =
+            darwin_namespace_resolve(&darwin_runtime, path, true, &node) ? darwin_plist_load(&node) : nullptr;
         const char *identifier = info != nullptr ? xpc_dictionary_get_string(info, "CFBundleIdentifier") : nullptr;
         if (identifier != nullptr) {
             bundle_id = strdup(identifier);

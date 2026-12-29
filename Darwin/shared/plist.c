@@ -1,27 +1,24 @@
 #include "shared/plist.h"
 
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <errno.h>
+#include <stdlib.h>
 
-xpc_object_t darwin_plist_read(int fd) {
-    if (fd < 0) {
+xpc_object_t darwin_plist_load(const darwin_node *node) {
+    void *content;
+    size_t size;
+    int error = node->exists && !S_ISREG(node->host.st_mode) ? EFTYPE : darwin_node_load(node, &content, &size);
+    if (error != 0) {
+        errno = error;
         return nullptr;
     }
-    struct stat info;
-    xpc_object_t result = nullptr;
-    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0) {
-        size_t size = (size_t)info.st_size;
-        void *bytes = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (bytes != MAP_FAILED) {
-            result = xpc_create_from_plist(bytes, size);
-            munmap(bytes, size);
-        }
-    }
-    (close)(fd);
+    xpc_object_t result = size > 0 ? xpc_create_from_plist(content, size) : nullptr;
+    free(content);
     if (result != nullptr && xpc_get_type(result) != XPC_TYPE_DICTIONARY) {
         xpc_release(result);
-        return nullptr;
+        result = nullptr;
+    }
+    if (result == nullptr) {
+        errno = EFTYPE;
     }
     return result;
 }

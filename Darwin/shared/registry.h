@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 14
+#define DARWIN_REGISTRY_VERSION 15
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
@@ -102,7 +102,6 @@ typedef struct {
     char socket_dir[80];
     char broker_name[80];
     char system_path[PATH_MAX];
-    char data_path[PATH_MAX];
     char runner_path[PATH_MAX];
     int max_files;
     // The value of darwin_registry_virtual where the registry was created.

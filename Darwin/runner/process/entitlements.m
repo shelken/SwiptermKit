@@ -1,5 +1,7 @@
 #include "runner/process/entitlements.h"
 
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
 #include "runner/loader/signature.h"
 #include "runner/runtime.h"
@@ -40,12 +42,12 @@ static bool with_program(pid_t pid, void (^use)(const darwin_image *image)) {
     }
     darwin_image image = {};
     bool read = darwin_image_read(&image, fd) == 0;
-    close(fd);
+    shim_close(fd);
     if (read) {
         use(&image);
     }
     if (image.file) {
-        munmap(image.file, image.file_size);
+        darwin_fd_unmap(image.file, image.file_size);
     }
     return read;
 }

@@ -2,13 +2,37 @@
 
 #include "shared/namespace.h"
 
+struct darwin_vfd_file;
+
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node);
 bool darwin_node_resolve_at_flags(int dirfd, const char *path, int flags, darwin_node *node);
 bool darwin_node_resolve_open_at(int dirfd, const char *path, int flags, darwin_node *node);
 bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char *to, bool follow, darwin_node *source,
                               darwin_node *target);
-bool darwin_fd_resolve(int fd, darwin_node *node);
+// Fails when the file is not in the container. Without `need_path` the node does not have to say where it is.
+bool darwin_fd_resolve(int fd, darwin_node *node, bool need_path);
+// Also finds the file when it is not in the container. Fails when the program has no such descriptor.
+bool darwin_fd_find(int fd, darwin_node *node, bool need_path);
+// Whether there is a file at the node by now, which resolving a path for a new file can leave open.
+bool darwin_node_occupied(const darwin_node *node);
 
 dev_t darwin_mount_device(const char *path, int flags);
 
+// Finds the socket or pipe of an image that the host file stands for.
+bool darwin_endpoint_find(const darwin_mounts *mounts, const char *host, struct darwin_vfd_file *file);
+
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
+bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow);
+
+// Gives host code a path for `rest` below the node, which is empty for the node itself.
+bool darwin_node_translate(const darwin_node *node, const char *rest, char host[PATH_MAX]);
+// Where the path in the container starts in a path that host code has for a file of an image, or null.
+const char *darwin_host_path_alias(const char *host);
+// The path that host code can use for `guest`, whatever volume has it.
+bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]);
+// Puts the file of such a path where another process finds it as well, until the program ends.
+void darwin_host_path_publish(const char *host);
+void darwin_host_paths_reset(void);
+void darwin_host_paths_fork_child(void);
+// A path in the run directory for a file that no one has made yet.
+bool darwin_temporary_path(const char *name, char host[PATH_MAX]);

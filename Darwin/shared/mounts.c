@@ -15,39 +15,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-static int file_mount_open(darwin_mount *mount, char **error_message) {
-    mount->fd = AT_FDCWD;
-    mount->leaf = mount->host;
-    struct statfs info = {};
-    if (statfs(mount->host, &info) != 0) {
-        // The sandbox of an app extension denies this for devices that it can open.
-        struct stat file;
-        if ((errno != EPERM && errno != EACCES) || lstat(mount->host, &file) != 0) {
-            return darwin_error(error_message, "statfs", mount->host, errno);
-        }
-        info.f_fsid = (fsid_t){};
-    }
-    mount->host_fsid = info.f_fsid;
-    return 0;
-}
-
-int darwin_mount_open(darwin_mount *mount, char **error_message) {
-    if (!mount->directory) {
-        return file_mount_open(mount, error_message);
-    }
-    mount->leaf = ".";
-    mount->fd = darwin_fd_private(open(mount->host, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (mount->fd < 0) {
-        return darwin_error(error_message, "open", mount->host, errno);
-    }
-    struct statfs info;
-    if (fstatfs(mount->fd, &info) != 0) {
-        return darwin_error(error_message, "statfs", mount->host, errno);
-    }
-    mount->host_fsid = info.f_fsid;
-    return 0;
-}
-
 void darwin_mount_release(darwin_mount *mount) {
     if (atomic_fetch_sub_explicit(&mount->refs, 1, memory_order_acq_rel) != 1) {
         return;
@@ -61,7 +28,6 @@ void darwin_mount_release(darwin_mount *mount) {
     free(mount->made);
     free((char *)mount->guest);
     free((char *)mount->host);
-    free((char *)mount->options.manifest_prefix);
     darwin_meta_cache_free(mount->metadata_cache);
     free(mount);
 }
@@ -126,28 +92,13 @@ void darwin_mounts_release(darwin_mounts *mounts) {
 }
 
 int darwin_mounts_init(darwin_container *container, char **error_message) {
-    darwin_vfs *vfs = &container->vfs;
-    pthread_mutex_init(&vfs->lock, nullptr);
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/manifest", container->system_path);
-    void *data;
-    int error = darwin_map_file(path, &data, &vfs->manifest_size);
-    if (error != 0) {
-        return darwin_error(error_message, "open", path, error);
-    }
-    vfs->manifest = darwin_manifest_load(data, vfs->manifest_size);
-    if (vfs->manifest == nullptr) {
-        munmap(data, vfs->manifest_size);
-        return darwin_error(error_message, "read", path, EINVAL);
-    }
+    (void)error_message;
+    pthread_mutex_init(&container->vfs.lock, nullptr);
     return 0;
 }
 
 void darwin_mounts_free(darwin_container *container) {
     darwin_vfs *vfs = &container->vfs;
     darwin_mounts_release(atomic_exchange(&vfs->mounts, nullptr));
-    if (vfs->manifest != nullptr) {
-        munmap((void *)vfs->manifest, vfs->manifest_size);
-    }
     pthread_mutex_destroy(&vfs->lock);
 }

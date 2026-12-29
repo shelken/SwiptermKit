@@ -14,7 +14,6 @@ static const char metadata_name[] = "com.swipterm.metadata";
 
 enum : uint32_t {
     METADATA_MARKER = 0x00000200,
-    MANIFEST_VERSION = 1,
 };
 
 typedef struct {
@@ -22,47 +21,6 @@ typedef struct {
     uint32_t gid;
     uint32_t mode;
 } metadata_record;
-
-// MARK: - Manifest
-
-const darwin_manifest *darwin_manifest_load(const void *data, size_t size) {
-    const darwin_manifest *header = data;
-    if (size < sizeof(*header) || memcmp(header->magic, "SWDM", 4) != 0 || header->version != MANIFEST_VERSION ||
-        size - sizeof(*header) != header->count * sizeof(darwin_manifest_entry) + header->strings_size ||
-        header->strings_size == 0 || ((const char *)data)[size - 1] != '\0') {
-        return nullptr;
-    }
-    return header;
-}
-
-bool darwin_manifest_attr(const darwin_mount *mount, const char *rel, darwin_attr *attr) {
-    const darwin_manifest *manifest = mount->manifest;
-    const char *strings = (const char *)&manifest->entries[manifest->count];
-    const char *prefix = mount->options.manifest_prefix;
-    char path[PATH_MAX];
-    if (prefix != nullptr && prefix[0] != '\0') {
-        snprintf(path, sizeof(path), strcmp(rel, mount->leaf) == 0 ? "%s" : "%s/%s", prefix, rel);
-        rel = path;
-    }
-    const char *key = strcmp(rel, ".") == 0 ? "" : rel;
-    uint32_t low = 0;
-    uint32_t high = manifest->count;
-    while (low < high) {
-        uint32_t middle = low + (high - low) / 2;
-        const darwin_manifest_entry *entry = &manifest->entries[middle];
-        int order = strcmp(strings + entry->path, key);
-        if (order == 0) {
-            *attr = (darwin_attr){.uid = entry->uid, .gid = entry->gid, .mode = entry->mode};
-            return true;
-        }
-        if (order < 0) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    return false;
-}
 
 // MARK: - Host files
 
@@ -225,6 +183,9 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
 
 void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const struct stat *info, darwin_attr *attr) {
     switch (mount->options.metadata) {
+    case DARWIN_METADATA_NATIVE:
+        *attr = darwin_attr_from(info);
+        return;
     case DARWIN_METADATA_NONE:
         *attr = (darwin_attr){.uid = mount->options.owner, .gid = mount->options.group, .mode = info->st_mode};
         const darwin_cred *cred = darwin_cred_current();
@@ -233,14 +194,6 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
             attr->gid = cred->groups[0];
         }
         return;
-    case DARWIN_METADATA_MANIFEST: {
-        if (darwin_manifest_attr(mount, rel, attr)) {
-            attr->mode = (info->st_mode & S_IFMT) | (attr->mode & ~S_IFMT);
-        } else {
-            *attr = (darwin_attr){.mode = info->st_mode};
-        }
-        return;
-    }
     case DARWIN_METADATA_XATTR: {
         default_attr(mount, info, attr);
         metadata_record record;
@@ -294,14 +247,12 @@ static int record_remove(const darwin_mount *mount, int fd, const char *rel) {
 int darwin_meta_set(const darwin_mount *mount, int fd, const char *rel, const struct stat *info,
                     const darwin_attr *attr) {
     switch (mount->options.metadata) {
-    case DARWIN_METADATA_MANIFEST:
-        errno = EROFS;
-        return -1;
     case DARWIN_METADATA_NONE:
         if ((info->st_mode & ALLPERMS) == (attr->mode & ACCESSPERMS)) {
             return 0;
         }
         return host_chmod(mount, fd, rel, attr->mode & ACCESSPERMS);
+    case DARWIN_METADATA_NATIVE:
     case DARWIN_METADATA_XATTR:
         break;
     }

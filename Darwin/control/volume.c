@@ -2,17 +2,15 @@
 #include "control/data.h"
 #include "control/files.h"
 #include "shared/log.h"
-#include "shared/metadata.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <fts.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
-#include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,13 +24,6 @@ enum {
     ARCHIVE_EOF = 1,
     ARCHIVE_OK = 0,
     ARCHIVE_WARN = -20,
-};
-
-enum {
-    ARCHIVE_EXTRACT_PERM = 0x0002,
-    ARCHIVE_EXTRACT_TIME = 0x0004,
-    ARCHIVE_EXTRACT_SECURE_SYMLINKS = 0x0100,
-    ARCHIVE_EXTRACT_SECURE_NODOTDOT = 0x0200,
 };
 
 extern struct archive *archive_read_new(void);
@@ -49,12 +40,8 @@ extern int archive_write_add_filter_gzip(struct archive *);
 extern int archive_write_set_format_pax_restricted(struct archive *);
 extern int archive_write_set_format_option(struct archive *, const char *module, const char *option, const char *value);
 extern int archive_write_open_fd(struct archive *, int fd);
-extern struct archive *archive_write_disk_new(void);
-extern int archive_write_disk_set_options(struct archive *, int flags);
 extern int archive_write_header(struct archive *, struct archive_entry *);
 extern ssize_t archive_write_data(struct archive *, const void *, size_t);
-extern ssize_t archive_write_data_block(struct archive *, const void *, size_t, int64_t offset);
-extern int archive_write_finish_entry(struct archive *);
 extern int archive_write_close(struct archive *);
 extern int archive_write_free(struct archive *);
 
@@ -65,13 +52,17 @@ extern struct archive_entry *archive_entry_new(void);
 extern void archive_entry_free(struct archive_entry *);
 extern const char *archive_entry_pathname(struct archive_entry *);
 extern const char *archive_entry_hardlink(struct archive_entry *);
+extern const char *archive_entry_symlink(struct archive_entry *);
 extern mode_t archive_entry_mode(struct archive_entry *);
 extern int64_t archive_entry_uid(struct archive_entry *);
 extern int64_t archive_entry_gid(struct archive_entry *);
+extern int64_t archive_entry_size(struct archive_entry *);
+extern time_t archive_entry_mtime(struct archive_entry *);
+extern long archive_entry_mtime_nsec(struct archive_entry *);
+extern int archive_entry_mtime_is_set(struct archive_entry *);
 extern void archive_entry_copy_stat(struct archive_entry *, const struct stat *);
 extern void archive_entry_copy_pathname(struct archive_entry *, const char *);
 extern void archive_entry_copy_symlink(struct archive_entry *, const char *);
-extern void archive_entry_copy_hardlink(struct archive_entry *, const char *);
 extern void archive_entry_set_mode(struct archive_entry *, mode_t);
 extern void archive_entry_set_size(struct archive_entry *, int64_t);
 extern void archive_entry_set_mtime(struct archive_entry *, time_t, long);
@@ -84,30 +75,39 @@ extern void archive_entry_linkify(struct archive_entry_linkresolver *, struct ar
 
 typedef struct {
     struct archive *archive;
-    darwin_mount mount;
-    void *buffer;
+    darwin_data *data;
+    darwin_progress progress;
+    // Of the content that is done.
     int64_t total;
     int64_t done;
-    swipterm_darwin_progress_handler progress;
-    void *context;
     char **error_message;
 } transfer;
 
 enum { TRANSFER_BUFFER = 1 << 20 };
+
+// These two set the message of the operation, which every error has where it is returned.
 
 static int transfer_failed(const transfer *state, const char *path, int code) {
     darwin_set_error(state->error_message, "%s: %s", path, strerror(code));
     return code;
 }
 
-static int archive_failed(const transfer *state, struct archive *archive) {
-    darwin_set_error(state->error_message, "%s", archive_error_string(archive));
+static int archive_failed(const transfer *state) {
+    darwin_set_error(state->error_message, "%s", archive_error_string(state->archive));
     return EIO;
 }
 
-static int transfer_report(const transfer *state) {
+static int transfer_report(transfer *state) {
     double fraction = state->total > 0 ? (double)state->done / (double)state->total : 0;
-    return state->progress(state->context, fraction < 0.99 ? fraction : 0.99) ? 0 : ECANCELED;
+    return darwin_progress_report(&state->progress, fraction < 0.99 ? fraction : 0.99, state->error_message);
+}
+
+static int transfer_open(transfer *state, const char *data_path, bool read_only,
+                         swipterm_darwin_progress_handler progress, void *context) {
+    int error =
+        darwin_data_open(data_path, &(darwin_data_options){.read_only = read_only}, &state->data, state->error_message);
+    state->progress = (darwin_progress){.data = state->data, .handler = progress, .context = context};
+    return error;
 }
 
 // MARK: - Size
@@ -133,6 +133,7 @@ static int size_maintain(const char *data_path) {
     return fsctl(data_path, APFSIOC_MAINTAIN_DIR_STATS, &flags, 0) == 0 ? 0 : errno;
 }
 
+// iOS sandboxes deny system-fsctl for APFS directory stats (observed on iPadOS 27.2.1 24B156).
 static bool fsctl_unavailable(int error) {
     return error == EPERM || error == EACCES || error == ENOTSUP;
 }
@@ -261,8 +262,7 @@ static int tree_size(const char *data_path, int64_t *size_out, char **error_mess
     return error;
 }
 
-// iOS sandboxes deny system-fsctl for APFS directory stats (observed on iPadOS 27.2.1 24B156).
-int swipterm_darwin_data_create(const char *data_path, char **error_message) {
+static int create_fakefs(const char *data_path, char **error_message) {
     if (mkdir(data_path, 0755) != 0) {
         return darwin_error(error_message, "create", data_path, errno);
     }
@@ -274,7 +274,40 @@ int swipterm_darwin_data_create(const char *data_path, char **error_message) {
     return 0;
 }
 
+static int create_apfs(const char *data_path, char **error_message) {
+    int fd = open(data_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return darwin_error(error_message, "create", data_path, errno);
+    }
+    apfs_format_options options = {.volume_name = "Data"};
+    int error = -apfs_format(fd, &options);
+    if (close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    if (error != 0) {
+        unlink(data_path);
+    }
+    return darwin_error(error_message, "format", data_path, error);
+}
+
+int swipterm_darwin_data_create(const char *data_path, swipterm_darwin_data_format format, char **error_message) {
+    switch (format) {
+    case SWIPTERM_DARWIN_DATA_FAKEFS:
+        return create_fakefs(data_path, error_message);
+    case SWIPTERM_DARWIN_DATA_APFS:
+        return create_apfs(data_path, error_message);
+    }
+}
+
 int swipterm_darwin_data_size(const char *data_path, int64_t *size_out, char **error_message) {
+    struct stat info;
+    if (stat(data_path, &info) != 0) {
+        return darwin_error(error_message, "read the size of", data_path, errno);
+    }
+    if (S_ISREG(info.st_mode)) {
+        *size_out = info.st_blocks * S_BLKSIZE;
+        return 0;
+    }
     apfs_dir_stats stats = {.flags = APFS_DIR_STATS_FAST_PATH};
     int error = fsctl(data_path, APFSIOC_GET_DIR_STATS_EXT, &stats, 0) == 0 ? 0 : errno;
     if (error == ENOTSUP) {
@@ -294,39 +327,43 @@ int swipterm_darwin_data_size(const char *data_path, int64_t *size_out, char **e
 
 // MARK: - Export
 
-static int export_content(transfer *state, const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        return transfer_failed(state, path, errno);
-    }
-    int error = 0;
+typedef struct {
+    transfer transfer;
+    struct archive_entry_linkresolver *links;
+    void *buffer;
+} data_export;
+
+static int export_content(data_export *export, const darwin_node *node, const char *path) {
+    transfer *state = &export->transfer;
     ssize_t length;
-    while (error == 0 && (length = read(fd, state->buffer, TRANSFER_BUFFER)) != 0) {
+    for (off_t offset = 0;
+         (length = darwin_node_ops(node)->read_at(node, export->buffer, TRANSFER_BUFFER, offset)) != 0;
+         offset += length) {
         if (length < 0) {
-            error = transfer_failed(state, path, errno);
-        } else if (archive_write_data(state->archive, state->buffer, (size_t)length) < 0) {
-            error = archive_failed(state, state->archive);
-        } else {
-            state->done += length;
-            error = transfer_report(state);
+            return transfer_failed(state, path, errno);
+        }
+        if (archive_write_data(state->archive, export->buffer, (size_t)length) < 0) {
+            return archive_failed(state);
+        }
+        state->done += length;
+        int error = transfer_report(state);
+        if (error != 0) {
+            return error;
         }
     }
-    close(fd);
-    return error;
+    return 0;
 }
 
-static int export_file(transfer *state, struct archive_entry_linkresolver *links, const char *path, const char *rel,
-                       const struct stat *file) {
-    struct stat info = *file;
-    darwin_attr attr;
-    darwin_meta_get(&state->mount, -1, rel, &info, &attr);
-    info.st_uid = attr.uid;
-    info.st_gid = attr.gid;
-    info.st_mode = attr.mode;
+static int export_file(data_export *export, const darwin_node *node, const char *path) {
+    transfer *state = &export->transfer;
+    struct stat info;
+    if (darwin_node_ops(node)->stat(node, -1, &info) != 0) {
+        return transfer_failed(state, path, errno);
+    }
     info.st_flags = 0;
     char target[PATH_MAX];
     if (S_ISLNK(info.st_mode)) {
-        ssize_t length = readlink(path, target, sizeof(target) - 1);
+        ssize_t length = darwin_node_ops(node)->readlink(node, -1, target, sizeof(target) - 1);
         if (length < 0) {
             return transfer_failed(state, path, errno);
         }
@@ -334,55 +371,49 @@ static int export_file(transfer *state, struct archive_entry_linkresolver *links
     }
     struct archive_entry *entry = archive_entry_new();
     archive_entry_copy_stat(entry, &info);
-    archive_entry_copy_pathname(entry, rel);
+    archive_entry_copy_pathname(entry, path);
     if (S_ISLNK(info.st_mode)) {
         archive_entry_copy_symlink(entry, target);
     }
     struct archive_entry *deferred = nullptr;
-    archive_entry_linkify(links, &entry, &deferred);
-    int error = 0;
-    if (archive_write_header(state->archive, entry) < ARCHIVE_WARN) {
-        error = archive_failed(state, state->archive);
-    } else if (S_ISREG(info.st_mode) && archive_entry_hardlink(entry) == nullptr) {
-        error = export_content(state, path);
+    archive_entry_linkify(export->links, &entry, &deferred);
+    int error = archive_write_header(state->archive, entry) < ARCHIVE_WARN ? archive_failed(state) : 0;
+    if (error == 0 && S_ISREG(info.st_mode) && archive_entry_hardlink(entry) == nullptr) {
+        error = export_content(export, node, path);
     }
     archive_entry_free(entry);
-    return error != 0 ? error : transfer_report(state);
+    return error ?: transfer_report(state);
 }
 
-static int name_order(const FTSENT **left, const FTSENT **right) {
-    return strcmp((*left)->fts_name, (*right)->fts_name);
-}
-
-static int export_tree(transfer *state) {
-    char *const roots[] = {(char *)state->mount.host, nullptr};
-    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, name_order);
-    if (tree == nullptr) {
-        return transfer_failed(state, state->mount.host, errno);
+static int export_directory(data_export *export, const darwin_node *directory) {
+    transfer *state = &export->transfer;
+    char **names = nullptr;
+    size_t count = 0;
+    int error = darwin_node_names(directory, &names, &count);
+    // Directories can be nested deeper than the stack of a thread allows for.
+    darwin_node *child = calloc(1, sizeof(*child));
+    if (error != 0 || child == nullptr) {
+        error = transfer_failed(state, guest_display(directory->guest), error ?: ENOMEM);
     }
-    struct archive_entry_linkresolver *links = archive_entry_linkresolver_new();
-    archive_entry_linkresolver_set_strategy(links, archive_format(state->archive));
-    int error = 0;
-    while (error == 0) {
-        errno = 0;
-        FTSENT *file = fts_read(tree);
-        if (file == nullptr) {
-            error = errno == 0 ? 0 : transfer_failed(state, state->mount.host, errno);
-            break;
-        }
-        if (file->fts_info == FTS_DNR || file->fts_info == FTS_ERR || file->fts_info == FTS_NS) {
-            error = transfer_failed(state, file->fts_path, file->fts_errno);
-        } else if (file->fts_level > 0 && file->fts_info != FTS_DP && !S_ISSOCK(file->fts_statp->st_mode)) {
-            error = export_file(state, links, file->fts_path, file->fts_path + state->mount.host_length + 1,
-                                file->fts_statp);
+    for (size_t i = 0; error == 0 && i < count; ++i) {
+        if (!darwin_node_child(directory, names[i], child)) {
+            error = transfer_failed(state, names[i], errno);
+        } else if (child->exists && !S_ISSOCK(child->host.st_mode)) {
+            error = export_file(export, child, child->guest + 1);
+            if (error == 0 && S_ISDIR(child->host.st_mode)) {
+                error = export_directory(export, child);
+            }
         }
     }
-    archive_entry_linkresolver_free(links);
-    fts_close(tree);
+    if (child != nullptr) {
+        darwin_node_release(child);
+        free(child);
+    }
+    darwin_names_free(names, count);
     return error;
 }
 
-static int export_added(transfer *state, const swipterm_darwin_export_file *file) {
+static int export_added(const transfer *state, const swipterm_darwin_export_file *file) {
     struct archive_entry *entry = archive_entry_new();
     archive_entry_copy_pathname(entry, file->path);
     archive_entry_set_mode(entry, S_IFREG | 0644);
@@ -391,168 +422,350 @@ static int export_added(transfer *state, const swipterm_darwin_export_file *file
     int status = archive_write_header(state->archive, entry);
     archive_entry_free(entry);
     return status < ARCHIVE_WARN || archive_write_data(state->archive, file->content, file->size) < 0
-               ? archive_failed(state, state->archive)
+               ? archive_failed(state)
                : 0;
 }
 
-static int export_archive(transfer *state, int fd, const swipterm_darwin_export_file *files, size_t count) {
-    state->archive = archive_write_new();
+static int export_archive(data_export *export, int fd, const swipterm_darwin_export_file *files, size_t count) {
+    transfer *state = &export->transfer;
     if (archive_write_add_filter_gzip(state->archive) != ARCHIVE_OK ||
         archive_write_set_format_pax_restricted(state->archive) != ARCHIVE_OK ||
         archive_write_set_format_option(state->archive, "pax", "hdrcharset", "BINARY") != ARCHIVE_OK ||
         archive_write_open_fd(state->archive, fd) != ARCHIVE_OK) {
-        return archive_failed(state, state->archive);
+        return archive_failed(state);
     }
+    archive_entry_linkresolver_set_strategy(export->links, archive_format(state->archive));
     int error = 0;
     for (size_t i = 0; error == 0 && i < count; ++i) {
         error = export_added(state, &files[i]);
     }
     if (error == 0) {
-        error = export_tree(state);
+        DARWIN_NODE(root);
+        error = darwin_data_resolve(state->data, "/", &root) ? export_directory(export, &root)
+                                                             : transfer_failed(state, state->data->path, errno);
     }
-    if (error == 0 && archive_write_close(state->archive) != ARCHIVE_OK) {
-        error = archive_failed(state, state->archive);
+    return error != 0 || archive_write_close(state->archive) == ARCHIVE_OK ? error : archive_failed(state);
+}
+
+static int export_total(transfer *state) {
+    darwin_fs_volume *volume = state->data->volume;
+    if (volume == nullptr) {
+        return swipterm_darwin_data_size(state->data->path, &state->total, state->error_message);
     }
-    return error;
+    apfs_statfs_info info = {};
+    int error = EIO;
+    if (darwin_fs_volume_lock(volume)) {
+        error = -darwin_fs_statfs(volume, &info);
+        darwin_fs_volume_unlock(volume);
+    }
+    state->total = (int64_t)(info.used_blocks * info.block_size);
+    return error == 0 ? 0 : transfer_failed(state, state->data->path, error);
 }
 
 int swipterm_darwin_data_export(const char *data_path, const char *archive_path,
                                 const swipterm_darwin_export_file *files, size_t count,
                                 swipterm_darwin_progress_handler progress, void *context, char **error_message) {
-    transfer state = {.progress = progress, .context = context, .error_message = error_message};
-    int error = darwin_data_mount_open(data_path, &state.mount, error_message);
-    if (error == 0 && flock(state.mount.fd, LOCK_SH | LOCK_NB) != 0) {
-        error = darwin_error(error_message, "lock", data_path, errno);
+    data_export export = {.transfer.error_message = error_message};
+    transfer *state = &export.transfer;
+    int error = transfer_open(state, data_path, true, progress, context);
+    if (error != 0) {
+        return error;
     }
-    if (error == 0) {
-        error = swipterm_darwin_data_size(data_path, &state.total, error_message);
-    }
+    error = export_total(state);
     if (error == 0) {
         int fd = open(archive_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
-            error = transfer_failed(&state, archive_path, errno);
+            error = transfer_failed(state, archive_path, errno);
         } else {
-            state.buffer = malloc(TRANSFER_BUFFER);
-            error = export_archive(&state, fd, files, count);
-            archive_write_free(state.archive);
-            free(state.buffer);
+            state->archive = archive_write_new();
+            export.links = archive_entry_linkresolver_new();
+            export.buffer = malloc(TRANSFER_BUFFER);
+            error = export.buffer == nullptr ? transfer_failed(state, archive_path, ENOMEM)
+                                             : export_archive(&export, fd, files, count);
+            free(export.buffer);
+            archive_entry_linkresolver_free(export.links);
+            archive_write_free(state->archive);
             if (close(fd) != 0 && error == 0) {
-                error = transfer_failed(&state, archive_path, errno);
+                error = transfer_failed(state, archive_path, errno);
             }
             if (error != 0) {
                 unlink(archive_path);
             }
         }
     }
-    darwin_data_mount_close(&state.mount);
+    darwin_data_close(state->data, nullptr);
     return error;
 }
 
 // MARK: - Import
 
-static int import_content(transfer *state, struct archive *disk) {
+// A directory whose modification time is still to be set, because the files that come later change it.
+typedef struct {
+    char *path;
+    struct timespec modified;
+} imported_directory;
+
+typedef struct {
+    transfer transfer;
+    const char *const *excluded;
+    imported_directory *directories;
+    size_t directory_count;
+    size_t directory_capacity;
+} data_import;
+
+// Makes `out` the path in the volume, which is "/" for the root directory.
+static int import_path(const char *name, char out[DARWIN_PATH_MAX]) {
+    size_t used = 0;
+    out[used] = '\0';
+    for (const char *cursor = name; *(cursor += strspn(cursor, "/")) != '\0';) {
+        size_t length = strcspn(cursor, "/");
+        if (length == 2 && cursor[0] == '.' && cursor[1] == '.') {
+            return EINVAL;
+        }
+        if (length != 1 || cursor[0] != '.') {
+            if (used + length + 2 > DARWIN_PATH_MAX) {
+                return ENAMETOOLONG;
+            }
+            out[used++] = '/';
+            memcpy(out + used, cursor, length);
+            used += length;
+            out[used] = '\0';
+        }
+        cursor += length;
+    }
+    if (used == 0) {
+        strcpy(out, "/");
+    }
+    return 0;
+}
+
+static bool import_excludes(const data_import *import, const char *path) {
+    for (const char *const *excluded = import->excluded; excluded != nullptr && *excluded != nullptr; ++excluded) {
+        if (strcmp(path + 1, *excluded) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Finds where a file goes, whose directory is made if the archive had none.
+static int import_resolve(const darwin_data *data, const char *path, darwin_node *node) {
+    if (darwin_data_resolve(data, path, node)) {
+        return 0;
+    }
+    if (errno != ENOENT) {
+        return errno;
+    }
+    char directory[DARWIN_PATH_MAX];
+    strlcpy(directory, path, sizeof(directory));
+    *strrchr(directory, '/') = '\0';
+    return darwin_directories_make(data->mounts, directory, 0755) ?: darwin_data_resolve(data, path, node) ? 0 : errno;
+}
+
+// Makes room for a file. The last one of a name in the archive counts.
+static int import_replace(const darwin_data *data, const char *path, darwin_node *node) {
+    int error = import_resolve(data, path, node);
+    if (error != 0 || !node->exists) {
+        return error;
+    }
+    if (S_ISDIR(node->host.st_mode)) {
+        return EISDIR;
+    }
+    return darwin_node_ops(node)->remove(node, false) == 0 && darwin_data_resolve(data, path, node) ? 0 : errno;
+}
+
+static int import_content(data_import *import, struct archive_entry *entry, const darwin_node *node, const char *path) {
+    transfer *state = &import->transfer;
     const void *bytes;
     size_t size;
     int64_t offset;
+    int64_t end = 0;
     int status;
     while ((status = archive_read_data_block(state->archive, &bytes, &size, &offset)) == ARCHIVE_OK) {
-        if (archive_write_data_block(disk, bytes, size, offset) < ARCHIVE_WARN) {
-            return archive_failed(state, disk);
+        // Exports have the holes of files as zeros.
+        const char *content = bytes;
+        bool hole = size == 0 || (content[0] == 0 && memcmp(content, content + 1, size - 1) == 0);
+        int error = hole ? 0 : darwin_node_write(node, bytes, size, offset);
+        if (error != 0) {
+            return transfer_failed(state, path, error);
         }
+        end = hole ? end : offset + (int64_t)size;
         state->done = archive_filter_bytes(state->archive, -1);
-        int error = transfer_report(state);
+        error = transfer_report(state);
         if (error != 0) {
             return error;
         }
     }
-    return status == ARCHIVE_EOF ? 0 : archive_failed(state, state->archive);
+    if (status != ARCHIVE_EOF) {
+        return archive_failed(state);
+    }
+    // The file can end with a hole.
+    return archive_entry_size(entry) <= end || darwin_node_ops(node)->truncate(node, archive_entry_size(entry)) == 0
+               ? 0
+               : transfer_failed(state, path, errno);
 }
 
-static int import_entry(transfer *state, struct archive *disk, struct archive_entry *entry) {
-    const char *name = archive_entry_pathname(entry);
-    const char *link = archive_entry_hardlink(entry);
-    char path[PATH_MAX];
-    char target[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/%s", state->mount.host, name) >= PATH_MAX ||
-        (link != nullptr && snprintf(target, sizeof(target), "%s/%s", state->mount.host, link) >= PATH_MAX)) {
-        return transfer_failed(state, name, ENAMETOOLONG);
+static int import_link(data_import *import, const char *target, const char *path) {
+    const darwin_data *data = import->transfer.data;
+    char existing[DARWIN_PATH_MAX];
+    DARWIN_NODE(from);
+    DARWIN_NODE(to);
+    int error = import_path(target, existing);
+    if (error == 0) {
+        error = !darwin_data_resolve(data, existing, &from) ? errno : from.exists ? 0 : ENOENT;
+    }
+    error = error ?: import_replace(data, path, &to);
+    return error != 0 || darwin_node_ops(&from)->link(&from, &to) == 0 ? error : errno;
+}
+
+static int import_directory(data_import *import, const darwin_attr *attr, const char *path) {
+    DARWIN_NODE(node);
+    int error = import_resolve(import->transfer.data, path, &node);
+    if (error != 0) {
+        return error;
+    }
+    if (!node.exists) {
+        return darwin_node_ops(&node)->make(&node, attr) == 0 ? 0 : errno;
+    }
+    return !S_ISDIR(node.host.st_mode) ? ENOTDIR : darwin_node_ops(&node)->set_attr(&node, -1, attr) == 0 ? 0 : errno;
+}
+
+static int import_defer(data_import *import, const char *path, struct timespec modified) {
+    if (import->directory_count == import->directory_capacity) {
+        size_t capacity = import->directory_capacity == 0 ? 256 : import->directory_capacity * 2;
+        imported_directory *grown = realloc(import->directories, capacity * sizeof(*grown));
+        if (grown == nullptr) {
+            return ENOMEM;
+        }
+        import->directories = grown;
+        import->directory_capacity = capacity;
+    }
+    char *copy = strdup(path);
+    if (copy == nullptr) {
+        return ENOMEM;
+    }
+    import->directories[import->directory_count++] = (imported_directory){.path = copy, .modified = modified};
+    return 0;
+}
+
+static int import_time(const darwin_node *node, struct timespec modified) {
+    struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, modified};
+    return darwin_node_ops(node)->set_times(node, -1, times) == 0 ? 0 : errno;
+}
+
+static int import_entry(data_import *import, struct archive_entry *entry) {
+    transfer *state = &import->transfer;
+    const char *name = archive_entry_pathname(entry) ?: "";
+    char path[DARWIN_PATH_MAX];
+    int error = import_path(name, path);
+    if (error != 0) {
+        return transfer_failed(state, name, error);
+    }
+    if (strcmp(path, "/") == 0 || import_excludes(import, path)) {
+        return 0;
+    }
+    const char *target = archive_entry_hardlink(entry);
+    if (target != nullptr) {
+        error = import_link(import, target, path);
+        return error == 0 ? 0 : transfer_failed(state, path, error);
     }
     darwin_attr attr = {
         .uid = (uid_t)archive_entry_uid(entry),
         .gid = (gid_t)archive_entry_gid(entry),
         .mode = archive_entry_mode(entry),
     };
-    archive_entry_copy_pathname(entry, path);
-    archive_entry_set_mode(entry, (attr.mode & S_IFMT) | darwin_meta_host_mode(attr.mode));
-    if (link != nullptr) {
-        archive_entry_copy_hardlink(entry, target);
+    bool timed = archive_entry_mtime_is_set(entry) != 0;
+    struct timespec modified = {.tv_sec = archive_entry_mtime(entry), .tv_nsec = archive_entry_mtime_nsec(entry)};
+    if (S_ISDIR(attr.mode)) {
+        error = import_directory(import, &attr, path) ?: timed ? import_defer(import, path, modified) : 0;
+        return error == 0 ? 0 : transfer_failed(state, path, error);
     }
-    if (archive_write_header(disk, entry) < ARCHIVE_WARN) {
-        return archive_failed(state, disk);
-    }
-    int error = import_content(state, disk);
-    if (error != 0) {
-        return error;
-    }
-    if (archive_write_finish_entry(disk) < ARCHIVE_WARN) {
-        return archive_failed(state, disk);
-    }
-    if (link != nullptr) {
+    if (!S_ISREG(attr.mode) && !S_ISLNK(attr.mode) && !S_ISFIFO(attr.mode)) {
         return 0;
     }
-    const char *rel = path + state->mount.host_length + 1;
-    struct stat info;
-    return fstatat(state->mount.fd, rel, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
-                   darwin_meta_set(&state->mount, -1, rel, &info, &attr) == 0
-               ? 0
-               : transfer_failed(state, path, errno);
+    DARWIN_NODE(node);
+    error = import_replace(state->data, path, &node);
+    if (error == 0) {
+        const darwin_volume_ops *ops = darwin_node_ops(&node);
+        error = (S_ISLNK(attr.mode) ? ops->symlink(&node, archive_entry_symlink(entry) ?: "", &attr)
+                                    : ops->make(&node, &attr)) == 0
+                    ? 0
+                    : errno;
+    }
+    if (error != 0) {
+        return transfer_failed(state, path, error);
+    }
+    if (S_ISREG(attr.mode)) {
+        error = import_content(import, entry, &node, path);
+        if (error != 0) {
+            return error;
+        }
+    }
+    error = timed ? import_time(&node, modified) : 0;
+    return error == 0 ? 0 : transfer_failed(state, path, error);
 }
 
-static int import_archive(transfer *state, int fd) {
-    state->archive = archive_read_new();
+static int import_archive(data_import *import, int fd) {
+    transfer *state = &import->transfer;
     archive_read_support_filter_all(state->archive);
     archive_read_support_format_tar(state->archive);
     if (archive_read_open_fd(state->archive, fd, TRANSFER_BUFFER) != ARCHIVE_OK) {
-        return archive_failed(state, state->archive);
+        return archive_failed(state);
     }
-    struct archive *disk = archive_write_disk_new();
-    archive_write_disk_set_options(disk, ARCHIVE_EXTRACT_PERM | ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_SECURE_SYMLINKS |
-                                             ARCHIVE_EXTRACT_SECURE_NODOTDOT);
     struct archive_entry *entry;
-    int status = ARCHIVE_OK;
+    int status;
     int error = 0;
     while (error == 0 && (status = archive_read_next_header(state->archive, &entry)) != ARCHIVE_EOF) {
-        error = status < ARCHIVE_WARN ? archive_failed(state, state->archive) : import_entry(state, disk, entry);
+        state->done = archive_filter_bytes(state->archive, -1);
+        error = status < ARCHIVE_WARN ? archive_failed(state) : import_entry(import, entry) ?: transfer_report(state);
     }
-    // Closing restores the times of the directories.
-    if (error == 0 && archive_write_close(disk) != ARCHIVE_OK) {
-        error = archive_failed(state, disk);
+    for (size_t i = import->directory_count; error == 0 && i > 0; --i) {
+        const imported_directory *directory = &import->directories[i - 1];
+        DARWIN_NODE(node);
+        error = !darwin_data_resolve(state->data, directory->path, &node) ? errno
+                : node.exists && S_ISDIR(node.host.st_mode)               ? import_time(&node, directory->modified)
+                                                                          : 0;
+        if (error != 0) {
+            transfer_failed(state, directory->path, error);
+        }
     }
-    archive_write_free(disk);
     return error;
 }
 
-int swipterm_darwin_data_import(const char *archive_path, const char *data_path,
-                                swipterm_darwin_progress_handler progress, void *context, char **error_message) {
-    transfer state = {.progress = progress, .context = context, .error_message = error_message};
-    int fd = open(archive_path, O_RDONLY | O_CLOEXEC);
-    struct stat info;
-    if (fd < 0 || fstat(fd, &info) != 0) {
-        int error = transfer_failed(&state, archive_path, errno);
-        if (fd >= 0) {
-            close(fd);
-        }
+static int import_volume(data_import *import, int fd, const char *data_path, swipterm_darwin_progress_handler progress,
+                         void *context) {
+    transfer *state = &import->transfer;
+    int error = transfer_open(state, data_path, false, progress, context);
+    if (error != 0) {
         return error;
     }
-    state.total = info.st_size;
-    int error = swipterm_darwin_data_create(data_path, error_message);
+    state->archive = archive_read_new();
+    error = import_archive(import, fd);
+    archive_read_free(state->archive);
+    for (size_t i = 0; i < import->directory_count; ++i) {
+        free(import->directories[i].path);
+    }
+    free(import->directories);
+    int failed = darwin_data_close(state->data, error == 0 ? state->error_message : nullptr);
+    return error ?: failed;
+}
+
+int swipterm_darwin_data_import(const char *archive_path, const char *data_path, swipterm_darwin_data_format format,
+                                const char *const *excluded, swipterm_darwin_progress_handler progress, void *context,
+                                char **error_message) {
+    data_import import = {.transfer.error_message = error_message, .excluded = excluded};
+    int fd = open(archive_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return transfer_failed(&import.transfer, archive_path, errno);
+    }
+    struct stat info;
+    int error = fstat(fd, &info) == 0 ? 0 : transfer_failed(&import.transfer, archive_path, errno);
     if (error == 0) {
-        error = darwin_data_mount_open(data_path, &state.mount, error_message);
-        if (error == 0) {
-            error = import_archive(&state, fd);
-            archive_read_free(state.archive);
-        }
-        darwin_data_mount_close(&state.mount);
+        import.transfer.total = info.st_size;
+        error = swipterm_darwin_data_create(data_path, format, error_message);
+    }
+    if (error == 0) {
+        error = import_volume(&import, fd, data_path, progress, context);
         if (error != 0) {
             darwin_remove_tree(data_path);
         }

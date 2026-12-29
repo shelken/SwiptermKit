@@ -240,7 +240,13 @@ func sourceFiles(directory string, names string) []string {
 	return common.Map(strings.Fields(names), func(name string) string { return directory + "/" + name + ".c" })
 }
 
-var clangCacheFlags = []string{"-fdepscan=inline", "-Xclang", "-fcas-path", "-Xclang", buildPath + "/CompilationCache"}
+func clangCacheFlags() ([]string, error) {
+	repository, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	return []string{"-fdepscan=inline", "-fdepscan-prefix-map=" + repository + "=/^src"}, nil
+}
 
 func buildLibraries() error {
 	sources, err := glob("VMM/board/*.c", "VMM/cpu/*.c", "VMM/host/*.c", "VMM/mmu/*.c", "VMM/virtio/*.c", "VMM/cpu/cpu_fast_arm64.S")
@@ -256,6 +262,10 @@ func buildLibraries() error {
 		return err
 	}
 	libtool, err := tool.Output(exec.Command("xcrun", "--find", "libtool"))
+	if err != nil {
+		return err
+	}
+	cacheFlags, err := clangCacheFlags()
 	if err != nil {
 		return err
 	}
@@ -299,7 +309,7 @@ func buildLibraries() error {
 			{zstdSources, zstdPortable},
 			{xzSources, xzPortable},
 		} {
-			compileArgs := slices.Concat(unit.portable, clangCacheFlags, []string{"-isysroot", sdkPath})
+			compileArgs := slices.Concat(unit.portable, cacheFlags, []string{"-isysroot", sdkPath})
 			signature := sdkVersion + "\n" + strings.Join(unit.portable, " ")
 			for _, source := range unit.sources {
 				object := filepath.Join(buildPath, platform.sdk, source+".o")

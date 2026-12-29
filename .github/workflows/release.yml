@@ -98,6 +98,7 @@ jobs:
           fi
           echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
           echo "build=$(plutil -extract ProductBuildVersion raw "$XCODE/Contents/version.plist")" >> "$GITHUB_OUTPUT"
+          echo "cache=$(getconf DARWIN_USER_CACHE_DIR)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Native Build
         if: needs.guest.outputs.binary_exists != 'true'
@@ -107,7 +108,7 @@ jobs:
             build/macosx
             build/iphoneos
             build/iphonesimulator
-            build/CompilationCache
+            ${{ steps.xcode.outputs.cache }}llvm.cas.builtin.default
           key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.guest.outputs.binary_tag }}
           restore-keys: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
 

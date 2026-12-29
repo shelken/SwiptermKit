@@ -80,6 +80,10 @@ func buildKernelObjects(platform platform) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	cacheFlags, err := clangCacheFlags()
+	if err != nil {
+		return nil, err
+	}
 	input := filepath.Join(kernelPath, platform.target)
 	directory := filepath.Join(buildPath, platform.sdk, "kernel")
 	err = os.MkdirAll(directory, 0o755)
@@ -99,7 +103,7 @@ func buildKernelObjects(platform platform) ([]string, error) {
 			}, kernelFlags...)
 			if filepath.Ext(source) == ".c" {
 				arguments = append(arguments, "-std=gnu2x")
-				arguments = append(arguments, clangCacheFlags...)
+				arguments = append(arguments, cacheFlags...)
 			}
 			return tool.Run(exec.Command("xcrun", append(arguments, "-c", source, "-o", output)...))
 		})

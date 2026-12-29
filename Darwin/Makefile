@@ -7,7 +7,7 @@ BUILD := $(ROOT)/build/$(SDK)
 OUT := $(BUILD)/darwin
 CC := xcrun --sdk $(SDK) clang -target $(TARGET_$(SDK))
 BASE_CFLAGS := -std=gnu2x -O2 -g -fno-common -fblocks -fno-autolink -Wall -Wextra -Werror -I. -Iinclude
-CASFLAGS := -fdepscan=inline -Xclang -fcas-path -Xclang "$(ROOT)/build/CompilationCache"
+CASFLAGS := -fdepscan=inline "-fdepscan-prefix-map=$(ROOT)=/^src"
 CFLAGS := $(BASE_CFLAGS) -MMD -MP $(CASFLAGS)
 APFS := $(wildcard apfs/*.c)
 APFS_PURE := apfs/apfs_unicode.c

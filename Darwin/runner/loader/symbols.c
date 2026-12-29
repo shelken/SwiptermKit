@@ -194,10 +194,7 @@ static int shim_compare(const void *left, const void *right) {
     return strcmp(((const darwin_shim *)left)->name, ((const darwin_shim *)right)->name);
 }
 
-static void shims_load(void) {
-    if (shims != nullptr) {
-        return;
-    }
+static void shims_load_once(void) {
     unsigned long size = 0;
     const uint8_t *section = getsectiondata(&DARWIN_RUNNER_HEADER, "__DATA_CONST", "__darwin_shims", &size);
     shim_count = size / sizeof(darwin_shim);
@@ -206,7 +203,13 @@ static void shims_load(void) {
     qsort(shims, shim_count, sizeof(darwin_shim), shim_compare);
 }
 
-static bool shim_resolve(const char *name, uintptr_t *address) {
+static void shims_load(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, shims_load_once);
+}
+
+bool darwin_shim_lookup(const char *name, uintptr_t *address) {
+    shims_load();
 #ifdef DARWIN_WORKER
     if (worker_symbol(name, address)) {
         return true;
@@ -369,7 +372,7 @@ static lookup_result runtime_symbol_resolve(const char *base, uintptr_t *address
         *address = (uintptr_t)_NSGetArgv();
         return LOOKUP_SHIM;
     }
-    if (!shim_resolve(base, address)) {
+    if (!darwin_shim_lookup(base, address)) {
         return LOOKUP_MISS;
     }
     return shim_has_host_state(base) ? LOOKUP_STATEFUL_SHIM : LOOKUP_SHIM;
@@ -379,7 +382,7 @@ static lookup_result library_lookup(darwin_host_library *library, const char *na
     void *handle = darwin_host_library_handle(library);
     bool runtime = !flat || handle == darwin_libsystem_handle;
     if (strcmp(name, "dyld_stub_binder") == 0) {
-        return runtime && shim_resolve(name, address) ? LOOKUP_SHIM : LOOKUP_MISS;
+        return runtime && darwin_shim_lookup(name, address) ? LOOKUP_SHIM : LOOKUP_MISS;
     }
     if (name[0] != '_') {
         return LOOKUP_MISS;

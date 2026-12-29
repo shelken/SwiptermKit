@@ -1,5 +1,6 @@
 #include "runner/filesystem/filesystem.h"
 
+#include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "runner/services/control.h"
 #include "runner/shim.h"
@@ -231,6 +232,7 @@ ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object)
         errno = ENOENT;
         return -1;
     }
+    darwin_root_strip(guest);
     size_t length = strlen(guest) + 1;
     if (length > size) {
         errno = ENOSPC;

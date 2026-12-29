@@ -14,6 +14,7 @@ void darwin_quarantine_created(int fd);
 
 FILE *shim_freopen(const char *path, const char *mode, FILE *stream);
 int shim_open(const char *path, int flags, ...);
+int shim_close(int fd);
 int shim_fstat(int fd, struct stat *info);
 int shim_fstatat(int dirfd, const char *path, struct stat *info, int flags);
 int shim_stat(const char *path, struct stat *info);

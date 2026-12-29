@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/ipc.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -40,6 +42,15 @@ int shim_lstat(const char *path, struct stat *info) {
 DARWIN_SHIM(lstat)
 
 DARWIN_SHIM_AS(stat64, shim_stat)
+
+static key_t shim_ftok(const char *path, int id) {
+    struct stat info;
+    if (shim_stat(path, &info) != 0) {
+        return (key_t)-1;
+    }
+    return (key_t)((uint32_t)id << 24 | ((uint32_t)info.st_dev & 0xff) << 16 | ((uint32_t)info.st_ino & 0xffff));
+}
+DARWIN_SHIM(ftok)
 DARWIN_SHIM_AS(lstat64, shim_lstat)
 DARWIN_SHIM_AS(fstatat64, shim_fstatat)
 
@@ -73,12 +84,30 @@ long shim_pathconf(const char *path, int name) {
 }
 DARWIN_SHIM(pathconf)
 
+static int access_node(const darwin_node *node, int mode, bool effective) {
+    enum : int {
+        READS = _READ_OK | _REXT_OK,
+        WRITES = _WRITE_OK | _APPEND_OK | _RMFILE_OK | _WEXT_OK,
+        EXECUTES = _EXECUTE_OK | _RMFILE_OK,
+        OWNS = _WATTR_OK | _WPERM_OK | _CHOWN_OK,
+    };
+    int simple = (mode & (R_OK | W_OK | X_OK)) | ((mode & READS) != 0 ? R_OK : 0) | ((mode & WRITES) != 0 ? W_OK : 0) |
+                 ((mode & EXECUTES) != 0 ? X_OK : 0);
+    if (darwin_node_access(node, simple, effective) != 0) {
+        return -1;
+    }
+    return ((mode & OWNS) == 0 || darwin_node_permits(node, DARWIN_ACCESS_OWNER)) &&
+                   ((mode & _DELETE_OK) == 0 || darwin_node_permits(node, DARWIN_ACCESS_REMOVE))
+               ? 0
+               : -1;
+}
+
 int shim_faccessat(int dirfd, const char *path, int mode, int flags) {
     DARWIN_NODE(node);
     if (!darwin_node_resolve_at_flags(dirfd, path, flags, &node)) {
         return -1;
     }
-    return darwin_node_access(&node, mode, (flags & AT_EACCESS) != 0);
+    return access_node(&node, mode, (flags & AT_EACCESS) != 0);
 }
 DARWIN_SHIM(faccessat)
 
@@ -86,6 +115,29 @@ int shim_access(const char *path, int mode) {
     return shim_faccessat(AT_FDCWD, path, mode, 0);
 }
 DARWIN_SHIM(access)
+
+static int shim_accessx_np(const struct accessx_descriptor *list, size_t size, int *results, uid_t) {
+    size_t count = size < sizeof(*list) ? 0 : MIN(size, list[0].ad_name_offset) / sizeof(*list);
+    if (size > ACCESSX_MAX_TABLESIZE || count > ACCESSX_MAX_DESCRIPTORS) {
+        errno = ENOMEM;
+        return -1;
+    }
+    const char *path = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        size_t offset = list[i].ad_name_offset;
+        if (offset != 0) {
+            if (offset >= size || offset < sizeof(*list)) {
+                errno = EINVAL;
+                return -1;
+            }
+            count = MIN(count, offset / sizeof(*list));
+            path = (const char *)list + offset;
+        }
+        results[i] = shim_faccessat(AT_FDCWD, path, list[i].ad_flags, AT_EACCESS) == 0 ? 0 : errno;
+    }
+    return 0;
+}
+DARWIN_SHIM(accessx_np)
 
 int shim_unlinkat(int dirfd, const char *path, int flags) {
     DARWIN_NODE(node);
@@ -301,6 +353,10 @@ ssize_t shim_freadlink(int fd, char *buffer, size_t size) {
 DARWIN_SHIM(freadlink)
 
 int shim_truncate(const char *path, off_t length) {
+    if (length < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     DARWIN_NODE(node);
     darwin_at at;
     if (!darwin_node_lookup(AT_FDCWD, path, true, DARWIN_ACCESS_WRITE, &node, &at)) {

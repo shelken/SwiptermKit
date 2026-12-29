@@ -8,6 +8,9 @@
 #include "runner/system/ports.h"
 #include "shared/ports.h"
 #include "shared/socket_address.h"
+#ifdef DARWIN_WORKER
+#include "worker/process.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -212,17 +215,27 @@ static int shim_accept(int fd, struct sockaddr *address, socklen_t *length) {
 }
 DARWIN_SHIM(accept)
 
+static int peer_process(int fd, pid_t *pid) {
+    socklen_t size = sizeof(*pid);
+    int result = getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, pid, &size);
+#ifdef DARWIN_WORKER
+    if (result == 0) {
+        darwin_client_process_of_worker(worker_process.broker, *pid, pid);
+    }
+#endif
+    return result;
+}
+
 static int peer_cred(int fd, darwin_cred *cred) {
     pid_t pid;
-    socklen_t size = sizeof(pid);
-    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0) {
+    if (peer_process(fd, &pid) != 0) {
         return -1;
     }
     if (darwin_peer_slot(pid, cred) != nullptr) {
         return 0;
     }
     struct xucred peer;
-    size = sizeof(peer);
+    socklen_t size = sizeof(peer);
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &peer, &size) != 0) {
         return -1;
     }
@@ -252,6 +265,10 @@ static int shim_getpeereid(int fd, uid_t *uid, gid_t *gid) {
 DARWIN_SHIM(getpeereid)
 
 static int shim_getsockopt(int fd, int level, int name, void *value, socklen_t *length) {
+    if (level == SOL_LOCAL && name == LOCAL_PEERPID && value != nullptr && *length >= sizeof(pid_t)) {
+        *length = sizeof(pid_t);
+        return peer_process(fd, value);
+    }
     if (level != SOL_LOCAL || name != LOCAL_PEERCRED || value == nullptr) {
         return getsockopt(fd, level, name, value, length);
     }

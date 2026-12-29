@@ -319,6 +319,11 @@ int darwin_client_process_info(mach_port_t broker, pid_t process, darwin_process
     return call(broker, BROKER_PROCESS_INFO, &value, sizeof(value), info, sizeof(*info));
 }
 
+int darwin_client_process_of_worker(mach_port_t broker, pid_t pid, pid_t *process_out) {
+    broker_process_value value = {.process = pid};
+    return call(broker, BROKER_PROCESS_OF_WORKER, &value, sizeof(value), process_out, sizeof(*process_out));
+}
+
 int darwin_client_set_signal_state(mach_port_t broker, const darwin_signal_state *state) {
     return call(broker, BROKER_SIGNAL_STATE, state, sizeof(*state), nullptr, 0);
 }

@@ -215,6 +215,8 @@ int darwin_client_kill(mach_port_t broker, pid_t process, int signal);
 int darwin_client_set_group(mach_port_t broker, pid_t process, pid_t group);
 int darwin_client_set_session(mach_port_t broker, pid_t *session_out);
 int darwin_client_process_info(mach_port_t broker, pid_t process, darwin_process_info *info);
+// Finds the process that runs in the worker with the identifier `pid`.
+int darwin_client_process_of_worker(mach_port_t broker, pid_t pid, pid_t *process_out);
 int darwin_client_set_signal_state(mach_port_t broker, const darwin_signal_state *state);
 // Reports that the default action of the signal event with `sequence` stopped the process.
 int darwin_client_stopped(mach_port_t broker, int signal, uint64_t sequence);

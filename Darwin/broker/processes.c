@@ -15,6 +15,16 @@ process *process_find(darwin_broker *broker, pid_t id) {
     return id > 0 ? broker_map_get(&broker->processes_by_id, (uint64_t)(uint32_t)id) : nullptr;
 }
 
+static pid_t process_of_worker(darwin_broker *broker, pid_t pid) {
+    process *item;
+    TAILQ_FOREACH(item, &broker->processes, entry) {
+        if (item->worker && item->worker->identity.pid == pid) {
+            return item->id;
+        }
+    }
+    return 0;
+}
+
 static pid_t allocate_id(darwin_broker *broker) {
     for (;;) {
         pid_t id = broker->last_process = broker->last_process % (PROCESS_ID_MAX - 1) + 1;
@@ -782,6 +792,11 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
         broker_reply(&request, item ? 0 : ESRCH, &info, sizeof(info));
         return;
     }
+    case BROKER_PROCESS_OF_WORKER: {
+        pid_t found = process_of_worker(broker, value->process);
+        broker_reply(&request, found ? 0 : ESRCH, &found, sizeof(found));
+        return;
+    }
     case BROKER_SIGNAL_STATE:
         memcpy(&process->signals, message->data, sizeof(process->signals));
         broker_reply(&request, 0, nullptr, 0);
@@ -853,14 +868,7 @@ int darwin_broker_spawn(darwin_broker *broker, const darwin_payload *payload, ui
 
 pid_t darwin_broker_process_of_worker(darwin_broker *broker, pid_t pid) {
     pthread_mutex_lock(&broker->lock);
-    pid_t found = 0;
-    process *item;
-    TAILQ_FOREACH(item, &broker->processes, entry) {
-        if (item->worker && item->worker->identity.pid == pid) {
-            found = item->id;
-            break;
-        }
-    }
+    pid_t found = process_of_worker(broker, pid);
     pthread_mutex_unlock(&broker->lock);
     return found;
 }

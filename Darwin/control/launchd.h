@@ -114,6 +114,9 @@ struct launch_socket {
     int fd;
     bool suspended;
     bool activated;
+    // Whether `listener` describes the socket.
+    bool network;
+    ipc_listener listener;
     dispatch_source_t source;
     // Fires when the host takes a listener away. NULL for a socket that does not listen.
     dispatch_source_t lost;
@@ -163,3 +166,5 @@ void launch_sockets_suspend(launch_job *job);
 int launch_sockets_activate(launch_job *job, const char *name, xpc_object_t descriptors);
 // Adds an array with the descriptors of each name to `sockets`.
 int launch_sockets_activate_all(launch_job *job, xpc_object_t sockets);
+bool launch_sockets_handoff_inetd(darwin_services *server, uint16_t device_port, int real_fd,
+                                  const struct sockaddr_storage *local, socklen_t local_len);

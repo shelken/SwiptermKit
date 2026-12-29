@@ -33,12 +33,14 @@ type guestOwner struct {
 	name       string
 	session    bool
 	devicePort uint16
+	v6only     bool
 }
 
 type mirrorBinding struct {
-	bind   netip.Addr
-	target netip.AddrPort
-	bridge bool
+	bind      netip.Addr
+	target    netip.AddrPort
+	bridge    bool
+	dualStack bool
 }
 
 type mirrorHost interface {
@@ -49,7 +51,7 @@ type mirrorHost interface {
 type mirrorBackend interface {
 	resolve(udp bool, port uint16, listeners map[netip.Addr]guestOwner) (inet4 mirrorBinding, inet6 mirrorBinding)
 	connect(conn *net.TCPConn, binding *mirrorBinding)
-	openBridge(target netip.AddrPort) (packetStream, error)
+	openBridge(target netip.AddrPort, guestPort uint16, peer netip.AddrPort, local netip.Addr) (packetStream, error)
 	openSession(source netip.AddrPort)
 }
 
@@ -59,7 +61,8 @@ type tcpMirror struct {
 }
 
 func (t *tcpMirror) rebind(binding mirrorBinding) bool {
-	if t.binding.Load().bind != binding.bind {
+	current := t.binding.Load()
+	if current.bind != binding.bind || current.dualStack != binding.dualStack {
 		return false
 	}
 	t.binding.Store(&binding)
@@ -225,7 +228,11 @@ func (m *PortMirror) applyLocked(key mirrorKey, binding mirrorBinding) {
 func (m *PortMirror) listenTCP(key mirrorKey, binding mirrorBinding) (*tcpMirror, error) {
 	network := "tcp4"
 	if key.inet6 {
-		network = "tcp6"
+		if binding.dualStack {
+			network = "tcp"
+		} else {
+			network = "tcp6"
+		}
 	}
 	listener, err := net.ListenTCP(network, net.TCPAddrFromAddrPort(netip.AddrPortFrom(binding.bind, key.port)))
 	if err != nil {
@@ -375,4 +382,5 @@ func (m *PortMirror) Close() {
 	clear(m.hosts)
 	m.access.Unlock()
 	m.workers.Wait()
+	m.SetHandoff(nil)
 }

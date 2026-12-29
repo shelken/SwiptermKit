@@ -5,7 +5,7 @@
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
-#include "runner/system/ports.h"
+#include "shared/ports.h"
 #include "shared/proc_info.h"
 #ifdef DARWIN_WORKER
 #include "worker/program.h"
@@ -391,7 +391,20 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
             bytes >= (int)sizeof(struct xnu_socket_fdinfo)) {
             struct xnu_socket_fdinfo *info = buffer;
             if (info->soi_family == AF_INET || info->soi_family == AF_INET6) {
-                info->insi_lport = htons(darwin_port_guest(ntohs((uint16_t)info->insi_lport)));
+                bool external = false;
+                if (pid == (getpid)() && info->insi_fport != 0) {
+                    struct sockaddr_storage remote = {};
+                    socklen_t remote_len = sizeof(remote);
+                    external = getpeername((int)argument, (struct sockaddr *)&remote, &remote_len) == 0 &&
+                               !darwin_port_is_local((struct sockaddr *)&remote);
+                }
+                if (!external) {
+                    uint8_t proto = info->soi_kind == XNU_SOCKINFO_TCP  ? DARWIN_PORT_TCP
+                                    : info->soi_kind == XNU_SOCKINFO_IN ? DARWIN_PORT_UDP
+                                                                        : 0;
+                    info->insi_lport =
+                        htons(darwin_port_guest(&darwin_runtime, ntohs((uint16_t)info->insi_lport), proto));
+                }
             }
         }
         return bytes;

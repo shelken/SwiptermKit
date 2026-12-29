@@ -4,6 +4,7 @@
 #include "runner/process/entitlements.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/ports.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 
@@ -321,6 +322,9 @@ static int shim_launch_activate_socket(const char *name, int **descriptors, size
         }
     }
     xpc_release(reply);
+    if (*count > 0) {
+        darwin_ports_start();
+    }
     return 0;
 }
 DARWIN_SHIM(launch_activate_socket)

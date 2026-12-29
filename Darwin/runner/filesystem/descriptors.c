@@ -29,6 +29,7 @@ static _Atomic int soft_limit;
 static struct rlimit full_limit;
 static struct rlimit host_limit;
 static bool host_limit_known;
+static unsigned unlimited_depth;
 static size_t main_stack_size;
 
 int darwin_fd_init(void) {
@@ -89,12 +90,12 @@ static int reserve_fd(int fd) {
         host_limit_known = true;
     }
     struct rlimit previous = host_limit;
-    bool raise = previous.rlim_cur < full_limit.rlim_cur;
+    bool raise = unlimited_depth == 0 && previous.rlim_cur < full_limit.rlim_cur;
     if (raise && setrlimit(RLIMIT_NOFILE, &full_limit)) {
         return -1;
     }
     int copy = fcntl(fd, F_DUPFD_CLOEXEC, reserve_start);
-    if (copy < 0 && !raise && (errno == EINVAL || errno == EMFILE)) {
+    if (copy < 0 && !raise && unlimited_depth == 0 && (errno == EINVAL || errno == EMFILE)) {
         if (getrlimit(RLIMIT_NOFILE, &previous) == 0 && previous.rlim_cur < full_limit.rlim_cur &&
             setrlimit(RLIMIT_NOFILE, &full_limit) == 0) {
             host_limit = previous;
@@ -113,6 +114,33 @@ int darwin_fd_reserve(int fd) {
     int copy = reserve_fd(fd);
     pthread_mutex_unlock(&darwin_locks.fd);
     return copy;
+}
+
+int darwin_fd_replace(int source_fd, int target_fd) {
+    pthread_mutex_lock(&darwin_locks.fd);
+    int result = (dup2)(source_fd, target_fd);
+    int saved = errno;
+    pthread_mutex_unlock(&darwin_locks.fd);
+    (close)(source_fd);
+    errno = saved;
+    return result;
+}
+
+void darwin_fd_unlimited_enter(void) {
+    pthread_mutex_lock(&darwin_locks.fd);
+    if (unlimited_depth++ == 0 && host_limit_known && host_limit.rlim_cur < full_limit.rlim_cur) {
+        setrlimit(RLIMIT_NOFILE, &full_limit);
+    }
+    pthread_mutex_unlock(&darwin_locks.fd);
+}
+
+void darwin_fd_unlimited_leave(void) {
+    pthread_mutex_lock(&darwin_locks.fd);
+    if (unlimited_depth > 0 && --unlimited_depth == 0 && host_limit_known &&
+        host_limit.rlim_cur < full_limit.rlim_cur) {
+        setrlimit(RLIMIT_NOFILE, &host_limit);
+    }
+    pthread_mutex_unlock(&darwin_locks.fd);
 }
 
 int darwin_fd_private(int fd) {
@@ -424,7 +452,7 @@ int shim_setrlimit(int resource, const struct rlimit *limit) {
         return -1;
     }
     struct rlimit host = {limit->rlim_cur, full_limit.rlim_max};
-    int status = setrlimit(RLIMIT_NOFILE, &host);
+    int status = unlimited_depth > 0 ? 0 : setrlimit(RLIMIT_NOFILE, &host);
     if (!status) {
         soft_limit = (int)limit->rlim_cur;
         darwin_self->max_files = (int)limit->rlim_max;

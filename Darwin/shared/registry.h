@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 13
+#define DARWIN_REGISTRY_VERSION 14
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
@@ -46,6 +46,31 @@ typedef struct {
     char name[DARWIN_PROCESS_NAME_SIZE];
 } darwin_slot;
 
+enum : uint8_t {
+    DARWIN_PORT_TCP = 1 << 0,
+    DARWIN_PORT_UDP = 1 << 1,
+};
+
+enum { DARWIN_UDP_ROUTE_COUNT = 2048 };
+
+typedef struct {
+    _Atomic uint32_t sequence;
+    uint16_t device_port;
+    uint16_t relay_port;
+    uint16_t peer_port;
+    uint16_t local_port;
+    uint8_t relay_family;
+    uint8_t peer_family;
+    uint8_t local_family;
+    uint8_t active;
+    uint32_t relay_scope;
+    uint32_t peer_scope;
+    uint32_t local_scope;
+    uint8_t relay_addr[16];
+    uint8_t peer_addr[16];
+    uint8_t local_addr[16];
+} darwin_udp_route;
+
 // The TCP and UDP ports of the container. Its sockets are bound to private ports of the device instead, from which the
 // host forwards to the port of the same number.
 typedef struct {
@@ -53,8 +78,10 @@ typedef struct {
     _Atomic uint16_t device[1 << 16];
     // The port of each private port, or 0.
     _Atomic uint16_t guest[1 << 16];
-    _Atomic bool listening[1 << 16];
+    _Atomic uint8_t listening[1 << 16];
     _Atomic bool used;
+    _Atomic uint32_t udp_route_count;
+    darwin_udp_route udp_routes[DARWIN_UDP_ROUTE_COUNT];
 } darwin_ports;
 
 typedef struct {

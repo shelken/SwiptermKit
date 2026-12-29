@@ -25,13 +25,14 @@ struct darwin_locks darwin_locks = {
     .popen = PTHREAD_MUTEX_INITIALIZER,
     .fd = PTHREAD_MUTEX_INITIALIZER,
     .ports = PTHREAD_MUTEX_INITIALIZER,
+    .handoff = PTHREAD_MUTEX_INITIALIZER,
 };
 
 static pthread_mutex_t *const fork_locks[] = {
     &darwin_locks.host_library, &darwin_locks.route,   &darwin_locks.missing,
     &darwin_locks.exec,         &darwin_locks.popen,   &darwin_locks.command,
     &darwin_locks.xpc,          &darwin_locks.bundles, &darwin_runtime.directory_lock,
-    &darwin_locks.images,       &darwin_locks.ports,
+    &darwin_locks.images,       &darwin_locks.ports,   &darwin_locks.handoff,
 };
 
 static int fork_barrier[2];

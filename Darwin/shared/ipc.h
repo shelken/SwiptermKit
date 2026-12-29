@@ -13,6 +13,7 @@ typedef enum : uint32_t {
     IPC_MOUNT,
     IPC_UNMOUNT,
     IPC_LISTENERS,
+    IPC_HANDOFF_CLAIM,
 } ipc_kind;
 
 typedef struct {
@@ -39,7 +40,9 @@ typedef struct {
 typedef struct {
     bool udp;
     bool inet6;
+    bool v6only;
     uint16_t port;
+    uint32_t scope_id;
     uint8_t address[16];
 } ipc_listener;
 

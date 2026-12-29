@@ -42,6 +42,7 @@ static const struct darwin_locks unlocked = {
     .popen = PTHREAD_MUTEX_INITIALIZER,
     .fd = PTHREAD_MUTEX_INITIALIZER,
     .ports = PTHREAD_MUTEX_INITIALIZER,
+    .handoff = PTHREAD_MUTEX_INITIALIZER,
 };
 struct darwin_locks darwin_locks = unlocked;
 

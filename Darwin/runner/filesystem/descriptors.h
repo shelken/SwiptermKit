@@ -14,6 +14,9 @@ int darwin_fd_created(int fd);
 int darwin_fd_created_from(int fd, int source, bool allow_lift);
 // Copies the descriptor to a number that the program does not see.
 int darwin_fd_reserve(int fd);
+int darwin_fd_replace(int source_fd, int target_fd);
+void darwin_fd_unlimited_enter(void);
+void darwin_fd_unlimited_leave(void);
 int darwin_fd_list(darwin_fd_info **out);
 
 int shim_getdtablesize(void);

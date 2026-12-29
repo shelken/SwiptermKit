@@ -203,11 +203,41 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             }
         }
     }
+
+    public func handoffTCP(devicePort: UInt16, fileDescriptor: Int32) throws {
+        try container.use { handle in
+            try checkDarwin(swipterm_darwin_handoff_tcp(handle, devicePort, fileDescriptor))
+        }
+    }
+
+    public func addUDPRoute(
+        devicePort: UInt16, guestPort: UInt16, relayAddress: String, relayPort: UInt16,
+        peerAddress: String, peerPort: UInt16, localAddress: String, avoidCollision: Bool
+    ) -> UInt32 {
+        (try? container.use { handle in
+            relayAddress.withCString { relay in
+                peerAddress.withCString { peer in
+                    localAddress.withCString { local in
+                        swipterm_darwin_udp_route_add(
+                            handle, devicePort, guestPort, relay, relayPort, peer, peerPort, local, avoidCollision
+                        )
+                    }
+                }
+            }
+        }) ?? 0
+    }
+
+    public func removeUDPRoute(handle routeHandle: UInt32, release: Bool) {
+        _ = try? container.use { handle in
+            swipterm_darwin_udp_route_remove(handle, routeHandle, release)
+        }
+    }
 }
 
 /// A socket of a container that receives connections or datagrams.
 public struct DarwinListener: Sendable {
     public let isUDP: Bool
+    public let isV6Only: Bool
     public let address: String
     public let port: UInt16
     /// The port that reaches the listener on the device: over the loopback interface, or at `address` when that is specific.
@@ -219,6 +249,7 @@ public struct DarwinListener: Sendable {
 
     init(_ listener: swipterm_darwin_listener) {
         isUDP = listener.udp
+        isV6Only = listener.v6only
         address = withUnsafeBytes(of: listener.address) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         port = listener.port
         devicePort = listener.device_port

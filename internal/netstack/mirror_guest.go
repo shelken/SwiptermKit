@@ -73,7 +73,7 @@ func (s *Stack) bridge(conn *net.TCPConn, target netip.AddrPort) {
 	}
 }
 
-func (s *Stack) openBridge(target netip.AddrPort) (packetStream, error) {
+func (s *Stack) openBridge(target netip.AddrPort, _ uint16, _ netip.AddrPort, _ netip.Addr) (packetStream, error) {
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, err

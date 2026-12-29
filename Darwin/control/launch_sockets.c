@@ -4,6 +4,7 @@
 #include "shared/log.h"
 #include "shared/metadata.h"
 #include "shared/namespace.h"
+#include "shared/ports.h"
 #include "shared/socket_address.h"
 
 #include <errno.h>
@@ -29,8 +30,10 @@ static bool accepts_connections(const launch_job *job) {
 // The program serves one connection, and keeps doing so without its job.
 static void accept_connections(launch_socket *socket) {
     launch_job *job = socket->job;
+    struct sockaddr_storage peer;
+    socklen_t length;
     int fd;
-    while ((fd = accept(socket->fd, nullptr, nullptr)) >= 0) {
+    while ((fd = darwin_port_accept(job->domain->server->container, socket->fd, &peer, &length)) >= 0) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         // XNU lets the connection inherit this from the listener.
         fcntl(fd, F_SETFL, 0);
@@ -69,9 +72,13 @@ static void socket_add(launch_job *job, const char *name, const char *path, int 
     socket->suspended = true;
     socket->next = job->sockets;
     job->sockets = socket;
+    socket->network = darwin_port_describe(job->domain->server->container, fd, &socket->listener);
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     socket->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, job->domain->server->queue);
     if (accepts_connections(job)) {
+        if (socket->network && !socket->listener.udp) {
+            atomic_fetch_add_explicit(&job->domain->server->inetd_count, 1, memory_order_release);
+        }
         fcntl(fd, F_SETFL, O_NONBLOCK);
         dispatch_source_set_event_handler(socket->source, ^{ accept_connections(socket); });
     } else {
@@ -197,14 +204,21 @@ static int open_address(launch_job *job, const char *name, xpc_object_t options,
     if (fd < 0) {
         return errno;
     }
+    const darwin_container *container = job->domain->server->container;
+    struct sockaddr_storage target;
+    memcpy(&target, address->ai_addr, address->ai_addrlen);
+    struct sockaddr *device = (struct sockaddr *)&target;
     bool listens = passive(options);
     int enabled = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
     if (address->ai_family == AF_INET6 && !equals(options, "SockFamily", "IPv4v6")) {
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled));
     }
-    if ((listens ? bind(fd, address->ai_addr, address->ai_addrlen)
-                 : connect(fd, address->ai_addr, address->ai_addrlen)) != 0 ||
+    if (!listens) {
+        darwin_port_to_device(container, fd, device, address->ai_addrlen);
+    }
+    if ((listens ? darwin_port_bind(container, fd, device, address->ai_addrlen)
+                 : connect(fd, device, address->ai_addrlen)) != 0 ||
         (listens && address->ai_socktype != SOCK_DGRAM && listen(fd, SOMAXCONN) != 0)) {
         int error = errno;
         close(fd);
@@ -255,6 +269,15 @@ static void open_socket(launch_job *job, const char *name, xpc_object_t options)
     }
 }
 
+static bool on_network(const launch_job *job) {
+    for (const launch_socket *socket = job->sockets; socket; socket = socket->next) {
+        if (socket->network) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void launch_sockets_open(launch_job *job) {
     xpc_object_t sockets = xpc_dictionary_get_dictionary(job->plist, "Sockets");
     if (!sockets) {
@@ -270,12 +293,19 @@ void launch_sockets_open(launch_job *job) {
         }
         return true;
     });
+    if (on_network(job)) {
+        darwin_listeners_changed(job->domain->server);
+    }
 }
 
 void launch_sockets_close(launch_job *job) {
+    bool network = on_network(job);
     while (job->sockets) {
         launch_socket *socket = job->sockets;
         job->sockets = socket->next;
+        if (socket->network && !socket->listener.udp && accepts_connections(job)) {
+            atomic_fetch_sub_explicit(&job->domain->server->inetd_count, 1, memory_order_release);
+        }
         dispatch_source_cancel(socket->source);
         if (socket->suspended) {
             dispatch_resume(socket->source);
@@ -293,6 +323,9 @@ void launch_sockets_close(launch_job *job) {
         free(socket->name);
         free(socket->path);
         free(socket);
+    }
+    if (network) {
+        darwin_listeners_changed(job->domain->server);
     }
 }
 
@@ -361,4 +394,131 @@ int launch_sockets_activate_all(launch_job *job, xpc_object_t sockets) {
         socket->activated = true;
     }
     return 0;
+}
+
+static int listener_match_score(const ipc_listener *listener, const struct sockaddr_storage *local, socklen_t len) {
+    if (listener->udp) {
+        return 0;
+    }
+    if (local->ss_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+        const struct in_addr *addr = &((const struct sockaddr_in *)local)->sin_addr;
+        if (!listener->inet6) {
+            uint32_t bound;
+            memcpy(&bound, listener->address, sizeof(bound));
+            if (bound == addr->s_addr) {
+                return 2;
+            }
+            return bound == INADDR_ANY ? 1 : 0;
+        }
+        if (!listener->v6only) {
+            struct in6_addr bound;
+            memcpy(&bound, listener->address, sizeof(bound));
+            return IN6_IS_ADDR_UNSPECIFIED(&bound) ? 1 : 0;
+        }
+        return 0;
+    }
+    if (local->ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)local;
+        if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+            if (listener->inet6 && !listener->v6only) {
+                struct in6_addr bound;
+                memcpy(&bound, listener->address, sizeof(bound));
+                return IN6_IS_ADDR_UNSPECIFIED(&bound) ? 1 : 0;
+            }
+            if (!listener->inet6) {
+                uint32_t bound, target;
+                memcpy(&bound, listener->address, sizeof(bound));
+                memcpy(&target, &in6->sin6_addr.s6_addr[12], sizeof(target));
+                if (bound == target) {
+                    return 2;
+                }
+                return bound == INADDR_ANY ? 1 : 0;
+            }
+            return 0;
+        }
+        if (!listener->inet6) {
+            return 0;
+        }
+        struct in6_addr bound;
+        memcpy(&bound, listener->address, sizeof(bound));
+        if (IN6_ARE_ADDR_EQUAL(&bound, &in6->sin6_addr)) {
+            if (!IN6_IS_ADDR_LINKLOCAL(&bound) || !listener->scope_id || !in6->sin6_scope_id ||
+                listener->scope_id == in6->sin6_scope_id) {
+                return 2;
+            }
+            return 0;
+        }
+        return IN6_IS_ADDR_UNSPECIFIED(&bound) ? 1 : 0;
+    }
+    return 0;
+}
+
+bool launch_sockets_handoff_inetd(darwin_services *server, uint16_t device_port, int real_fd,
+                                  const struct sockaddr_storage *local, socklen_t local_len) {
+    if (atomic_load_explicit(&server->inetd_count, memory_order_acquire) == 0) {
+        return false;
+    }
+    __block bool handled = false;
+    dispatch_sync(server->queue, ^{
+        const darwin_ports *ports = &server->container->registry->ports;
+        launch_socket *best = nullptr;
+        int best_score = 0;
+        for (launch_domain *domain = server->domains; domain; domain = domain->next) {
+            for (launch_job *job = domain->jobs; job; job = job->next) {
+                if (!accepts_connections(job)) {
+                    continue;
+                }
+                for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
+                    if (!socket->network || socket->suspended || ports->device[socket->listener.port] != device_port) {
+                        continue;
+                    }
+                    int score = listener_match_score(&socket->listener, local, local_len);
+                    if (score > best_score) {
+                        best_score = score;
+                        best = socket;
+                    }
+                }
+            }
+        }
+        if (!best) {
+            return;
+        }
+        uint16_t guest_port = best->listener.port;
+        for (const client *peer = server->clients; peer; peer = peer->next) {
+            for (size_t i = 0; i < peer->listener_count; ++i) {
+                if (peer->listeners[i].port == guest_port &&
+                    listener_match_score(&peer->listeners[i], local, local_len) > best_score) {
+                    return;
+                }
+            }
+        }
+        for (const launch_domain *domain = server->domains; domain; domain = domain->next) {
+            for (const launch_job *job = domain->jobs; job; job = job->next) {
+                if (accepts_connections(job)) {
+                    continue;
+                }
+                for (const launch_socket *socket = job->sockets; socket; socket = socket->next) {
+                    if (socket->network && socket->listener.port == guest_port &&
+                        listener_match_score(&socket->listener, local, local_len) > best_score) {
+                        return;
+                    }
+                }
+            }
+        }
+        fcntl(real_fd, F_SETFD, FD_CLOEXEC);
+        darwin_port_sync_options(best->fd, real_fd);
+        fcntl(real_fd, F_SETFL, 0);
+        launch_job *job = best->job;
+        ++job->runs;
+        darwin_service_start(server, &(service_options){
+                                         .label = job->label,
+                                         .uid = job->domain->uid,
+                                         .plist = job->plist,
+                                         .environment = job->domain->environment,
+                                         .socket = real_fd,
+                                     });
+        close(real_fd);
+        handled = true;
+    });
+    return handled;
 }

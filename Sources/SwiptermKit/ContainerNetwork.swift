@@ -46,15 +46,26 @@ public struct ContainerNetworkStatus: Sendable, Equatable {
     public let ports: [Port]
 }
 
+public protocol DevicePortHandoff: Sendable {
+    func handoffTCP(devicePort: UInt16, fileDescriptor: Int32) throws
+    func addUDPRoute(
+        devicePort: UInt16, guestPort: UInt16, relayAddress: String, relayPort: UInt16,
+        peerAddress: String, peerPort: UInt16, localAddress: String, avoidCollision: Bool
+    ) -> UInt32
+    func removeUDPRoute(handle: UInt32, release: Bool)
+}
+
 /// A port that a program of a macOS container listens on. The device's kernel knows it as `devicePort`.
 public struct DevicePortListener: Sendable {
     let listener: DeviceListener
 
     public init(
-        port: ContainerPort, address: String, devicePort: UInt16, pid: Int32, name: String, isSession: Bool
+        port: ContainerPort, address: String, devicePort: UInt16, isV6Only: Bool = false, pid: Int32, name: String,
+        isSession: Bool
     ) {
         listener = DeviceListener(
             udp: port.transportProtocol == .udp,
+            v6Only: isV6Only,
             address: address,
             port: port.number,
             devicePort: devicePort,
@@ -80,6 +91,10 @@ public final class ContainerNetwork: @unchecked Sendable {
 
     public func setListeners(_ listeners: [DevicePortListener]) {
         mirror.setListeners(listeners.map(\.listener))
+    }
+
+    public func setHandoff(_ handoff: any DevicePortHandoff) {
+        mirror.setHandoffHandler(HandoffHandler(handoff: handoff))
     }
 
     public func close() {
@@ -131,5 +146,33 @@ private struct StatusHandler: NetworkStatusHandler {
 
     func statusChanged() {
         handler()
+    }
+}
+
+private struct HandoffHandler: DeviceHandoffHandler {
+    let handoff: any DevicePortHandoff
+
+    func handoffTCP(_ devicePort: UInt16, _ fd: Int32) throws {
+        try handoff.handoffTCP(devicePort: devicePort, fileDescriptor: fd)
+    }
+
+    func addUDPRoute(
+        _ devicePort: UInt16, _ guestPort: UInt16, _ relayAddr: String, _ relayPort: UInt16,
+        _ peerAddr: String, _ peerPort: UInt16, _ localAddr: String, _ avoidCollision: Bool
+    ) -> UInt32 {
+        handoff.addUDPRoute(
+            devicePort: devicePort,
+            guestPort: guestPort,
+            relayAddress: relayAddr,
+            relayPort: relayPort,
+            peerAddress: peerAddr,
+            peerPort: peerPort,
+            localAddress: localAddr,
+            avoidCollision: avoidCollision
+        )
+    }
+
+    func removeUDPRoute(_ handle: UInt32, _ release: Bool) {
+        handoff.removeUDPRoute(handle: handle, release: release)
     }
 }

@@ -12,10 +12,12 @@ typedef struct swipterm_darwin_invocation swipterm_darwin_invocation;
 
 typedef struct {
     bool udp;
+    bool v6only;
     char address[46];
     uint16_t port;
     // The port of the loopback interface, or of `address` when that is specific, that reaches the listener.
     uint16_t device_port;
+    // 0 when launchd listens until a program takes over.
     pid_t process;
     // NULL when the process ended in the meantime.
     const char *name;
@@ -86,6 +88,12 @@ void swipterm_darwin_collect_usage(swipterm_darwin_container *container, uint64_
 // Starts what the property lists of launchd in the container ask for: the daemons, and the agents of `user` if the
 // container has that user. Until then a daemon only starts once a process looks up a service that it provides.
 void swipterm_darwin_start_services(swipterm_darwin_container *container, const char *user);
+
+int swipterm_darwin_handoff_tcp(swipterm_darwin_container *container, uint16_t device_port, int fd);
+uint32_t swipterm_darwin_udp_route_add(swipterm_darwin_container *container, uint16_t device_port, uint16_t guest_port,
+                                       const char *relay_addr, uint16_t relay_port, const char *peer_addr,
+                                       uint16_t peer_port, const char *local_addr, bool avoid_collision);
+void swipterm_darwin_udp_route_remove(swipterm_darwin_container *container, uint32_t handle, bool release);
 
 // Makes `host_path` visible at `guest_path`. Its files belong to `owner` and `group`, ownership changes are ignored and
 // set-ID bits have no effect, as on external storage. The mount point and its missing ancestors are made where the

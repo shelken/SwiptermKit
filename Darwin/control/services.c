@@ -87,6 +87,18 @@ static void client_open(darwin_services *server, int fd) {
     dispatch_source_set_event_handler(peer->reader, ^{
         __block ipc_packet packet;
         bool read = ipc_receive(fd, &packet);
+        if (read && packet.header.kind == IPC_HANDOFF_CLAIM) {
+            bool ok = darwin_handoff_receive(server, fd, &packet);
+            ipc_dispose(&packet);
+            if (!ok) {
+                dispatch_sync(server->queue, ^{
+                    if (!dispatch_source_testcancel(peer->reader)) {
+                        client_close(peer);
+                    }
+                });
+            }
+            return;
+        }
         dispatch_sync(server->queue, ^{
             if (dispatch_source_testcancel(peer->reader)) {
                 return;
@@ -139,6 +151,7 @@ int darwin_services_start(darwin_container *container, char **error_message) {
         dispatch_group_leave(server->group);
     });
     container->services = server;
+    darwin_handoff_start(server);
     darwin_launchd_start(server);
     dispatch_activate(server->listener);
     error = darwin_broker_start(server);
@@ -163,6 +176,7 @@ void darwin_services_shutdown(darwin_container *container) {
             darwin_broker_stop(server);
         }
     });
+    darwin_handoff_shutdown(server);
     dispatch_group_wait(server->group, DISPATCH_TIME_FOREVER);
 }
 
@@ -175,8 +189,10 @@ void darwin_services_free(darwin_container *container) {
     dispatch_release(server->listener);
     dispatch_release(server->group);
     dispatch_release(server->queue);
+    darwin_handoff_free(server);
     darwin_commands_free(server);
     pthread_mutex_destroy(&server->command_lock);
+    free(server->listeners);
     free(server);
     container->services = nullptr;
 }

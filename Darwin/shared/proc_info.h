@@ -38,6 +38,9 @@ enum {
     XNU_PROX_FDTYPE_NETPOLICY = 9,
     XNU_PROX_FDTYPE_CHANNEL = 10,
     XNU_PROX_FDTYPE_NEXUS = 11,
+
+    XNU_SOCKINFO_IN = 1,
+    XNU_SOCKINFO_TCP = 2,
 };
 
 // struct proc_fdinfo

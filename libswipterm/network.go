@@ -22,8 +22,15 @@ type NetworkStatusHandler interface {
 	StatusChanged()
 }
 
+type DeviceHandoffHandler interface {
+	HandoffTCP(devicePort uint16, fd int32) error
+	AddUDPRoute(devicePort uint16, guestPort uint16, relayAddr string, relayPort uint16, peerAddr string, peerPort uint16, localAddr string, avoidCollision bool) uint32
+	RemoveUDPRoute(handle uint32, release bool)
+}
+
 type DeviceListener struct {
 	UDP        bool
+	V6Only     bool
 	Address    string
 	Port       uint16
 	DevicePort uint16
@@ -78,6 +85,34 @@ func NewDevicePortMirror() *PortMirror {
 	return &PortMirror{mirror: netstack.NewDevicePortMirror()}
 }
 
+type deviceHandoffAdapter struct {
+	handler DeviceHandoffHandler
+}
+
+func (a deviceHandoffAdapter) HandoffTCP(devicePort uint16, fd int) error {
+	return a.handler.HandoffTCP(devicePort, int32(fd))
+}
+
+func (a deviceHandoffAdapter) AddUDPRoute(devicePort uint16, guestPort uint16, relay netip.AddrPort, peer netip.AddrPort, local netip.Addr, avoidCollision bool) uint32 {
+	localStr := ""
+	if local.IsValid() {
+		localStr = local.String()
+	}
+	return a.handler.AddUDPRoute(devicePort, guestPort, relay.Addr().String(), relay.Port(), peer.Addr().String(), peer.Port(), localStr, avoidCollision)
+}
+
+func (a deviceHandoffAdapter) RemoveUDPRoute(handle uint32, release bool) {
+	a.handler.RemoveUDPRoute(handle, release)
+}
+
+func (m *PortMirror) SetHandoffHandler(handler DeviceHandoffHandler) {
+	if handler == nil {
+		m.mirror.SetHandoff(nil)
+		return
+	}
+	m.mirror.SetHandoff(deviceHandoffAdapter{handler: handler})
+}
+
 func (m *PortMirror) SetStatusHandler(handler NetworkStatusHandler) {
 	go func() {
 		for {
@@ -99,6 +134,7 @@ func (m *PortMirror) SetListeners(listeners []DeviceListener) {
 	m.mirror.SetListeners(common.Map(listeners, func(listener DeviceListener) netstack.DeviceListener {
 		return netstack.DeviceListener{
 			UDP:        listener.UDP,
+			V6Only:     listener.V6Only,
 			Address:    netip.AddrPortFrom(netip.MustParseAddr(listener.Address).Unmap(), listener.Port),
 			DevicePort: listener.DevicePort,
 			PID:        uint32(listener.PID),

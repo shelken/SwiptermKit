@@ -10,6 +10,7 @@
 #include <xpc/xpc.h>
 
 typedef struct darwin_services darwin_services;
+typedef struct darwin_handoff darwin_handoff;
 typedef struct client client;
 typedef struct service_process service_process;
 typedef struct broker_peer broker_peer;
@@ -21,6 +22,9 @@ struct darwin_services {
     dispatch_group_t group;
     dispatch_source_t listener;
     client *clients;
+    // What was reported last. The names are only valid during the report.
+    swipterm_darwin_listener *listeners;
+    size_t listener_count;
     xpc_connection_t broker;
     mach_port_t broker_port;
     broker_peer *peers;
@@ -30,6 +34,8 @@ struct darwin_services {
     uid_t login;
     pthread_mutex_t command_lock;
     command *commands;
+    darwin_handoff *handoff;
+    _Atomic uint32_t inetd_count;
 };
 
 struct client {
@@ -63,6 +69,12 @@ void darwin_commands_free(darwin_services *server);
 
 bool darwin_listeners_receive(client *peer, const ipc_packet *packet);
 void darwin_listeners_disconnect(client *peer);
+void darwin_listeners_changed(darwin_services *server);
+
+void darwin_handoff_start(darwin_services *server);
+void darwin_handoff_shutdown(darwin_services *server);
+void darwin_handoff_free(darwin_services *server);
+bool darwin_handoff_receive(darwin_services *server, int peer_fd, const ipc_packet *packet);
 
 int darwin_broker_start(darwin_services *server);
 void darwin_broker_stop(darwin_services *server);

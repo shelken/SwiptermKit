@@ -1,6 +1,7 @@
 #include "worker/libc.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "runner/system/environment.h"
 #include "worker/control.h"
@@ -155,23 +156,27 @@ static void set_locale_path(void) {
     static unsigned active;
     static uint64_t default_generation = UINT64_MAX;
     static bool default_valid;
+    int saved = errno;
     const char *guest = darwin_cred_current()->sugid ? nullptr : guest_getenv("PATH_LOCALE");
     bool use_default = !guest || !*guest;
+    bool cache_default = use_default && !*darwin_root();
     uint64_t generation = atomic_load_explicit(&darwin_runtime.registry->mount_generation, memory_order_acquire);
-    if (use_default && generation == default_generation) {
+    if (cache_default && generation == default_generation) {
         __atomic_store_n(&_PathLocale, default_valid ? paths[active] : (char *)_PATH_LOCALE, __ATOMIC_RELEASE);
         return;
     }
-    if (!use_default) {
+    if (!cache_default) {
         default_generation = UINT64_MAX;
     }
     DARWIN_NODE(node);
     char host[PATH_MAX];
     // Libc appends the names of the encoding and the category to it in a buffer of PATH_MAX.
     // Libc may initialize _PathLocale to a read-only string literal and never frees it.
-    if (darwin_node_resolve_at(AT_FDCWD, use_default ? _PATH_LOCALE : guest, true, &node) && node.exists &&
-        darwin_node_host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host)) {
-        if (use_default) {
+    bool valid = darwin_node_resolve_at(AT_FDCWD, use_default ? _PATH_LOCALE : guest, true, &node) && node.exists &&
+                 S_ISDIR(node.host.st_mode) && darwin_node_host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host);
+    errno = saved;
+    if (valid) {
+        if (cache_default) {
             default_generation = generation;
             default_valid = true;
         }
@@ -184,7 +189,7 @@ static void set_locale_path(void) {
         active = next;
         return;
     }
-    if (use_default) {
+    if (cache_default) {
         default_generation = generation;
         default_valid = false;
     }

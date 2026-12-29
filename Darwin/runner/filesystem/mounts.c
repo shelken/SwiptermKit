@@ -1,9 +1,11 @@
 #include "runner/filesystem/mounts.h"
 
+#include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "shared/files.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <sched.h>
@@ -24,22 +26,22 @@ static int mount_load(darwin_mounts *mounts, const darwin_mount_record *record, 
     mount->host_length = strlen(record->host);
     mount->directory = record->directory;
     mount->device = record->device;
+    mount->ops = record->host_files ? &darwin_host_volume : &darwin_image_volume;
+    mount->root_ino = record->root_ino;
     mount->options = (darwin_mount_options){
         .flags = record->flags,
         .metadata = record->metadata,
         .fd_directory = record->fd_directory,
+        .ops = mount->ops,
+        .image_device = record->image_device,
         .owner = record->owner,
         .group = record->group,
-        .manifest_prefix = strdup(record->manifest_prefix),
+        .system = record->system,
         .mount_points = record->mount_points,
     };
-    mount->manifest = darwin_runtime.vfs.manifest;
-    if (record->metadata == DARWIN_METADATA_XATTR) {
-        mount->metadata_cache = darwin_meta_cache_create();
-    }
     darwin_mounts_insert(mounts, mount);
     mount->volume = mounts->entries[record->volume];
-    return darwin_mount_open(mount, error_message);
+    return mount->ops->attach(mount, error_message);
 }
 
 static int load(uint64_t generation, char **error_message) {
@@ -65,6 +67,7 @@ static int load(uint64_t generation, char **error_message) {
         darwin_mounts_release(mounts);
         return darwin_error(error_message, "load", path, error);
     }
+    darwin_vfd_attach(mounts);
     darwin_mounts_swap(&darwin_runtime.vfs, mounts);
     atomic_store_explicit(&darwin_runtime.vfs.generation, generation, memory_order_release);
     return 0;

@@ -150,9 +150,7 @@ static FTSENT *entry_alloc(FTS *sp, const char *name, size_t length) {
 
 static void entry_free(FTSENT *p) {
     if (p->fts_symfd >= 0) {
-        int saved = errno;
-        close(p->fts_symfd);
-        errno = saved;
+        darwin_close_keep_errno(p->fts_symfd);
     }
     free(p);
 }
@@ -315,30 +313,26 @@ static int safe_changedir(FTS *sp, FTSENT *p, int fd, const char *path) {
             goto done;
         }
         if (shim_fstat(current, &current_info) != 0) {
-            int saved = errno;
-            close(current);
-            errno = saved;
+            darwin_close_keep_errno(current);
             goto done;
         }
         if (info.st_dev != current_info.st_dev) {
             p->fts_symfd = current;
             p->fts_flags |= FTS_CHDIRFD;
         } else {
-            close(current);
+            shim_close(current);
         }
     } else if (strcmp(path, "..") == 0 && (p->fts_flags & FTS_CHDIRFD) != 0) {
-        close(target);
+        shim_close(target);
         target = p->fts_symfd;
         p->fts_symfd = -1;
         p->fts_flags &= ~FTS_CHDIRFD;
     }
     result = shim_fchdir(target);
 done:;
-    int saved = errno;
     if (fd < 0) {
-        close(target);
+        darwin_close_keep_errno(target);
     }
-    errno = saved;
     return result;
 }
 
@@ -374,7 +368,7 @@ static FTSENT *build(FTS *sp, int type) {
             }
             cur->fts_flags |= FTS_DONTCHDIR;
             changedir_error = errno;
-            closedir(dir);
+            darwin_closedir(dir);
             dir = nullptr;
         } else {
             descend = true;
@@ -504,7 +498,7 @@ static FTSENT *build(FTS *sp, int type) {
         ++count;
     }
     if (dir != nullptr) {
-        closedir(dir);
+        darwin_closedir(dir);
     }
     if (adjust) {
         path_adjust(sp, head);
@@ -534,7 +528,7 @@ fail:;
     int saved = errno;
     list_free(head);
     if (dir != nullptr) {
-        closedir(dir);
+        darwin_closedir(dir);
     }
     cur->fts_info = FTS_ERR;
     SET(FTS_STOP);
@@ -699,7 +693,7 @@ int shim_fts_close(FTS *sp) {
             result = -1;
             saved = errno;
         }
-        if (close(root) != 0) {
+        if (shim_close(root) != 0) {
             result = -1;
             saved = errno;
         }
@@ -742,7 +736,7 @@ FTSENT *shim_fts_read(FTS *sp) {
     if (p->fts_info == FTS_D) {
         if (instruction == FTS_SKIP || (ISSET(FTS_XDEV) && p->fts_dev != sp->fts_dev)) {
             if ((p->fts_flags & FTS_SYMFOLLOW) != 0) {
-                close(p->fts_symfd);
+                shim_close(p->fts_symfd);
                 p->fts_symfd = -1;
             }
             if (sp->fts_child != nullptr) {
@@ -814,15 +808,13 @@ next:
         }
     } else if ((p->fts_flags & FTS_SYMFOLLOW) != 0) {
         if (FCHDIR(sp, p->fts_symfd)) {
-            int saved = errno;
-            close(p->fts_symfd);
+            darwin_close_keep_errno(p->fts_symfd);
             p->fts_symfd = -1;
-            errno = saved;
             SET(FTS_STOP);
             sp->fts_cur = p;
             return nullptr;
         }
-        close(p->fts_symfd);
+        shim_close(p->fts_symfd);
         p->fts_symfd = -1;
     } else if ((p->fts_flags & FTS_DONTCHDIR) == 0 && safe_changedir(sp, p, -1, "..") != 0) {
         SET(FTS_STOP);
@@ -886,7 +878,7 @@ FTSENT *shim_fts_children(FTS *sp, int instruction) {
         p->fts_errno = errno;
     }
     bool returned = shim_fchdir(fd) == 0;
-    close(fd);
+    shim_close(fd);
     return returned ? sp->fts_child : nullptr;
 }
 DARWIN_SHIM(fts_children)
@@ -1024,7 +1016,7 @@ done:;
         shim_fts_close(sp);
     }
     if (cwd >= 0) {
-        close(cwd);
+        shim_close(cwd);
     }
     errno = saved;
     return result;

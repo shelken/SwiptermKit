@@ -1,3 +1,4 @@
+#include "runner/filesystem/host_calls.h"
 #include "runner/loader/routes.h"
 
 .text
@@ -62,16 +63,18 @@ _darwin_tlv_get_addr:
     ldp x29, x30, [sp], #16
     ret
 
+// Stubs that continue where `target` says, given the index of the stub, the return address and the arguments.
+.macro stubs name, count, target
 .p2align 3
-.globl _darwin_route_stubs
-_darwin_route_stubs:
-.set route_index, 0
-.rept DARWIN_ROUTES
-    movz x16, #route_index
-    b Lroute_common
-.set route_index, route_index + 1
+.globl \name
+\name:
+.set stub_index, 0
+.rept \count
+    movz x16, #stub_index
+    b Lcommon_\name
+.set stub_index, stub_index + 1
 .endr
-Lroute_common:
+Lcommon_\name:
     sub sp, sp, #224
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -86,7 +89,8 @@ Lroute_common:
     add x29, sp, #80
     mov x0, x16
     mov x1, x30
-    bl _darwin_route_target
+    mov x2, sp
+    bl \target
     mov x16, x0
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
@@ -104,5 +108,9 @@ Lroute_common:
 #else
     br x16
 #endif
+.endm
+
+stubs _darwin_route_stubs, DARWIN_ROUTES, _darwin_route_target
+stubs _darwin_host_call_stubs, DARWIN_HOST_CALLS, _darwin_host_call_target
 
 .subsections_via_symbols

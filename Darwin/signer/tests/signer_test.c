@@ -37,6 +37,34 @@ int shim_open(const char *path, int flags, ...) {
     return open(path, flags);
 }
 
+int shim_close(int fd) {
+    return close(fd);
+}
+
+int shim_fstat(int fd, struct stat *info) {
+    return fstat(fd, info);
+}
+
+bool darwin_vfd_is_virtual(int) {
+    return false;
+}
+
+bool darwin_vfd_single_extent(int, size_t, int *, off_t *) {
+    return false;
+}
+
+ssize_t darwin_fd_pread(int fd, void *buffer, size_t size, off_t offset) {
+    return pread(fd, buffer, size, offset);
+}
+
+void *darwin_fd_map(int fd, size_t size) {
+    return mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+}
+
+void darwin_fd_unmap(void *address, size_t size) {
+    munmap(address, size);
+}
+
 static int run(const char *format, ...) {
     char command[4096];
     va_list arguments;
@@ -105,7 +133,7 @@ static int open_signed(darwin_signed_cache *cache, const char *path, char signed
     int fd = -1;
     uint8_t digest[32] = {};
     char *message = nullptr;
-    int error = darwin_signed_cache_open(cache, source, 0, 0, &fd, digest, &message);
+    int error = darwin_signed_cache_open(cache, &(darwin_code_source){.fd = source}, 0, 0, &fd, digest, &message);
     if (error != 0) {
         fprintf(stderr, "%s: %d %s\n", path, error, message);
     }
@@ -206,12 +234,11 @@ static void test_formats(const darwin_signer *signer) {
     CHECK(run("codesign -dvvv '%s' 2>&1 | grep -q 'TeamIdentifier=ABCDE12345'", thin) == 0);
 
     int source = open("x86_64", O_RDONLY), fd = -1;
-    CHECK(darwin_signed_cache_open(cache, -1, 0, 0, &fd, nullptr, nullptr) == EBADF);
-    CHECK(darwin_signed_cache_open(cache, source, 0, 0, &fd, nullptr, nullptr) == ENOEXEC);
+    CHECK(darwin_signed_cache_open(cache, &(darwin_code_source){.fd = source}, 0, 0, &fd, nullptr, nullptr) == ENOEXEC);
     close(source);
     source = open("thin", O_RDONLY);
-    CHECK(darwin_signed_cache_open(cache, source, 0, (size_t)status_of(source).st_size + 1, &fd, nullptr, nullptr) ==
-          EINVAL);
+    CHECK(darwin_signed_cache_open(cache, &(darwin_code_source){.fd = source}, 0, (size_t)status_of(source).st_size + 1,
+                                   &fd, nullptr, nullptr) == EINVAL);
     close(source);
     CHECK(run("test $(ls cache | wc -l) -eq 4") == 0);
     darwin_signed_cache_destroy(cache);
@@ -432,6 +459,83 @@ static void test_kernel(const darwin_signer *signer) {
     darwin_mapping_prepare = nullptr;
 }
 
+typedef struct {
+    int fd;
+    ino_t inode;
+    uint8_t uuid[16];
+    bool fixed_times;
+    size_t reads;
+} volume_file;
+
+static int volume_file_stat(void *context, struct stat *status) {
+    const volume_file *file = context;
+    *status = status_of(file->fd);
+    status->st_dev = 0x5150;
+    status->st_ino = file->inode;
+    if (file->fixed_times) {
+        status->st_mtimespec = (struct timespec){.tv_sec = 1700000000, .tv_nsec = 0};
+        status->st_ctimespec = (struct timespec){.tv_sec = 1700000000, .tv_nsec = 0};
+    }
+    return 0;
+}
+
+static ssize_t volume_file_read(void *context, off_t offset, void *buffer, size_t size) {
+    volume_file *file = context;
+    ++file->reads;
+    ssize_t count = pread(file->fd, buffer, MIN(size, 4096), offset);
+    return count < 0 ? -errno : count;
+}
+
+static int open_signed_volume_file(darwin_signed_cache *cache, volume_file *file, const char *path,
+                                   uint8_t digest[32]) {
+    file->fd = open(path, O_RDONLY);
+    CHECK(file->fd >= 0);
+    darwin_code_source source = {.fd = -1, .stat = volume_file_stat, .read = volume_file_read, .context = file};
+    memcpy(source.volume_uuid, file->uuid, sizeof(source.volume_uuid));
+    int fd = -1;
+    CHECK(darwin_signed_cache_open(cache, &source, 0, 0, &fd, digest, nullptr) == 0);
+    close(file->fd);
+    char signed_path[PATH_MAX];
+    CHECK(fcntl(fd, F_GETPATH, signed_path) == 0 && verify(signed_path) == 0);
+    return fd;
+}
+
+static void test_volume_files(const darwin_signer *signer) {
+    puts("volume files");
+    darwin_signed_cache *cache = create_cache(unlimited, signer);
+    volume_file thin = {.inode = 1001, .uuid = {1}}, universal = {.inode = 1002, .uuid = {1}},
+                large = {.inode = 1003, .uuid = {1}};
+    uint8_t digests[6][32];
+    int first = open_signed_volume_file(cache, &thin, "thin", digests[0]);
+    size_t reads = thin.reads;
+    int second = open_signed_volume_file(cache, &thin, "thin", digests[1]);
+    CHECK(reads > 0 && thin.reads == reads);
+    int third = open_signed_volume_file(cache, &universal, "universal", digests[2]);
+    CHECK(memcmp(digests[0], digests[1], 32) == 0 && memcmp(digests[0], digests[2], 32) == 0);
+    CHECK(status_of(first).st_ino == status_of(second).st_ino && status_of(first).st_ino == status_of(third).st_ino);
+
+    // Swapping to a new volume UUID with the same inode/dev/timestamps invalidates .recent-2 without losing content dedup.
+    volume_file v1 = {.inode = 2001, .uuid = {0xaa, 1}, .fixed_times = true};
+    volume_file v2_same = {.inode = 2001, .uuid = {0xbb, 2}, .fixed_times = true};
+    volume_file v2_diff = {.inode = 2001, .uuid = {0xcc, 3}, .fixed_times = true};
+    int fd_v1 = open_signed_volume_file(cache, &v1, "thin", digests[3]);
+    int fd_v2_same = open_signed_volume_file(cache, &v2_same, "thin", digests[4]);
+    CHECK(v2_same.reads > 0 && memcmp(digests[3], digests[4], 32) == 0);
+    CHECK(status_of(fd_v1).st_ino == status_of(fd_v2_same).st_ino);
+    int fd_v2_diff = open_signed_volume_file(cache, &v2_diff, "large", digests[5]);
+    CHECK(v2_diff.reads > 0 && memcmp(digests[3], digests[5], 32) != 0);
+    CHECK(status_of(fd_v1).st_ino != status_of(fd_v2_diff).st_ino);
+    close(fd_v1);
+    close(fd_v2_same);
+    close(fd_v2_diff);
+
+    close(first);
+    close(second);
+    close(third);
+    close(open_signed_volume_file(cache, &large, "large", digests[3]));
+    darwin_signed_cache_destroy(cache);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2 && chdir(argv[1]) == 0);
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -449,6 +553,7 @@ int main(int argc, char **argv) {
     test_cache(signer);
     test_eviction(signer);
     test_concurrency(signer);
+    test_volume_files(signer);
     test_kernel(signer);
     darwin_signer_free(signer);
     puts("ok");

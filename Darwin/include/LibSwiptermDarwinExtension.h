@@ -2,6 +2,7 @@
 #define LIBSWIPTERMDARWINEXTENSION_H
 
 #include "LibSwiptermDarwin.h"
+#include "darwin_signer.h"
 
 #include <mach/mach.h>
 
@@ -38,7 +39,7 @@ typedef struct {
     // Returns a descriptor for a copy of the Mach-O slice at offset 0 whose signature the kernel accepts and 32 bytes
     // that identify the content of the slice, or an errno value and a description that the caller frees. Called on any
     // thread. NULL when the kernel accepts the files of containers as they are.
-    int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
+    int (*sign)(void *context, const darwin_code_source *source, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
     // Whether worker_debug may succeed. Must not block. NULL without support for JIT.
     bool (*jit_available)(void *context);

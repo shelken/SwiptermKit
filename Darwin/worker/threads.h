@@ -30,6 +30,7 @@ typedef struct guest_thread {
     _Alignas(16) uint8_t shells[PATH_MAX + 32];
     uint8_t failure[PATH_MAX + 256];
     _Alignas(16) uint8_t loader_depth[16];
+    _Alignas(16) uint8_t last_opened[16];
     char crypt_result[512];
     char login[256];
 

@@ -6,6 +6,7 @@
 #include "shared/container.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -93,67 +94,96 @@ static int mount_devices(darwin_container *container, int root, char **error_mes
 }
 
 static int mount_root(darwin_container *container, int root, const char *root_path, char **error_message) {
+    darwin_mount_options system_options = darwin_data_mount_options(container->system);
     darwin_mount_options root_options = {
         .flags = MNT_RDONLY,
-        .metadata = DARWIN_METADATA_MANIFEST,
+        .metadata = DARWIN_METADATA_NONE,
         .mount_points = true,
+        .device = system_options.device,
     };
     int code = darwin_mount_add(container, root_path, "/", &root_options, error_message);
     if (code != 0) {
         return code;
     }
-    const darwin_manifest *manifest = container->vfs.manifest;
-    const char *strings = (const char *)&manifest->entries[manifest->count];
-    for (uint32_t i = 0; i < manifest->count; ++i) {
-        const darwin_manifest_entry *entry = &manifest->entries[i];
-        const char *name = strings + entry->path;
-        if (*name == '\0' || strchr(name, '/') != nullptr) {
+    DARWIN_NODE(sys_root);
+    if (!darwin_data_resolve(container->system, "/", &sys_root)) {
+        return darwin_error(error_message, "open", container->system_path, errno);
+    }
+    char **names = nullptr;
+    size_t count = 0;
+    code = darwin_node_names(&sys_root, &names, &count);
+    if (code != 0) {
+        return darwin_error(error_message, "read", container->system_path, code);
+    }
+    const char *base = container->system->mounts->entries[0]->host;
+    for (size_t i = 0; code == 0 && i < count; ++i) {
+        const char *name = names[i];
+        if (strcmp(name, "digest") == 0) {
             continue;
         }
-        char host[PATH_MAX];
-        if (snprintf(host, sizeof(host), "%s/%s", container->system_path, name) >= PATH_MAX) {
-            return darwin_error(error_message, "mount", host, ENAMETOOLONG);
+        DARWIN_NODE(child);
+        if (!darwin_node_child(&sys_root, name, &child)) {
+            code = darwin_error(error_message, "stat", name, errno);
+            break;
         }
-        if (S_ISLNK(entry->mode)) {
-            code = darwin_error(error_message, "copy the link", host, darwin_link_copy(host, root, name));
-        } else if (mkdirat(root, name, 0755) != 0) {
-            snprintf(host, sizeof(host), "%s/%s", root_path, name);
-            return darwin_error(error_message, "create", host, errno);
-        } else if (strcmp(name, "dev") == 0) {
-            code = mount_devices(container, root, error_message);
-        } else {
-            char guest[PATH_MAX];
-            snprintf(guest, sizeof(guest), "/%s", name);
-            darwin_mount_options options = {
-                .flags = MNT_RDONLY,
-                .metadata = DARWIN_METADATA_MANIFEST,
-                .manifest_prefix = name,
-                .volume = "",
-            };
-            code = darwin_mount_add(container, host, guest, &options, error_message);
-        }
-        if (code != 0) {
-            return code;
+        if (S_ISLNK(child.host.st_mode)) {
+            char target[PATH_MAX];
+            ssize_t length = darwin_node_ops(&child)->readlink(&child, -1, target, sizeof(target) - 1);
+            if (length < 0) {
+                code = darwin_error(error_message, "read the link", name, errno);
+            } else {
+                target[length] = '\0';
+                if (symlinkat(target, root, name) != 0) {
+                    code = darwin_error(error_message, "copy the link", name, errno);
+                }
+            }
+        } else if (S_ISDIR(child.host.st_mode)) {
+            if (mkdirat(root, name, 0755) != 0) {
+                char created[PATH_MAX];
+                snprintf(created, sizeof(created), "%s/%s", root_path, name);
+                code = darwin_error(error_message, "create", created, errno);
+            } else if (strcmp(name, "dev") == 0) {
+                code = mount_devices(container, root, error_message);
+            } else {
+                char guest[PATH_MAX];
+                char source[PATH_MAX];
+                if (snprintf(guest, sizeof(guest), "/%s", name) >= (int)sizeof(guest) ||
+                    snprintf(source, sizeof(source), "%s/%s", base, name) >= (int)sizeof(source)) {
+                    code = darwin_error(error_message, "mount", name, ENAMETOOLONG);
+                } else {
+                    darwin_mount_options options = system_options;
+                    options.flags |= MNT_RDONLY;
+                    options.owner = 0;
+                    options.group = 0;
+                    options.system = true;
+                    options.volume = "";
+                    options.device = 0;
+                    code = darwin_mount_add(container, source, guest, &options, error_message);
+                }
+            }
         }
     }
-    return 0;
+    darwin_names_free(names, count);
+    return code;
 }
 
 static int mount_firmlinks(darwin_container *container, char **error_message) {
-    char list[PATH_MAX];
-    if (snprintf(list, sizeof(list), "%s/usr/share/firmlinks", container->system_path) >= PATH_MAX) {
-        return darwin_error(error_message, "open", list, ENAMETOOLONG);
+    static const char list[] = "/usr/share/firmlinks";
+    DARWIN_NODE(node);
+    void *content = nullptr;
+    size_t size = 0;
+    int code = darwin_data_resolve(container->system, list, &node) ? darwin_node_load(&node, &content, &size) : errno;
+    if (code != 0) {
+        return darwin_error(error_message, "open", list, code);
     }
-    FILE *file = fopen(list, "re");
+    FILE *file = size > 0 ? fmemopen(content, size, "r") : nullptr;
     if (file == nullptr) {
-        return darwin_error(error_message, "open", list, errno);
+        code = size == 0 ? 0 : errno;
+        free(content);
+        return darwin_error(error_message, "read", list, code);
     }
-    darwin_mount_options options = {
-        .metadata = DARWIN_METADATA_XATTR,
-        .owner = DARWIN_DATA_OWNER,
-        .group = DARWIN_DATA_GROUP,
-    };
-    int code = 0;
+    darwin_mount_options options = darwin_data_mount_options(container->data);
+    const char *volume = container->data->mounts->entries[0]->host;
     char *line = nullptr;
     size_t capacity = 0;
     while (code == 0 && getline(&line, &capacity, file) > 0) {
@@ -164,16 +194,15 @@ static int mount_firmlinks(darwin_container *container, char **error_message) {
         }
         *relative++ = '\0';
         relative[strcspn(relative, "\n")] = '\0';
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s%s%s", container->data_path, *relative == '\0' ? "" : "/", relative) >=
-            PATH_MAX) {
-            code = darwin_error(error_message, "mount", path, ENAMETOOLONG);
+        char source[PATH_MAX];
+        if (snprintf(source, sizeof(source), "%s%s%s", volume, *relative == '\0' ? "" : "/", relative) >= PATH_MAX) {
+            code = darwin_error(error_message, "mount", source, ENAMETOOLONG);
             break;
         }
-        code = darwin_mount_add(container, path, line, &options, error_message);
-        // The list starts with the volume.
+        code = darwin_mount_add(container, source, line, &options, error_message);
         if (strcmp(line, DARWIN_DATA_VOLUME) == 0) {
             options.volume = DARWIN_DATA_VOLUME;
+            options.device = 0;
         }
     }
     if (code == 0 && ferror(file)) {
@@ -181,6 +210,7 @@ static int mount_firmlinks(darwin_container *container, char **error_message) {
     }
     free(line);
     fclose(file);
+    free(content);
     return darwin_error(error_message, "read", list, code);
 }
 
@@ -231,10 +261,6 @@ static int mount_sounds(darwin_container *container, char **error_message) {
 }
 
 int darwin_system_mount(darwin_container *container, char **error_message) {
-    int code = darwin_data_prepare(container, error_message);
-    if (code != 0) {
-        return code;
-    }
     char root_path[PATH_MAX];
     if (snprintf(root_path, sizeof(root_path), "%s/root", container->run_path) >= PATH_MAX) {
         return darwin_error(error_message, "create", root_path, ENAMETOOLONG);
@@ -246,7 +272,7 @@ int darwin_system_mount(darwin_container *container, char **error_message) {
     if (root < 0) {
         return darwin_error(error_message, "open", root_path, errno);
     }
-    code = mount_root(container, root, root_path, error_message);
+    int code = mount_root(container, root, root_path, error_message);
     close(root);
     return code ?: mount_firmlinks(container, error_message) ?: mount_identity(container, error_message)
                        ?: mount_sounds(container, error_message) ?: darwin_mounts_publish(container, error_message);

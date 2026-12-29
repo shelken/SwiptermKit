@@ -2,11 +2,13 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/mounts.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/image.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
+#include "shared/fs_client.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +38,7 @@ static pthread_mutex_t *const fork_locks[] = {
 };
 
 static int fork_barrier[2];
+static fs_transfer_ref pending_transfer;
 
 static void fork_prepare(void) {
     darwin_loader_lock();
@@ -44,6 +47,7 @@ static void fork_prepare(void) {
     }
     darwin_mounts_lock();
     pthread_mutex_lock(&darwin_locks.fd);
+    darwin_vfd_fork_prepare(&pending_transfer);
     if (pipe(fork_barrier) < 0) {
         fork_barrier[0] = -1;
     }
@@ -69,6 +73,7 @@ static void fork_unlock(bool child) {
 }
 
 static void fork_parent(void) {
+    fs_clients_fork_parent();
     fork_unlock(false);
 }
 
@@ -86,7 +91,13 @@ static void fork_child(void) {
     if (darwin_slot_publish(slot, getpid())) {
         _exit(127);
     }
+    darwin_vfd_fork_child();
     fork_unlock(true);
+    // The descriptors are in place already.
+    if (fs_clients_begin(getpid(), pending_transfer,
+                         ^(fs_client *, const fs_session_header *, const fs_inherited_fd *){}) != 0) {
+        _exit(127);
+    }
     darwin_ports_forked();
 }
 
@@ -116,18 +127,18 @@ static int shim_daemon(int keep_directory, int keep_descriptors) {
         return -1;
     }
     if (!keep_descriptors) {
-        int fd = open("/dev/null", O_RDWR);
+        int fd = shim_open("/dev/null", O_RDWR);
         if (fd < 0) {
             return -1;
         }
         for (int i = 0; i <= STDERR_FILENO; i++) {
-            if (dup2(fd, i) < 0) {
+            if (shim_dup2(fd, i) < 0) {
                 error = errno;
                 break;
             }
         }
         if (fd > STDERR_FILENO) {
-            close(fd);
+            shim_close(fd);
         }
         if (error) {
             errno = error;

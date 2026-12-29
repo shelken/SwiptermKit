@@ -2,6 +2,7 @@
 #include "control/data.h"
 #include "control/files.h"
 #include "control/launchd.h"
+#include "control/mount.h"
 #include "control/server.h"
 #include "control/system.h"
 #include "control/usb.h"
@@ -13,12 +14,15 @@
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -128,6 +132,17 @@ int swipterm_darwin_cleanup(const char *run_path, char **error_message) {
     return darwin_error(error_message, "clean up", run_path, code);
 }
 
+// iOS terminates apps that do not suspend within a few seconds, which have to be enough for everything the app
+// suspends.
+enum : uint64_t { SUSPEND_LIMIT_NS = NSEC_PER_SEC };
+
+static void data_failed(void *context, int error, const char *message) {
+    darwin_container *container = context;
+    if (!atomic_exchange(&container->data_failed, true) && container->callbacks.data_failed != nullptr) {
+        container->callbacks.data_failed(container->callbacks.context, error, message);
+    }
+}
+
 static int start(darwin_container *container, const swipterm_darwin_options *options, char **error_message) {
     container->run_path = realpath(options->run_path, nullptr);
     if (container->run_path == nullptr) {
@@ -137,16 +152,45 @@ static int start(darwin_container *container, const swipterm_darwin_options *opt
     if (container->run_lock < 0) {
         return darwin_error(error_message, "lock", options->run_path, errno);
     }
-    if (mkdirat(container->run_lock, "proc", 0700) != 0) {
-        return darwin_error(error_message, "create proc in", options->run_path, errno);
+    if (mkdirat(container->run_lock, "proc", 0700) != 0 || mkdirat(container->run_lock, "stage", 0700) != 0 ||
+        mkdirat(container->run_lock, "published", 0700) != 0 || mkdirat(container->run_lock, "cwd", 0500) != 0) {
+        return darwin_error(error_message, "create a directory in", options->run_path, errno);
     }
-    int code = darwin_registry_map(container, true, error_message);
+    int files_guard = openat(container->run_lock, "files", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0000);
+    if (files_guard < 0) {
+        return darwin_error(error_message, "create a guard in", options->run_path, errno);
+    }
+    close(files_guard);
+    darwin_data_options data = {
+        .run_path = container->run_path,
+        .workers = container->backend != nullptr,
+        .failed = data_failed,
+        .context = container,
+    };
+    int code = darwin_data_open(options->data_path, &data, &container->data, error_message);
+    if (code != 0) {
+        return code;
+    }
+    darwin_data_options system_data = {
+        .read_only = true,
+        .immutable = true,
+        .run_path = container->run_path,
+        .workers = container->backend != nullptr,
+        .failed = data_failed,
+        .context = container,
+    };
+    code = darwin_data_open(options->system_path, &system_data, &container->system, error_message);
+    if (code != 0) {
+        return code;
+    }
+    container->data->next = container->system;
+    code = darwin_registry_map(container, true, error_message);
     if (code != 0) {
         return code;
     }
     darwin_registry *registry = container->registry;
-    const char *paths[] = {options->runner_path, options->system_path, options->data_path};
-    char *resolved[] = {registry->runner_path, registry->system_path, registry->data_path};
+    const char *paths[] = {options->runner_path, options->system_path};
+    char *resolved[] = {registry->runner_path, registry->system_path};
     for (size_t i = container->backend ? 1 : 0; i < sizeof(paths) / sizeof(*paths); ++i) {
         if (realpath(paths[i], resolved[i]) == nullptr) {
             return darwin_error(error_message, "resolve", paths[i], errno);
@@ -164,14 +208,22 @@ static int start(darwin_container *container, const swipterm_darwin_options *opt
         return code;
     }
     darwin_users_init(container);
+    pthread_mutex_init(&container->suspend_lock, nullptr);
     return darwin_system_mount(container, error_message) ?: darwin_utmpx_boot(container, error_message)
                                                                ?: darwin_services_start(container, error_message)
                                                                ?: darwin_usb_start(container, error_message);
 }
 
-static void container_free(darwin_container *container) {
+static int container_free(darwin_container *container, char **error_message) {
     darwin_users_free(container);
+    pthread_mutex_destroy(&container->suspend_lock);
     darwin_mounts_free(container);
+    int error = 0;
+    for (darwin_data *data = container->data, *next; data != nullptr; data = next) {
+        next = data->next;
+        int failed = darwin_data_close(data, error == 0 ? error_message : nullptr);
+        error = error ?: failed;
+    }
     if (container->registry != nullptr) {
         release_registry(container);
     }
@@ -179,9 +231,9 @@ static void container_free(darwin_container *container) {
         darwin_remove_tree(container->run_path);
         close(container->run_lock);
     }
-    close(container->data_lock);
     free((char *)container->run_path);
     free(container);
+    return error;
 }
 
 int darwin_container_create(const swipterm_darwin_options *options, const darwin_backend *backend,
@@ -190,23 +242,17 @@ int darwin_container_create(const swipterm_darwin_options *options, const darwin
     if (code != 0) {
         return code;
     }
-    int data = darwin_data_lock(options->data_path);
-    if (data < 0) {
-        return darwin_error(error_message, "lock", options->data_path, errno);
-    }
     code = mkpath_np(options->run_path, 0700);
     if (code != 0) {
-        close(data);
         return darwin_error(error_message, "create", options->run_path, code);
     }
     darwin_container *container = calloc(1, sizeof(*container));
     container->callbacks = options->callbacks;
     container->backend = backend;
-    container->data_lock = data;
     container->run_lock = -1;
     code = start(container, options, error_message);
     if (code != 0) {
-        container_free(container);
+        container_free(container, nullptr);
         return code;
     }
     *out = container;
@@ -217,21 +263,120 @@ int swipterm_darwin_create(const swipterm_darwin_options *options, darwin_contai
     return darwin_container_create(options, nullptr, out, error_message);
 }
 
+static void stop_data(const darwin_container *container) {
+    for (darwin_data *data = container->data; data != nullptr; data = data->next) {
+        darwin_data_stop(data);
+    }
+}
+
 void swipterm_darwin_destroy(darwin_container *container) {
+    // Whoever waits for the end of the suspension would keep the services from stopping.
+    if (container->suspended) {
+        stop_data(container);
+    }
     stop_members(container);
-    container_free(container);
+    swipterm_darwin_callbacks callbacks = container->callbacks;
+    bool reported = container->data_failed;
+    char *message = nullptr;
+    int error = container_free(container, &message);
+    if (error != 0 && !reported && callbacks.data_failed != nullptr) {
+        callbacks.data_failed(callbacks.context, error, message);
+    }
+    free(message);
+}
+
+// MARK: - Suspension
+
+static int suspend(darwin_container *container, char **error_message) {
+    const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + SUSPEND_LIMIT_NS;
+    int error = 0;
+    for (darwin_data *data = container->data; data != nullptr; data = data->next) {
+        int failed = darwin_data_suspend(data, deadline, error == 0 ? error_message : nullptr);
+        error = error ?: failed;
+    }
+    flock(container->run_lock, LOCK_UN);
+    container->suspended = true;
+    return error;
+}
+
+static int resume(darwin_container *container, char **error_message) {
+    if (flock(container->run_lock, LOCK_EX | LOCK_NB) != 0) {
+        return darwin_error(error_message, "lock", container->run_path, errno);
+    }
+    for (darwin_data *data = container->data; data != nullptr; data = data->next) {
+        int error = darwin_data_resume(data, error_message);
+        if (error != 0) {
+            return error;
+        }
+    }
+    container->suspended = false;
+    return 0;
+}
+
+int swipterm_darwin_suspend(darwin_container *container, char **error_message) {
+    pthread_mutex_lock(&container->suspend_lock);
+    int error = container->suspended ? 0 : suspend(container, error_message);
+    pthread_mutex_unlock(&container->suspend_lock);
+    return error;
+}
+
+int swipterm_darwin_resume(darwin_container *container, char **error_message) {
+    pthread_mutex_lock(&container->suspend_lock);
+    int error = container->suspended ? resume(container, error_message) : 0;
+    if (error != 0) {
+        stop_data(container);
+        flock(container->run_lock, LOCK_UN);
+    }
+    pthread_mutex_unlock(&container->suspend_lock);
+    return error;
+}
+
+void swipterm_darwin_memory_pressure(darwin_container *container, bool critical) {
+    for (darwin_data *data = container->data; data != nullptr; data = data->next) {
+        if (data->volume != nullptr) {
+            darwin_fs_volume_memory_pressure(data->volume, critical);
+        }
+    }
+}
+
+// MARK: - Programs
+
+int darwin_spawn_file_open(const darwin_container *container, const darwin_node *node, int flags, int fd, int *host_out,
+                           fs_transfer_ref *transfer) {
+    *host_out = node->mount->ops->open(node, flags | O_CLOEXEC, nullptr);
+    if (*host_out >= 0) {
+        return 0;
+    }
+    if (errno != ENOTSUP || (!S_ISREG(node->host.st_mode) && !S_ISDIR(node->host.st_mode))) {
+        return errno;
+    }
+    darwin_fs_server *server = darwin_data_of_device(container, node->mount->options.image_device)->server;
+    return -darwin_fs_server_hand_over(server, node->ino, flags, fd, transfer);
+}
+
+void darwin_spawn_transfer_abort(const darwin_container *container, fs_transfer_ref transfer) {
+    while (transfer.token != 0) {
+        transfer = darwin_fs_server_abort_transfer(darwin_data_of_device(container, transfer.device)->server, transfer);
+    }
+}
+
+static int open_directory(darwin_container *container, const char *path, int *host_out, fs_transfer_ref *transfer,
+                          char **error_message) {
+    path = path ?: "/";
+    DARWIN_NODE(node);
+    int error = !darwin_namespace_resolve(container, path, true, &node) ? errno
+                : !node.exists                                          ? ENOENT
+                : !S_ISDIR(node.host.st_mode)
+                    ? ENOTDIR
+                    : darwin_spawn_file_open(container, &node, O_RDONLY | O_DIRECTORY, -1, host_out, transfer);
+    return darwin_error(error_message, "open the working directory", path, error);
 }
 
 static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                        pid_t *pid_out, char **error_message) {
-    const char *directory = options->working_directory ?: "/";
-    int cwd = darwin_namespace_open(container, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (cwd < 0) {
-        return darwin_error(error_message, "open the working directory", directory, errno);
-    }
+                        int directory, pid_t *pid_out, char **error_message) {
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    int code = spawn_addfchdir(&actions, cwd);
+    int code = spawn_addfchdir(&actions, directory >= 0 ? directory : container->run_lock);
     int sources[3] = {-1, -1, -1};
     for (int i = 0; !code && i < 3; ++i) {
         int fd = options->stdio[i];
@@ -279,13 +424,12 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
             close(sources[i]);
         }
     }
-    close(cwd);
     return code;
 }
 
 static int spawn_container(darwin_container *container, const swipterm_darwin_spawn_options *options,
-                           const darwin_cred *cred, const darwin_program_attributes *attributes, pid_t *pid_out,
-                           char **error_message) {
+                           const darwin_cred *cred, const darwin_program_attributes *attributes,
+                           fs_transfer_ref transfer, pid_t *pid_out, char **error_message) {
     darwin_slot *slot = darwin_slot_claim(container, cred);
     darwin_program program = {
         .path = (char *)options->path,
@@ -299,17 +443,27 @@ static int spawn_container(darwin_container *container, const swipterm_darwin_sp
     if (slot) {
         slot->service = attributes != nullptr;
     }
-    int code = slot ? darwin_program_write(container, slot, &program) : EAGAIN;
+    int directory = -1;
+    int code =
+        slot ? open_directory(container, options->working_directory, &directory, &transfer, error_message) : EAGAIN;
     if (!code) {
-        if (container->backend) {
-            code = attributes ? container->backend->spawn_service(container, options, slot, pid_out, error_message)
-                              : container->backend->spawn(container, options, slot, pid_out, error_message);
-        } else {
-            code = spawn_runner(container, options, slot, pid_out, error_message);
+        program.transfer = transfer;
+        code = darwin_program_write(container, slot, &program);
+    }
+    if (!code) {
+        const darwin_backend *backend = container->backend;
+        code = backend ? (attributes ? backend->spawn_service : backend->spawn)(container, options, directory, transfer,
+                                                                                slot, pid_out, error_message)
+                       : spawn_runner(container, options, slot, directory, pid_out, error_message);
+    }
+    if (code) {
+        darwin_spawn_transfer_abort(container, transfer);
+        if (slot) {
+            darwin_slot_release(slot);
         }
     }
-    if (code && slot) {
-        darwin_slot_release(slot);
+    if (directory >= 0) {
+        close(directory);
     }
     return darwin_error(error_message, "run", options->path, code);
 }
@@ -317,22 +471,25 @@ static int spawn_container(darwin_container *container, const swipterm_darwin_sp
 int swipterm_darwin_spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
                           char **error_message) {
     darwin_cred cred;
-    if (!darwin_users_login(container, options->user, &cred)) {
+    int error = darwin_users_login(container, options->user, &cred);
+    if (error == ENOENT) {
         darwin_set_error(error_message, "%s: no such user", options->user);
-        return ENOENT;
+    }
+    if (error != 0) {
+        return darwin_error(error_message, "find the user", options->user, error);
     }
     swipterm_darwin_spawn_options session = *options;
     const char **environment = options->session ? darwin_launch_session(container, cred.uid, options->envp) : nullptr;
     if (environment) {
         session.envp = environment;
     }
-    int error = spawn_container(container, &session, &cred, nullptr, pid_out, error_message);
+    error = spawn_container(container, &session, &cred, nullptr, (fs_transfer_ref){}, pid_out, error_message);
     darwin_strings_free(environment);
     return error;
 }
 
 int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options,
-                         const darwin_cred *cred, const darwin_program_attributes *attributes, pid_t *pid_out,
-                         char **error_message) {
-    return spawn_container(container, options, cred, attributes, pid_out, error_message);
+                         const darwin_cred *cred, const darwin_program_attributes *attributes, fs_transfer_ref transfer,
+                         pid_t *pid_out, char **error_message) {
+    return spawn_container(container, options, cred, attributes, transfer, pid_out, error_message);
 }

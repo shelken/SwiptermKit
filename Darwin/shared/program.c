@@ -20,6 +20,7 @@ typedef struct {
     bool session;
     bool proxy;
     bool prepared;
+    fs_transfer_ref transfer;
     darwin_jit_traits jit;
     darwin_program_attributes attributes;
 } program_header;
@@ -135,6 +136,7 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
         .session = header->session,
         .proxy = header->proxy,
         .prepared = header->prepared,
+        .transfer = header->transfer,
         .jit = header->jit,
         .attributes = header->attributes,
     };
@@ -151,6 +153,7 @@ int darwin_program_write(darwin_container *container, darwin_slot *slot, const d
         .session = program->session,
         .proxy = program->proxy,
         .prepared = program->prepared,
+        .transfer = program->transfer,
         .jit = program->jit,
         .attributes = program->attributes,
     };

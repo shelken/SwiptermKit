@@ -3,7 +3,7 @@
 // Included ahead of the sources that the runner and a worker share. It makes them act on the virtual process instead of
 // the one that the kernel knows. Parentheses around a name select the function of the system.
 
-#include "worker/events.h"
+#include "runner/filesystem/kqueue.h"
 #include "worker/libc.h"
 #include "worker/process.h"
 #include "worker/signals.h"
@@ -48,6 +48,6 @@
 #define ioctl(...) guest_ioctl(__VA_ARGS__)
 #define tcgetattr(fd, termios) guest_tcgetattr(fd, termios)
 #define tcsetattr(fd, action, termios) guest_tcsetattr(fd, action, termios)
-#define kevent(...) guest_kevent(__VA_ARGS__)
+#define kevent(...) shim_kevent(__VA_ARGS__)
 
 #define getenv(name) guest_getenv(name)

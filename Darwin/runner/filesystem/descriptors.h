@@ -10,13 +10,14 @@ int darwin_fd_enter(void);
 void darwin_fd_limit_updated(const struct rlimit *limit);
 bool darwin_fd_public(int fd);
 int darwin_fd_lift(int fd);
-int darwin_fd_created(int fd);
 int darwin_fd_created_from(int fd, int source, bool allow_lift);
 // Copies the descriptor to a number that the program does not see.
 int darwin_fd_reserve(int fd);
 int darwin_fd_replace(int source_fd, int target_fd);
 void darwin_fd_unlimited_enter(void);
 void darwin_fd_unlimited_leave(void);
+// Runs what the limit of the program would not permit for such a number, and returns its result.
+int darwin_fd_unlimited(int (^operation)(void));
 int darwin_fd_list(darwin_fd_info **out);
 
 int shim_getdtablesize(void);

@@ -15,30 +15,53 @@ public extension DarwinRuntime {
         as user: String,
         progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void
     ) async throws -> String {
+        try await installXcode(as: user, progress: progress) { directory in
+            try await self.expandXcode(archive, in: directory, as: user) { progress(.extracting($0)) }
+        }
+    }
+
+    func installXcode(
+        fromGuestPath archivePath: String,
+        as user: String,
+        progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void
+    ) async throws -> String {
+        try await installXcode(as: user, progress: progress) { directory in
+            _ = try await self.run(
+                "/usr/bin/xip",
+                arguments: ["--expand", archivePath],
+                as: user,
+                workingDirectory: directory
+            )
+            progress(.extracting(1))
+        }
+    }
+
+    private func installXcode(
+        as user: String,
+        progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void,
+        expand: (String) async throws -> Void
+    ) async throws -> String {
         try await withXcodeInstallation {
             let directory = "/Applications/.Xcode.installing"
-            let staging = try await fileSystem.hostURL(for: directory, writable: true, followingLast: false)
-            try await blocking {
-                try Self.removeIfPresent(staging)
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-            }
+            try await fileSystem.removeIfPresent(directory, recursive: true)
+            _ = try await run("/usr/bin/install", arguments: ["-d", "-o", user, directory], as: "root")
             let result: Result<String, any Error>
             do {
-                try await expandXcode(archive, in: directory, as: user) { progress(.extracting($0)) }
-                let xcode = try await blocking {
-                    let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
-                    guard names.count == 1, let xcode = DarwinXcode(
-                        at: staging.appendingPathComponent(names[0]), directory: directory
-                    ) else { throw CocoaError(.fileReadCorruptFile) }
-                    return xcode
-                }
+                try await expand(directory)
+                let names = try await fileSystem.contentsOfDirectory(at: directory)
+                guard names.count == 1,
+                      let xcode = await DarwinXcode.load(
+                          at: "\(directory)/\(names[0].name)",
+                          fileSystem: fileSystem
+                      )
+                else { throw CocoaError(.fileReadCorruptFile) }
                 progress(.installingPackages)
                 try await prepareXcode(at: xcode.developerDirectory)
                 result = .success(try await updateXcodes(.install(xcode)))
             } catch {
                 result = .failure(error)
             }
-            try? await blocking { try Self.removeIfPresent(staging) }
+            try? await fileSystem.removeIfPresent(directory, recursive: true)
             return try result.get()
         }
     }
@@ -115,12 +138,6 @@ public extension DarwinRuntime {
             of: #"\n\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\."#, options: .regularExpression, range: start ..< log.endIndex
         )
         return String(log[start ..< (nextLine?.lowerBound ?? log.endIndex)])
-    }
-
-    internal static func removeIfPresent(_ url: URL) throws {
-        do {
-            try FileManager.default.removeItem(at: url)
-        } catch CocoaError.fileNoSuchFile {}
     }
 
     private static let downloadSession = (service: "io.nekohasekai.swipterm.xcode-download", account: "developer.apple.com")

@@ -1,9 +1,12 @@
 #include "runner/loader/load.h"
 
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/loader/host.h"
 #include "runner/loader/macho.h"
 #include "runner/runtime.h"
 #include "shared/log.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -15,12 +18,14 @@ static int image_map(darwin_library_file *file, darwin_image **out, char **error
     int error = file->candidate != nullptr ? 0 : darwin_library_read(file);
     darwin_image *image = file->candidate;
     char host[PATH_MAX];
-    if (error == 0 && darwin_node_host_path(&file->node, host) != 0) {
+    if (error == 0 && !darwin_node_translate(&file->node, "", host)) {
         error = errno;
     }
     if (error == 0) {
         image->path = strdup(file->path);
         image->host_path = strdup(host);
+        image->real_path = strdup(file->node.guest);
+        image->system = file->node.mount->options.system;
         if (!darwin_image_parse(image, error_message)) {
             return ENOEXEC;
         }
@@ -34,7 +39,7 @@ static int image_map(darwin_library_file *file, darwin_image **out, char **error
         free(cause);
         return error;
     }
-    close(file->fd);
+    shim_close(file->fd);
     file->candidate = nullptr;
     image->load_order = darwin_next_load_order();
     pthread_mutex_lock(&darwin_locks.images);

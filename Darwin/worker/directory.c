@@ -1,4 +1,5 @@
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "shared/descriptors.h"
 #include "worker/control.h"
 #include "worker/shim.h"
@@ -28,7 +29,7 @@ typedef struct _telldir {
 
 DIR *guest_fdopendir(int fd) {
     struct stat info;
-    if (fstat(fd, &info) != 0) {
+    if (shim_fstat(fd, &info) != 0) {
         return nullptr;
     }
     if (!S_ISDIR(info.st_mode)) {
@@ -42,7 +43,11 @@ DIR *guest_fdopendir(int fd) {
         guest_free(buffer);
         return nullptr;
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (darwin_vfd_is_virtual(fd)) {
+        darwin_vfd_fcntl(fd, F_SETFD, FD_CLOEXEC);
+    } else {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
     directory->__dd_fd = fd;
     directory->__dd_buf = buffer;
     directory->__dd_len = (int)BUFFER_SIZE;
@@ -61,10 +66,14 @@ struct dirent *guest_readdir(DIR *directory) {
             if (directory->__dd_flags & __DTF_ATEND) {
                 return nullptr;
             }
-            directory->__dd_td->block = lseek(directory->__dd_fd, 0, SEEK_CUR);
-            off_t base;
-            ssize_t size =
-                __getdirentries64(directory->__dd_fd, directory->__dd_buf, (size_t)directory->__dd_len, &base);
+            bool is_virtual = darwin_vfd_is_virtual(directory->__dd_fd);
+            directory->__dd_td->block =
+                is_virtual ? darwin_vfd_lseek(directory->__dd_fd, 0, SEEK_CUR) : lseek(directory->__dd_fd, 0, SEEK_CUR);
+            off_t base = 0;
+            ssize_t size = is_virtual ? darwin_vfd_getdirentries(directory->__dd_fd, directory->__dd_buf,
+                                                                 (size_t)directory->__dd_len, &base)
+                                      : __getdirentries64(directory->__dd_fd, directory->__dd_buf,
+                                                          (size_t)directory->__dd_len, &base);
             directory->__dd_loc = 0;
             directory->__dd_size = size > 0 ? (typeof(directory->__dd_size))size : 0;
             if (size <= 0) {
@@ -100,7 +109,11 @@ int guest_closedir(DIR *directory) {
 WORKER_SHIM_AS(closedir, guest_closedir)
 
 static void restart(DIR *directory, off_t block) {
-    lseek(directory->__dd_fd, block, SEEK_SET);
+    if (darwin_vfd_is_virtual(directory->__dd_fd)) {
+        darwin_vfd_lseek(directory->__dd_fd, block, SEEK_SET);
+    } else {
+        lseek(directory->__dd_fd, block, SEEK_SET);
+    }
     directory->__dd_loc = 0;
     if (!(directory->__dd_flags & __DTF_SKIPREAD)) {
         directory->__dd_size = 0;
@@ -113,9 +126,11 @@ static long shim_telldir(DIR *directory) {
         return -1;
     }
     bool started = directory->__dd_size != 0;
-    *item = (position){.next = directory->__dd_td->first,
-                       .block = started ? directory->__dd_td->block : lseek(directory->__dd_fd, 0, SEEK_CUR),
-                       .offset = started ? (size_t)directory->__dd_loc : 0};
+    off_t cur = started ? directory->__dd_td->block
+                        : (darwin_vfd_is_virtual(directory->__dd_fd) ? darwin_vfd_lseek(directory->__dd_fd, 0, SEEK_CUR)
+                                                                     : lseek(directory->__dd_fd, 0, SEEK_CUR));
+    *item = (position){
+        .next = directory->__dd_td->first, .block = cur, .offset = started ? (size_t)directory->__dd_loc : 0};
     directory->__dd_td->first = item;
     return (long)item;
 }

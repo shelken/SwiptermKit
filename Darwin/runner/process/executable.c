@@ -1,10 +1,13 @@
 #include "runner/process/executable.h"
 
+#include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/nodes.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
 #include "runner/services/command.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -81,22 +84,22 @@ static int executable_at(darwin_launch *request, int dirfd, const char *path, bo
             return error;
         }
         if (!proxy) {
-            int fd = darwin_node_open_host(&node, O_RDONLY | O_CLOEXEC);
+            int fd = darwin_node_ops(&node)->open(&node, O_RDONLY | O_CLOEXEC, nullptr);
             if (fd < 0) {
                 return errno;
             }
             alignas(8) char page[DARWIN_PAGE_SIZE];
-            ssize_t length = pread(fd, page, sizeof(page), 0);
+            ssize_t length = darwin_fd_pread(fd, page, sizeof(page), 0);
             if (length < 0) {
                 error = errno;
-                close(fd);
+                shim_close(fd);
                 return error;
             }
             bool nested = request->arguments;
             error = !nested && length > 2 && page[0] == '#' && page[1] == '!'
                         ? interpret_line(request, path, page, (size_t)length)
                         : darwin_check_executable(fd, page, length, status.st_size, &request->program.jit);
-            close(fd);
+            shim_close(fd);
             if (error == ENOEXEC && shell && !nested && !memchr(page, 0, length)) {
                 error = interpret(request, path, (char *[]){"/bin/sh"}, 1);
             }

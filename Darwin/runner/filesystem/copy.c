@@ -1,28 +1,245 @@
 #include "runner/filesystem/filesystem.h"
 
+#include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "shared/descriptors.h"
-#include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <removefile.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
-static int copy_claim(const darwin_mount *mount, int fd, const char *rel, const darwin_attr *source,
-                      copyfile_flags_t flags) {
+// One side of a copy, which is a path or a descriptor. A side that the caller left to `copyfile` has neither.
+typedef struct {
+    const char *path;
+    bool follow;
+    int fd;
+    darwin_node node;
+} copy_end;
+
+#define COPY_END(name, path_, follow_)                                                                                 \
+    copy_end name __attribute__((cleanup(copy_end_release))) = {.path = path_, .follow = follow_, .fd = -1}
+
+static void copy_end_release(copy_end *end) {
+    darwin_node_release(&end->node);
+}
+
+// Looks at the file again after it was made.
+static bool copy_end_refresh(copy_end *end) {
+    darwin_node_release(&end->node);
+    end->node = (darwin_node){};
+    return end->fd >= 0 ? darwin_fd_find(end->fd, &end->node, true)
+                        : darwin_node_resolve_at(AT_FDCWD, end->path, end->follow, &end->node);
+}
+
+static int copy_end_stat(const copy_end *end, struct stat *info) {
+    if (end->fd < 0 && !end->node.exists) {
+        errno = ENOENT;
+        return -1;
+    }
+    return darwin_node_ops(&end->node)->stat(&end->node, end->fd, info);
+}
+
+// MARK: - Progress
+
+// What copyfile_state_get tells about a copy that this file made instead of the system.
+typedef struct copy_record {
+    struct copy_record *next;
+    copyfile_state_t state;
+    off_t copied;
+    bool cloned;
+    char *attribute;
+} copy_record;
+
+static pthread_mutex_t records_lock = PTHREAD_MUTEX_INITIALIZER;
+static copy_record *records;
+
+static copy_record *record_find(copyfile_state_t state) {
+    pthread_mutex_lock(&records_lock);
+    copy_record *record = records;
+    while (record != nullptr && record->state != state) {
+        record = record->next;
+    }
+    pthread_mutex_unlock(&records_lock);
+    return record;
+}
+
+static void record_remove(copyfile_state_t state) {
+    copy_record *removed = nullptr;
+    pthread_mutex_lock(&records_lock);
+    for (copy_record **link = &records; *link != nullptr; link = &(*link)->next) {
+        if ((*link)->state == state) {
+            removed = *link;
+            *link = removed->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&records_lock);
+    if (removed != nullptr) {
+        free(removed->attribute);
+        free(removed);
+    }
+}
+
+static copy_record *record_add(copyfile_state_t state) {
+    record_remove(state);
+    copy_record *record = calloc(1, sizeof(*record));
+    record->state = state;
+    pthread_mutex_lock(&records_lock);
+    record->next = records;
+    records = record;
+    pthread_mutex_unlock(&records_lock);
+    return record;
+}
+
+int shim_copyfile_state_get(copyfile_state_t state, uint32_t flag, void *value) {
+    const copy_record *record = record_find(state);
+    if (record == nullptr || value == nullptr) {
+        return copyfile_state_get(state, flag, value);
+    }
+    switch (flag) {
+    case COPYFILE_STATE_COPIED:
+        *(off_t *)value = record->copied;
+        return 0;
+    case COPYFILE_STATE_XATTRNAME:
+        *(char **)value = record->attribute;
+        return 0;
+    case COPYFILE_STATE_WAS_CLONED:
+        *(bool *)value = record->cloned;
+        return 0;
+    default:
+        return copyfile_state_get(state, flag, value);
+    }
+}
+DARWIN_SHIM(copyfile_state_get)
+
+int shim_copyfile_state_free(copyfile_state_t state) {
+    record_remove(state);
+    return copyfile_state_free(state);
+}
+DARWIN_SHIM(copyfile_state_free)
+
+typedef struct {
+    copyfile_flags_t flags;
+    copyfile_state_t state;
+    // Without a state there is none.
+    copy_record *record;
+    copyfile_callback_t callback;
+    void *context;
+} copy_job;
+
+static copy_job copy_job_start(copyfile_state_t state, copyfile_flags_t flags) {
+    copy_job job = {.flags = flags, .state = state};
+    if (state != nullptr) {
+        job.record = record_add(state);
+        copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &job.callback);
+        copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &job.context);
+    }
+    return job;
+}
+
+// Returns what the program wants, with errno when that is to quit.
+static int copy_report(const copy_job *job, int what, int stage, const copy_end *from, const copy_end *to) {
+    int saved = errno;
+    int answer = job->callback == nullptr ? COPYFILE_CONTINUE
+                                          : job->callback(what, stage, job->state, from->path, to->path, job->context);
+    errno = answer == COPYFILE_QUIT ? ECANCELED : saved;
+    return answer;
+}
+
+// MARK: - Clones
+
+static int clone_file(const darwin_node *source, int fd, darwin_node *target, uint32_t flags) {
+    const darwin_volume_ops *ops = darwin_node_ops(source);
+    if (ops != darwin_node_ops(target) ||
+        (!ops->host_files && source->mount->options.image != target->mount->options.image)) {
+        errno = EXDEV;
+        return -1;
+    }
+    struct stat info;
+    if (ops->stat(source, fd, &info) != 0) {
+        return -1;
+    }
+    darwin_attr attr = darwin_attr_from(&info);
+    const darwin_cred *cred = darwin_cred_current();
+    if (cred->uid != 0 || (flags & CLONE_NOOWNERCOPY) != 0) {
+        attr = (darwin_attr){
+            .uid = cred->uid,
+            .gid = target->parent.gid,
+            .mode = attr.mode & ~(S_ISUID | S_ISGID),
+        };
+    }
+    return ops->clone(source, fd, target, &attr, flags);
+}
+
+int shim_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags) {
+    DARWIN_NODE(source);
+    DARWIN_NODE(target);
+    if (!darwin_fd_find(fd, &source, true) || !darwin_node_lookup_create(dirfd, path, source.host.st_mode, &target)) {
+        return -1;
+    }
+    return clone_file(&source, fd, &target, flags);
+}
+DARWIN_SHIM(fclonefileat)
+
+int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags) {
+    DARWIN_NODE(source);
+    DARWIN_NODE(target);
+    if (!darwin_node_resolve_at(fromfd, from, (flags & CLONE_NOFOLLOW) == 0, &source) ||
+        !darwin_node_resolve_at(tofd, to, false, &target)) {
+        return -1;
+    }
+    if (!source.exists) {
+        errno = ENOENT;
+        return -1;
+    }
+    // XNU compares the volumes before it looks at what they allow.
+    if (!target.exists && target.mount != source.mount && (target.mount->options.flags & MNT_RDONLY) != 0) {
+        errno = EXDEV;
+        return -1;
+    }
+    if (!darwin_node_permits_create(&target, source.host.st_mode)) {
+        return -1;
+    }
+    darwin_attr attr;
+    darwin_node_attr(&source, &attr);
+    if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+        errno = EACCES;
+        return -1;
+    }
+    return clone_file(&source, -1, &target, flags);
+}
+DARWIN_SHIM(clonefileat)
+
+int shim_clonefile(const char *from, const char *to, uint32_t flags) {
+    return shim_clonefileat(AT_FDCWD, from, AT_FDCWD, to, flags);
+}
+DARWIN_SHIM(clonefile)
+
+// MARK: - Copies
+
+static bool uses_host_files(const copy_end *end) {
+    return (end->path == nullptr && end->fd < 0) || darwin_node_ops(&end->node)->host_files;
+}
+
+// Gives the file that was written to the user, and with COPYFILE_STAT the mode of the source.
+static int copy_claim(const copy_end *to, const darwin_attr *source, copyfile_flags_t flags) {
     const darwin_cred *cred = darwin_cred_current();
     bool copy_mode =
         source != nullptr && (flags & COPYFILE_STAT) != 0 && (flags & (COPYFILE_PACK | COPYFILE_UNPACK)) == 0;
     struct stat info;
-    if ((fd >= 0 ? fstat(fd, &info) : fstatat(mount->fd, rel, &info, AT_SYMLINK_NOFOLLOW)) != 0) {
+    if (copy_end_stat(to, &info) != 0) {
         return copy_mode ? -1 : 0;
     }
-    darwin_attr attr;
-    darwin_meta_get(mount, fd, rel, &info, &attr);
+    darwin_attr attr = darwin_attr_from(&info);
     if (copy_mode) {
         attr.mode = (attr.mode & ~ACCESSPERMS) | (source->mode & ACCESSPERMS);
     }
@@ -39,176 +256,543 @@ static int copy_claim(const darwin_mount *mount, int fd, const char *rel, const 
         }
         attr.mode &= ~(S_ISUID | S_ISGID);
     }
-    int result = darwin_meta_set(mount, fd, rel, &info, &attr);
+    int result = darwin_node_ops(&to->node)->set_attr(&to->node, to->fd, &attr);
     return copy_mode ? result : 0;
 }
 
-int shim_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags) {
-    struct stat source;
-    if (shim_fstat(fd, &source) != 0) {
-        return -1;
+static int copy_xattrs(const copy_end *from, const copy_end *to, const copy_job *job) {
+    const darwin_volume_ops *source = darwin_node_ops(&from->node);
+    const darwin_volume_ops *target = darwin_node_ops(&to->node);
+    ssize_t length = source->listxattr(&from->node, from->fd, nullptr, 0, 0);
+    if (length <= 0) {
+        return (int)length;
     }
-    DARWIN_NODE(node);
-    darwin_at at;
-    if (!darwin_node_lookup_create(dirfd, path, source.st_mode, &node, &at)) {
-        return -1;
+    char *names = malloc((size_t)length);
+    length = source->listxattr(&from->node, from->fd, names, (size_t)length, 0);
+    int result = length < 0 ? -1 : 0;
+    for (const char *name = names; result == 0 && name < names + length; name += strlen(name) + 1) {
+        if (job->record != nullptr) {
+            free(job->record->attribute);
+            job->record->attribute = strdup(name);
+        }
+        int answer = copy_report(job, COPYFILE_COPY_XATTR, COPYFILE_START, from, to);
+        if (answer != COPYFILE_CONTINUE) {
+            result = answer == COPYFILE_QUIT ? -1 : 0;
+            continue;
+        }
+        ssize_t size = source->getxattr(&from->node, from->fd, name, nullptr, 0, 0, 0);
+        void *value = malloc((size_t)MAX(size, 1));
+        size = size < 0 ? size : source->getxattr(&from->node, from->fd, name, value, (size_t)size, 0, 0);
+        // Somebody can have removed it since, and the system keeps some for itself.
+        if (size < 0 ? errno != ENOATTR && errno != EPERM
+                     : target->setxattr(&to->node, to->fd, name, value, (size_t)size, 0, 0) != 0 && errno != EPERM) {
+            result = -1;
+        }
+        free(value);
+        if (job->callback != nullptr) {
+            answer = copy_report(job, COPYFILE_COPY_XATTR, result == 0 ? COPYFILE_FINISH : COPYFILE_ERR, from, to);
+            result = answer == COPYFILE_QUIT ? -1 : 0;
+        }
     }
-    if (fclonefileat(fd, at.fd, at.name, flags) != 0) {
-        return -1;
-    }
-    copy_claim(node.mount, -1, node.rel, &(darwin_attr){.uid = source.st_uid, .gid = source.st_gid}, 0);
-    return 0;
+    free(names);
+    return result;
 }
-DARWIN_SHIM(fclonefileat)
 
-int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags) {
-    DARWIN_NODE(source);
-    DARWIN_NODE(target);
-    darwin_at source_at;
-    if (!darwin_node_resolve_at(fromfd, from, (flags & CLONE_NOFOLLOW) == 0, &source) ||
-        !darwin_node_resolve_at(tofd, to, false, &target) || !darwin_node_at(&source, DARWIN_ACCESS_READ, &source_at)) {
+static int copy_stat(const struct stat *source, const copy_end *to, copyfile_flags_t flags) {
+    const darwin_volume_ops *ops = darwin_node_ops(&to->node);
+    darwin_attr attr = darwin_attr_from(source);
+    if (copy_claim(to, &attr, flags) != 0 ||
+        ops->set_times(&to->node, to->fd, (struct timespec[]){source->st_atimespec, source->st_mtimespec}) != 0) {
         return -1;
     }
-    darwin_attr attr;
-    if (!source.exists) {
-        errno = ENOENT;
-        return -1;
-    }
-    // XNU compares the volumes before it looks at what they allow.
-    if (!target.exists && target.mount != source.mount && (target.mount->options.flags & MNT_RDONLY) != 0) {
-        errno = EXDEV;
-        return -1;
-    }
-    if (!darwin_node_permits_create(&target, source.host.st_mode)) {
-        return -1;
-    }
-    darwin_node_attr(&source, &attr);
-    if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
-        errno = EACCES;
-        return -1;
-    }
-    darwin_at target_at = darwin_node_location(&target);
-    if (clonefileat(source_at.fd, source_at.name, target_at.fd, target_at.name, flags | CLONE_NOFOLLOW) != 0) {
-        return -1;
-    }
-    copy_claim(target.mount, -1, target.rel, &attr, 0);
-    return 0;
+    static const uint32_t kept = UF_COMPRESSED | UF_TRACKED | SF_RESTRICTED;
+    return ops->set_flags(&to->node, to->fd, source->st_flags & ~kept);
 }
-DARWIN_SHIM(clonefileat)
 
-int shim_clonefile(const char *from, const char *to, uint32_t flags) {
-    return shim_clonefileat(AT_FDCWD, from, AT_FDCWD, to, flags);
+static int copy_bytes(int input, int output, const copy_end *from, const copy_end *to, const copy_job *job) {
+    enum { SIZE = 1 << 20 };
+
+    uint8_t *buffer = malloc(SIZE);
+    int result = 0;
+    for (;;) {
+        ssize_t length = darwin_fd_read(input, buffer, SIZE);
+        if (length == 0) {
+            break;
+        }
+        for (ssize_t written = 0; result == 0 && written < length;) {
+            ssize_t count = darwin_fd_write(output, buffer + written, (size_t)(length - written));
+            if (count >= 0) {
+                written += count;
+            } else if (errno != EINTR) {
+                result = -1;
+            }
+        }
+        if (result != 0 || (length < 0 && errno != EINTR)) {
+            result = -1;
+            break;
+        }
+        if (length > 0 && job->record != nullptr) {
+            job->record->copied += length;
+        }
+        if (length > 0 && copy_report(job, COPYFILE_COPY_DATA, COPYFILE_PROGRESS, from, to) == COPYFILE_QUIT) {
+            result = -1;
+            break;
+        }
+    }
+    free(buffer);
+    if (result == 0) {
+        off_t end = darwin_fd_seek(output, 0, SEEK_CUR);
+        result = end < 0 ? 0 : darwin_fd_truncate(output, end);
+    }
+    return result;
 }
-DARWIN_SHIM(clonefile)
 
-static bool copy_source(int fd, darwin_attr *source) {
+static int copy_regular(const copy_end *from, const copy_end *to, mode_t mode, const copy_job *job) {
+    int input = from->fd >= 0 ? from->fd : darwin_open_at(AT_FDCWD, from->path, O_RDONLY | O_CLOEXEC, 0);
+    if (input < 0) {
+        return -1;
+    }
+    int output = to->fd;
+    if (output < 0) {
+        output =
+            darwin_open_at(AT_FDCWD, to->path,
+                           O_WRONLY | O_CREAT | O_CLOEXEC | ((job->flags & COPYFILE_EXCL) != 0 ? O_EXCL : O_TRUNC) |
+                               (to->follow ? 0 : O_NOFOLLOW),
+                           mode & ACCESSPERMS);
+    }
+    int result = output < 0 ? -1 : copy_bytes(input, output, from, to, job);
+    if (output >= 0 && output != to->fd) {
+        darwin_close_keep_errno(output);
+    }
+    if (input != from->fd) {
+        darwin_close_keep_errno(input);
+    }
+    return result;
+}
+
+static int copy_link(const copy_end *from, copy_end *to) {
+    char target[DARWIN_PATH_MAX];
+    ssize_t length = darwin_node_ops(&from->node)->readlink(&from->node, -1, target, sizeof(target) - 1);
+    if (length < 0) {
+        return -1;
+    }
+    target[length] = '\0';
+    to->follow = false;
+    return shim_symlinkat(target, AT_FDCWD, to->path);
+}
+
+static int copy_content(const copy_end *from, copy_end *to, const struct stat *info, const copy_job *job) {
+    if (from->path == nullptr || to->path == nullptr) {
+        return copy_regular(from, to, info->st_mode, job);
+    }
+    if ((job->flags & COPYFILE_UNLINK) != 0 && to->node.exists && !S_ISDIR(to->node.host.st_mode) &&
+        shim_unlink(to->path) != 0) {
+        return -1;
+    }
+    if (S_ISLNK(info->st_mode)) {
+        return copy_link(from, to);
+    }
+    if (!S_ISDIR(info->st_mode)) {
+        return copy_regular(from, to, info->st_mode, job);
+    }
+    return to->node.exists ? 0 : shim_mkdirat(AT_FDCWD, to->path, info->st_mode | S_IRWXU);
+}
+
+// Copies everything but what the file contains and its attributes, if `flags` ask for it.
+static int copy_attributes(const copy_end *from, const copy_end *to, const struct stat *info, const copy_job *job,
+                           copyfile_flags_t flags) {
+    return (flags & COPYFILE_XATTR) != 0 && copy_xattrs(from, to, job) != 0  ? -1
+           : (flags & COPYFILE_STAT) != 0 && copy_stat(info, to, flags) != 0 ? -1
+                                                                             : 0;
+}
+
+static int copy_finish_move(const copy_end *from, const struct stat *info, copyfile_flags_t flags) {
+    if ((flags & COPYFILE_MOVE) == 0 || from->path == nullptr) {
+        return 0;
+    }
+    return S_ISDIR(info->st_mode) ? shim_rmdir(from->path) : shim_unlink(from->path);
+}
+
+static int copy_file(copy_end *from, copy_end *to, const struct stat *info, const copy_job *job) {
+    copyfile_flags_t flags = job->flags;
+    if ((flags & (COPYFILE_CLONE | COPYFILE_CLONE_FORCE)) != 0 && from->path != nullptr && to->path != nullptr &&
+        !S_ISDIR(info->st_mode)) {
+        bool cloned = shim_clonefileat(AT_FDCWD, from->path, AT_FDCWD, to->path,
+                                       CLONE_NOOWNERCOPY | (from->follow ? 0 : CLONE_NOFOLLOW)) == 0;
+        if (cloned) {
+            if (job->record != nullptr) {
+                job->record->cloned = true;
+            }
+            return copy_finish_move(from, info, flags);
+        }
+        if (errno == EEXIST || (flags & COPYFILE_CLONE_FORCE) != 0) {
+            return -1;
+        }
+    }
+    return ((flags & COPYFILE_DATA) != 0 && copy_content(from, to, info, job) != 0) || !copy_end_refresh(to) ||
+                   copy_attributes(from, to, info, job, flags) != 0
+               ? -1
+               : copy_finish_move(from, info, flags);
+}
+
+static int copy_tree(copy_end *from, copy_end *to, const copy_job *job);
+
+static int copy_children(const copy_end *from, const copy_end *to, const copy_job *job) {
+    __block int result = 0;
+    int listed = darwin_node_ops(&from->node)->list(&from->node, ^bool(const char *name, uint8_t) {
+        char source_path[DARWIN_PATH_MAX];
+        char target_path[DARWIN_PATH_MAX];
+        if (snprintf(source_path, sizeof(source_path), "%s/%s", from->path, name) >= (int)sizeof(source_path) ||
+            snprintf(target_path, sizeof(target_path), "%s/%s", to->path, name) >= (int)sizeof(target_path)) {
+            errno = ENAMETOOLONG;
+            result = -1;
+            return false;
+        }
+        COPY_END(source, source_path, false);
+        COPY_END(target, target_path, to->follow);
+        if (!copy_end_refresh(&source) || !copy_end_refresh(&target) || copy_tree(&source, &target, job) != 0) {
+            result = -1;
+        }
+        return result == 0;
+    });
+    return listed != 0 ? listed : result;
+}
+
+// Runs one step of the copy of a tree between the calls of the program. Returns whether the copy goes on, and sets
+// `skipped` when the program does not want this step.
+static bool copy_step(const copy_job *job, int what, const copy_end *from, const copy_end *to, bool *skipped,
+                      int (^step)(void)) {
+    int answer = copy_report(job, what, COPYFILE_START, from, to);
+    if (answer != COPYFILE_CONTINUE) {
+        *skipped = true;
+        return answer != COPYFILE_QUIT;
+    }
+    if (step() == 0) {
+        return copy_report(job, what, COPYFILE_FINISH, from, to) != COPYFILE_QUIT;
+    }
+    *skipped = true;
+    return job->callback != nullptr && copy_report(job, what, COPYFILE_ERR, from, to) != COPYFILE_QUIT;
+}
+
+static int copy_tree(copy_end *from, copy_end *to, const copy_job *job) {
+    struct stat information;
+    if (copy_end_stat(from, &information) != 0) {
+        return -1;
+    }
+    const struct stat *info = &information;
+    bool skipped = false;
+    if (!S_ISDIR(info->st_mode)) {
+        return copy_step(job, COPYFILE_RECURSE_FILE, from, to, &skipped, ^{ return copy_file(from, to, info, job); })
+                   ? 0
+                   : -1;
+    }
+    // Adding the files changes the times of the directory, which its mode may not even allow.
+    bool made = copy_step(job, COPYFILE_RECURSE_DIR, from, to, &skipped, ^{
+        return ((job->flags & COPYFILE_DATA) != 0 && copy_content(from, to, info, job) != 0) || !copy_end_refresh(to)
+                   ? -1
+                   : copy_attributes(from, to, info, job, job->flags & COPYFILE_XATTR);
+    });
+    if (!made || skipped) {
+        return made ? 0 : -1;
+    }
+    if (copy_children(from, to, job) != 0) {
+        return -1;
+    }
+    return copy_step(job, COPYFILE_RECURSE_DIR_CLEANUP, from, to, &skipped,
+                     ^{
+                         return copy_attributes(from, to, info, job, job->flags & ~COPYFILE_XATTR) != 0
+                                    ? -1
+                                    : copy_finish_move(from, info, job->flags);
+                     })
+               ? 0
+               : -1;
+}
+
+// Copies files that host code has no paths for.
+static int copy_between(copy_end *from, copy_end *to, const copy_job *job) {
     struct stat info;
-    if (shim_fstat(fd, &info) != 0) {
+    if (from->path != nullptr && to->path != nullptr && (job->flags & COPYFILE_RECURSIVE) != 0) {
+        return copy_tree(from, to, job);
+    }
+    return copy_end_stat(from, &info) != 0 ? -1 : copy_file(from, to, &info, job);
+}
+
+// MARK: - AppleDouble
+
+// An empty file of the host.
+static bool open_temporary(char path[PATH_MAX], bool link, copy_end *end) {
+    if (!darwin_temporary_path("copy", path) || (link && (symlink)("copy", path) != 0)) {
         return false;
     }
-    *source = darwin_attr_from(&info);
-    return true;
+    end->fd = darwin_fd_private((open)(path, link ? O_RDONLY | O_SYMLINK : O_RDWR | O_CREAT | O_EXCL, 0600));
+    return end->fd >= 0;
 }
 
-static int copy_checked(const char *host, copyfile_state_t state, copyfile_flags_t flags) {
-    int found = copyfile(host, nullptr, state, flags);
-    if (found > 0 && (found & COPYFILE_XATTR) != 0 && darwin_xattr_list(host, -1, nullptr, 0, XATTR_NOFOLLOW) == 0) {
-        found &= ~COPYFILE_XATTR;
-    }
-    return found;
-}
-
-static int copy_check(int fd, copyfile_flags_t flags) {
-    char host[PATH_MAX];
-    if (!darwin_fd_visible(fd) || fcntl(fd, F_GETPATH, host) != 0) {
+// Lets host code turn extended attributes into an AppleDouble file or back.
+static int copy_packed(copy_end *from, copy_end *to, const copy_job *job) {
+    copyfile_flags_t flags = job->flags;
+    bool pack = (flags & COPYFILE_PACK) != 0;
+    const copy_end *described = pack ? from : to;
+    struct stat info;
+    if (copy_end_stat(described, &info) != 0) {
         return -1;
     }
-    return copy_checked(host, nullptr, flags & (COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC));
+    char stub_path[PATH_MAX] = "";
+    char packed_path[PATH_MAX] = "";
+    copy_end stub = {.fd = -1};
+    copy_end packed = {.fd = -1};
+    int result = -1;
+    if (open_temporary(stub_path, S_ISLNK(info.st_mode), &stub) && open_temporary(packed_path, false, &packed)) {
+        if (pack) {
+            result = copy_xattrs(from, &stub, job) ?: copyfile(stub_path, packed_path, nullptr, flags)
+                ?: copy_regular(&packed, to, 0644, job);
+        } else {
+            result = copy_regular(from, &packed, 0600, job) ?: copyfile(packed_path, stub_path, nullptr, flags)
+                ?: copy_xattrs(&stub, to, job);
+        }
+    }
+    int saved = errno;
+    if (stub.fd >= 0) {
+        (close)(stub.fd);
+    }
+    if (packed.fd >= 0) {
+        (close)(packed.fd);
+    }
+    (unlink)(stub_path);
+    (unlink)(packed_path);
+    errno = saved;
+    return result;
+}
+
+// MARK: - Host files
+
+// A copy that the system makes, whose paths the program does not know.
+typedef struct {
+    copyfile_callback_t callback;
+    void *context;
+    const char *from;
+    const char *to;
+    size_t host_from_length;
+    size_t host_to_length;
+} host_copy;
+
+// Turns the path of a file below the one that is copied into what the program would have got.
+static const char *given_path(const char *host, const char *given, size_t host_length, char path[DARWIN_PATH_MAX]) {
+    if (host == nullptr || given == nullptr || strlen(host) < host_length) {
+        return host;
+    }
+    return snprintf(path, DARWIN_PATH_MAX, "%s%s", given, host + host_length) < DARWIN_PATH_MAX ? path : host;
+}
+
+static int host_copy_report(int what, int stage, copyfile_state_t state, const char *from, const char *to,
+                            void *context) {
+    const host_copy *copy = context;
+    char source[DARWIN_PATH_MAX];
+    char target[DARWIN_PATH_MAX];
+    return copy->callback(what, stage, state, given_path(from, copy->from, copy->host_from_length, source),
+                          given_path(to, copy->to, copy->host_to_length, target), copy->context);
+}
+
+static int copy_on_host(const char *from, const char *host_from, const char *to, const char *host_to,
+                        copyfile_state_t state, copyfile_flags_t flags) {
+    host_copy copy = {
+        .from = from,
+        .to = to,
+        .host_from_length = from == nullptr ? 0 : strlen(host_from),
+        .host_to_length = to == nullptr ? 0 : strlen(host_to),
+    };
+    if (state != nullptr) {
+        record_remove(state);
+        copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &copy.callback);
+        copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &copy.context);
+    }
+    if (copy.callback != nullptr) {
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, &host_copy_report);
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, &copy);
+    }
+    int result = copyfile(from == nullptr ? nullptr : host_from, to == nullptr ? nullptr : host_to, state, flags);
+    if (copy.callback != nullptr) {
+        int saved = errno;
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, copy.callback);
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, copy.context);
+        errno = saved;
+    }
+    return result;
+}
+
+// MARK: - copyfile
+
+static int copy_check(const copy_end *from, copyfile_state_t state, copyfile_flags_t flags) {
+    const darwin_volume_ops *ops = darwin_node_ops(&from->node);
+    bool attributed = (flags & COPYFILE_XATTR) != 0 && ops->listxattr(&from->node, from->fd, nullptr, 0, 0) > 0;
+    if (!ops->host_files) {
+        return attributed ? COPYFILE_XATTR : 0;
+    }
+    char host[PATH_MAX];
+    if (from->fd >= 0 ? fcntl(from->fd, F_GETPATH, host) != 0 : ops->host_path(&from->node, host) != 0) {
+        return -1;
+    }
+    int found = copyfile(host, nullptr, state, flags);
+    return found > 0 && !attributed ? found & ~COPYFILE_XATTR : found;
+}
+
+// Copies a directory into a directory that exists, unless the path of the source ends with a slash.
+static bool enter_target(const char *from, copy_end *to, char path[DARWIN_PATH_MAX]) {
+    const char *name = strrchr(from, '/');
+    name = name == nullptr ? from : name + 1;
+    if (!to->node.exists || *name == '\0') {
+        return true;
+    }
+    if (snprintf(path, DARWIN_PATH_MAX, "%s/%s", to->path, name) >= DARWIN_PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    to->path = path;
+    return copy_end_refresh(to);
 }
 
 int shim_copyfile(const char *from, const char *to, copyfile_state_t state, copyfile_flags_t flags) {
-    DARWIN_NODE(source);
-    DARWIN_NODE(target);
+    COPY_END(source, from, (flags & COPYFILE_NOFOLLOW_SRC) == 0);
+    COPY_END(target, to, (flags & COPYFILE_NOFOLLOW_DST) == 0);
+    bool check = (flags & COPYFILE_CHECK) != 0;
+    if ((from == nullptr && state != nullptr && copyfile_state_get(state, COPYFILE_STATE_SRC_FD, &source.fd) != 0) ||
+        (to == nullptr && state != nullptr && copyfile_state_get(state, COPYFILE_STATE_DST_FD, &target.fd) != 0)) {
+        return -1;
+    }
     darwin_attr attr = {};
+    if (from != nullptr || source.fd >= 0) {
+        if (!copy_end_refresh(&source)) {
+            return -1;
+        }
+        struct stat info;
+        if (copy_end_stat(&source, &info) == 0) {
+            attr = darwin_attr_from(&info);
+            if (from != nullptr && !darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+                errno = EACCES;
+                return check ? 0 : -1;
+            }
+        }
+        if (check) {
+            return copy_check(&source, state, flags);
+        }
+    }
+    if (to != nullptr && !check) {
+        if (!copy_end_refresh(&target) ||
+            !(target.node.exists
+                  ? darwin_node_permits(&target.node, DARWIN_ACCESS_WRITE)
+                  : darwin_node_permits_create(&target.node, (flags & COPYFILE_PACK) != 0 ? S_IFREG : attr.mode))) {
+            return -1;
+        }
+    } else if (target.fd >= 0 && !darwin_fd_writable(target.fd, "file-write-data", &target.node)) {
+        return -1;
+    }
+    if (!uses_host_files(&source) || !uses_host_files(&target)) {
+        if ((from == nullptr && source.fd < 0) || (to == nullptr && target.fd < 0)) {
+            errno = EINVAL;
+            return -1;
+        }
+        copy_job job = copy_job_start(state, flags);
+        if ((flags & (COPYFILE_PACK | COPYFILE_UNPACK)) != 0) {
+            return copy_packed(&source, &target, &job);
+        }
+        char entered[DARWIN_PATH_MAX];
+        if ((flags & COPYFILE_RECURSIVE) != 0 && from != nullptr && to != nullptr && S_ISDIR(attr.mode) &&
+            !enter_target(from, &target, entered)) {
+            return -1;
+        }
+        return copy_between(&source, &target, &job);
+    }
     char host_from[PATH_MAX];
     char host_to[PATH_MAX];
-    if (from != nullptr) {
-        if (!darwin_node_lookup_host(AT_FDCWD, from, (flags & COPYFILE_NOFOLLOW_SRC) == 0, DARWIN_ACCESS_READ, &source,
-                                     host_from)) {
-            return -1;
-        }
-        if (source.exists) {
-            darwin_node_attr(&source, &attr);
-            if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
-                if ((flags & COPYFILE_CHECK) != 0) {
-                    return 0;
-                }
-                errno = EACCES;
-                return -1;
-            }
-        }
+    if ((from != nullptr && darwin_node_ops(&source.node)->host_path(&source.node, host_from) != 0) ||
+        (to != nullptr && !check && darwin_node_ops(&target.node)->host_path(&target.node, host_to) != 0)) {
+        return -1;
     }
-    if (from != nullptr && (flags & COPYFILE_CHECK) != 0) {
-        return copy_checked(host_from, state, flags);
-    }
-    int input = -1, output = -1;
-    if (from == nullptr && state != nullptr) {
-        if (copyfile_state_get(state, COPYFILE_STATE_SRC_FD, &input) != 0) {
-            return -1;
-        }
-        if (input >= 0) {
-            if ((flags & COPYFILE_CHECK) != 0) {
-                return copy_check(input, flags);
-            }
-            if (!copy_source(input, &attr)) {
-                return -1;
-            }
-        }
-    }
-    if (to != nullptr && (flags & COPYFILE_CHECK) == 0) {
-        if (!darwin_node_resolve_at(AT_FDCWD, to, (flags & COPYFILE_NOFOLLOW_DST) == 0, &target) ||
-            !(target.exists
-                  ? darwin_node_permits(&target, DARWIN_ACCESS_WRITE)
-                  : darwin_node_permits_create(&target, (flags & COPYFILE_PACK) != 0 ? S_IFREG : attr.mode)) ||
-            darwin_node_host_path(&target, host_to) != 0) {
-            return -1;
-        }
-    }
-    if (to == nullptr && state != nullptr) {
-        if (copyfile_state_get(state, COPYFILE_STATE_DST_FD, &output) != 0 ||
-            (output >= 0 && !darwin_fd_writable(output, "file-write-data", &target))) {
-            return -1;
-        }
-    }
-    int result = copyfile(from == nullptr ? nullptr : host_from, to == nullptr ? nullptr : host_to, state, flags);
-    if (result != 0 || (flags & COPYFILE_CHECK) != 0) {
+    int result = copy_on_host(from, host_from, to, host_to, state, flags);
+    if (result != 0 || check || target.node.mount == nullptr || (to != nullptr && !copy_end_refresh(&target))) {
         return result;
     }
-    const darwin_attr *copied = from != nullptr || input >= 0 ? &attr : nullptr;
-    return target.mount != nullptr ? copy_claim(target.mount, output, target.rel, copied, flags) : 0;
+    return copy_claim(&target, from != nullptr || source.fd >= 0 ? &attr : nullptr, flags);
 }
 DARWIN_SHIM(copyfile)
 
 int shim_fcopyfile(int from, int to, copyfile_state_t state, copyfile_flags_t flags) {
-    if ((flags & COPYFILE_CHECK) != 0) {
-        return copy_check(from, flags);
-    }
-    darwin_attr attr;
-    DARWIN_NODE(target);
-    if (!copy_source(from, &attr) || !darwin_fd_writable(to, "file-write-data", &target) ||
-        fcopyfile(from, to, state, flags) != 0) {
+    COPY_END(source, nullptr, false);
+    COPY_END(target, nullptr, false);
+    source.fd = from;
+    target.fd = to;
+    struct stat info;
+    if (!copy_end_refresh(&source) || copy_end_stat(&source, &info) != 0) {
         return -1;
     }
-    return target.mount != nullptr ? copy_claim(target.mount, to, target.rel, &attr, flags) : 0;
+    if ((flags & COPYFILE_CHECK) != 0) {
+        return copy_check(&source, nullptr, flags & (COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC));
+    }
+    if (!darwin_fd_writable(to, "file-write-data", &target.node)) {
+        return -1;
+    }
+    if (!uses_host_files(&source) || !uses_host_files(&target)) {
+        copy_job job = copy_job_start(state, flags);
+        return (flags & (COPYFILE_PACK | COPYFILE_UNPACK)) != 0 ? copy_packed(&source, &target, &job)
+                                                                : copy_between(&source, &target, &job);
+    }
+    record_remove(state);
+    if (fcopyfile(from, to, state, flags) != 0) {
+        return -1;
+    }
+    darwin_attr attr = darwin_attr_from(&info);
+    return target.node.mount != nullptr ? copy_claim(&target, &attr, flags) : 0;
 }
 DARWIN_SHIM(fcopyfile)
 
-int shim_removefile(const char *path, removefile_state_t state, removefile_flags_t flags) {
-    DARWIN_NODE(node);
-    char host[PATH_MAX];
-    if (!darwin_node_lookup_host(AT_FDCWD, path, false, DARWIN_ACCESS_REMOVE, &node, host)) {
+// MARK: - removefile
+
+static int remove_file(const char *path, removefile_flags_t flags) {
+    struct stat info;
+    if (shim_lstat(path, &info) != 0) {
         return -1;
     }
-    return removefile(host, state, flags);
+    if (!S_ISDIR(info.st_mode)) {
+        return shim_unlink(path);
+    }
+    if ((flags & REMOVEFILE_RECURSIVE) != 0) {
+        DIR *listing = shim_opendir(path);
+        if (listing == nullptr) {
+            return -1;
+        }
+        int error = 0;
+        for (struct dirent *entry; (entry = shim_readdir(listing)) != nullptr;) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            char child[DARWIN_PATH_MAX];
+            if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int)sizeof(child)) {
+                error = ENAMETOOLONG;
+                break;
+            }
+            if (remove_file(child, flags & ~(removefile_flags_t)REMOVEFILE_KEEP_PARENT) != 0 && error == 0) {
+                error = errno;
+            }
+        }
+        darwin_closedir(listing);
+        if (error != 0) {
+            errno = error;
+            return -1;
+        }
+    }
+    return (flags & REMOVEFILE_KEEP_PARENT) != 0 ? 0 : shim_rmdir(path);
+}
+
+int shim_removefile(const char *path, removefile_state_t state, removefile_flags_t flags) {
+    DARWIN_NODE(node);
+    if (!darwin_node_resolve_at(AT_FDCWD, path, false, &node) || !darwin_node_permits(&node, DARWIN_ACCESS_REMOVE)) {
+        return -1;
+    }
+    const darwin_volume_ops *ops = darwin_node_ops(&node);
+    if (!ops->host_files) {
+        return remove_file(path, flags);
+    }
+    char host[PATH_MAX];
+    return ops->host_path(&node, host) == 0 ? removefile(host, state, flags) : -1;
 }
 DARWIN_SHIM(removefile)

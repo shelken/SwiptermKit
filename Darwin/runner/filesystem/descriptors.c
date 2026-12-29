@@ -1,17 +1,19 @@
 #include "runner/filesystem/descriptors.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/kqueue.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
 #include "shared/files.h"
 #include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
-#include <sys/event.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -144,6 +146,26 @@ void darwin_fd_unlimited_leave(void) {
     pthread_mutex_unlock(&darwin_locks.fd);
 }
 
+int darwin_fd_unlimited(int (^operation)(void)) {
+    pthread_mutex_lock(&darwin_locks.fd);
+    int result = -1;
+    if (host_limit_known || getrlimit(RLIMIT_NOFILE, &host_limit) == 0) {
+        host_limit_known = true;
+        struct rlimit previous = host_limit;
+        bool raise = unlimited_depth == 0 && previous.rlim_cur < full_limit.rlim_cur;
+        if (!raise || setrlimit(RLIMIT_NOFILE, &full_limit) == 0) {
+            result = operation();
+            int saved = errno;
+            if (raise && setrlimit(RLIMIT_NOFILE, &previous)) {
+                abort();
+            }
+            errno = saved;
+        }
+    }
+    pthread_mutex_unlock(&darwin_locks.fd);
+    return result;
+}
+
 int darwin_fd_private(int fd) {
     if (fd < 0 || fd >= reserve_start) {
         return fd;
@@ -203,6 +225,7 @@ int darwin_fd_created(int fd) {
     if (fd < 0) {
         return -1;
     }
+    darwin_vfd_replaced(fd);
 #ifdef DARWIN_WORKER
     terminal_mark_non_terminal(fd);
     stdio_reopened(fd);
@@ -217,6 +240,10 @@ int darwin_fd_created_from(int fd, int source, bool allow_lift) {
     if (allow_lift) {
         fd = lift_fd(fd);
     }
+    if (fd < 0) {
+        return -1;
+    }
+    darwin_vfd_replaced(fd);
     if (fd >= soft_limit) {
         (close)(fd);
         errno = EMFILE;
@@ -252,6 +279,9 @@ static int finish_fd_pair(const int pair[2], int out[2]) {
 }
 
 bool darwin_fd_visible(int fd) {
+    if (darwin_fd_public(fd) && darwin_vfd_is_virtual(fd)) {
+        return true;
+    }
     bool visible = darwin_fd_public(fd);
 #ifdef DARWIN_WORKER
     visible = visible && (terminal_known_fd(fd) || (!program_host_file(fd) && !program_guarded_fd(fd)));
@@ -267,7 +297,13 @@ int shim_close(int fd) {
 #ifdef DARWIN_WORKER
     int result = darwin_fd_public(fd) ? guest_close(fd) : shim_fail(EBADF);
 #else
-    int result = darwin_fd_visible(fd) ? close(fd) : -1;
+    int result = 1;
+    if (darwin_fd_public(fd)) {
+        result = darwin_vfd_close(fd);
+    }
+    if (result == 1) {
+        result = darwin_fd_visible(fd) ? close(fd) : -1;
+    }
 #endif
     if (listener) {
         darwin_ports_update();
@@ -280,21 +316,28 @@ int shim_dup(int fd) {
     if (!darwin_fd_visible(fd)) {
         return -1;
     }
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_dup(fd, 0, false, false);
+    }
     return darwin_fd_created_from(dup(fd), fd, true);
 }
 DARWIN_SHIM(dup)
 
 int shim_dup2(int fd, int target) {
     bool listener = fd != target && darwin_ports_tracked(target);
-#ifdef DARWIN_WORKER
-    if (!darwin_fd_public(fd) || !darwin_fd_public(target)) {
-        return shim_fail(EBADF);
-    }
-#else
     if (!darwin_fd_visible(fd) || !darwin_fd_visible(target)) {
         return -1;
     }
-#endif
+    int vfd_res = darwin_vfd_dup2(fd, target, false);
+    if (vfd_res != -2) {
+        if (listener) {
+            darwin_ports_update();
+        }
+        return vfd_res;
+    }
+    if (fd != target) {
+        darwin_kqueue_forget(target);
+    }
     pthread_mutex_lock(&darwin_locks.fd);
     int result = dup2(fd, target);
     pthread_mutex_unlock(&darwin_locks.fd);
@@ -311,15 +354,17 @@ static int shim_dup3(int source, int target, int flags) {
         return -1;
     }
     bool listener = darwin_ports_tracked(target);
-#ifdef DARWIN_WORKER
-    if (!darwin_fd_public(source) || !darwin_fd_public(target)) {
-        return shim_fail(EBADF);
-    }
-#else
     if (!darwin_fd_visible(source) || !darwin_fd_visible(target)) {
         return -1;
     }
-#endif
+    int vfd_res = darwin_vfd_dup2(source, target, (flags & O_CLOEXEC) != 0);
+    if (vfd_res != -2) {
+        if (listener) {
+            darwin_ports_update();
+        }
+        return vfd_res;
+    }
+    darwin_kqueue_forget(target);
     pthread_mutex_lock(&darwin_locks.fd);
     int result = dup2(source, target);
     if (result >= 0 && flags && fcntl(target, F_SETFD, FD_CLOEXEC) < 0) {
@@ -473,7 +518,7 @@ void shim_closefrom(int first) {
     int count = darwin_fd_list(&files);
     for (int i = 0; i < count; ++i) {
         if (files[i].fd >= first) {
-            close(files[i].fd);
+            shim_close(files[i].fd);
         }
     }
     free(files);
@@ -489,6 +534,9 @@ int shim_fcntl(int fd, int command, ...) {
     va_start(arguments, command);
     intptr_t argument = va_arg(arguments, intptr_t);
     va_end(arguments);
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_fcntl(fd, command, argument);
+    }
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
@@ -526,6 +574,9 @@ int shim_fcntl(int fd, int command, ...) {
 DARWIN_SHIM(fcntl)
 
 int shim_fstat(int fd, struct stat *info) {
+    if (darwin_fd_public(fd) && darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_fstat(fd, info);
+    }
     if (!darwin_fd_visible(fd) || fstat(fd, info) != 0) {
         return -1;
     }
@@ -534,8 +585,12 @@ int shim_fstat(int fd, struct stat *info) {
     terminal_stat(fd, info);
 #endif
     DARWIN_NODE(node);
-    if (darwin_fd_resolve(fd, &node)) {
-        darwin_meta_stat(node.mount, fd, node.rel, info);
+    if (darwin_fd_resolve(fd, &node, true)) {
+        if (node.mount->ops->host_files) {
+            darwin_meta_stat(node.mount, fd, node.rel, info);
+        } else {
+            *info = node.host;
+        }
     } else {
         const darwin_cred *cred = darwin_cred_current();
         info->st_uid = cred->uid;

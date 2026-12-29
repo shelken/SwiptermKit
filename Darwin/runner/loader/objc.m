@@ -1,6 +1,7 @@
 #include "runner/loader/objc.h"
-#include "runner/filesystem/nodes.h"
-
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/foundation.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/loader/classes.h"
 #include "runner/loader/image.h"
 #include "runner/loader/symbols.h"
@@ -32,9 +33,13 @@ static BOOL image_name(Class cls, const char **name) {
     return previous_image_name != nullptr && previous_image_name(cls, name);
 }
 
+char *shim_mkdtemp(char *name);
+int shim_removefile(const char *path, removefile_state_t state, removefile_flags_t flags);
+
 typedef NSURL *(*replacement_imp)(id, SEL, NSURL *, NSError *__autoreleasing *);
 static replacement_imp original_replacement;
 
+// A directory in the container.
 typedef struct replacement {
     struct replacement *next;
     pid_t owner;
@@ -48,7 +53,7 @@ static replacement *replacements;
 
 static bool replacement_exists(const replacement *item) {
     struct stat info;
-    return lstat(item->path, &info) == 0 && info.st_dev == item->device && info.st_ino == item->inode;
+    return shim_lstat(item->path, &info) == 0 && info.st_dev == item->device && info.st_ino == item->inode;
 }
 
 void darwin_objc_discard_replacements(void) {
@@ -61,7 +66,7 @@ void darwin_objc_discard_replacements(void) {
     while (item) {
         replacement *next = item->next;
         if (item->owner == getpid() && replacement_exists(item)) {
-            removefile(item->path, nullptr, REMOVEFILE_RECURSIVE);
+            shim_removefile(item->path, nullptr, REMOVEFILE_RECURSIVE);
         }
         free(item);
         item = next;
@@ -70,7 +75,7 @@ void darwin_objc_discard_replacements(void) {
 
 static void track_replacement(const char *path) {
     struct stat info;
-    if (lstat(path, &info) != 0) {
+    if (shim_lstat(path, &info) != 0) {
         return;
     }
     replacement *item = malloc(sizeof(*item) + strlen(path) + 1);
@@ -98,32 +103,17 @@ static void track_replacement(const char *path) {
 }
 
 // Foundation normally stages replacements in the host volume's .TemporaryItems or the host user's temporary directory.
+// Makes the directory in one of the program, and returns the path that host code has for it.
 static int make_replacement_directory(const char *directory, char path[PATH_MAX]) {
-    char resolved[PATH_MAX];
-    if (realpath(directory, resolved) == nullptr) {
-        return errno;
-    }
     char guest[DARWIN_PATH_MAX];
-    darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
-    const darwin_mount *mount = darwin_mount_of_host(mounts, resolved, guest);
-    int error = 0;
-    if (!mount) {
-        error = EACCES;
-    } else if (mount->options.flags & MNT_RDONLY) {
-        error = EROFS;
-    }
-    darwin_mounts_release(mounts);
-    if (error) {
-        return error;
-    }
-    if (snprintf(path, PATH_MAX, "%s/.swipterm-replace.XXXXXX", resolved) >= PATH_MAX) {
+    if (snprintf(guest, sizeof(guest), "%s/.swipterm-replace.XXXXXX", directory) >= (int)sizeof(guest)) {
         return ENAMETOOLONG;
     }
-    if ((mkdtemp)(path) == nullptr) {
+    if (shim_mkdtemp(guest) == nullptr) {
         return errno;
     }
-    darwin_host_created(path);
-    return 0;
+    track_replacement(guest);
+    return darwin_path_to_host(guest, path, true) ? 0 : errno;
 }
 
 static NSString *foundation_constant(const char *name) {
@@ -161,24 +151,22 @@ static NSURL *replacement_url(id self, SEL selector, NSURL *url, NSError *__auto
     if (atomic_load(&darwin_runtime.vfs.mounts) == nullptr) {
         return original_replacement(self, selector, url, error);
     }
-    char path[PATH_MAX], directory[PATH_MAX];
+    char path[PATH_MAX];
     if (url == nil) {
-        DARWIN_NODE(node);
-        if (!darwin_namespace_resolve(&darwin_runtime, "/tmp", true, &node) ||
-            darwin_node_host_path(&node, directory) != 0 || make_replacement_directory(directory, path) != 0) {
+        if (make_replacement_directory("/tmp", path) != 0) {
             return original_replacement(self, selector, url, error);
         }
     } else {
         const char *host = url.isFileURL ? url.fileSystemRepresentation : nullptr;
-        char guest[DARWIN_PATH_MAX];
-        if (!host || !darwin_guest_path_from_host(&darwin_runtime, host, guest)) {
+        char guest[DARWIN_PATH_MAX], directory[DARWIN_PATH_MAX];
+        if (!host || !darwin_path_to_guest(host, guest)) {
             return original_replacement(self, selector, url, error);
         }
-        int result = dirname_r(host, directory) ? make_replacement_directory(directory, path) : errno;
+        int result = dirname_r(guest, directory) ? make_replacement_directory(directory, path) : errno;
         if (result == EACCES || result == EROFS || result == EPERM) {
             struct stat info;
-            if ((stat)(host, &info) == 0 && S_ISDIR(info.st_mode)) {
-                result = make_replacement_directory(host, path);
+            if (shim_stat(guest, &info) == 0 && S_ISDIR(info.st_mode)) {
+                result = make_replacement_directory(guest, path);
             }
         }
         if (result) {
@@ -188,7 +176,6 @@ static NSURL *replacement_url(id self, SEL selector, NSURL *url, NSError *__auto
             return nil;
         }
     }
-    track_replacement(path);
     return [objc_lookUpClass("NSURL") fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
 }
 
@@ -197,6 +184,7 @@ static NSURL *replacement_url(id self, SEL selector, NSURL *url, NSError *__auto
 static const void *file_manager_class(void) {
     Class manager = objc_lookUpClass("NSFileManager");
     if (manager != Nil) {
+        darwin_foundation_install();
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             Method method = class_getInstanceMethod(manager, sel_registerName("_URLForReplacingItemAtURL:error:"));

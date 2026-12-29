@@ -166,9 +166,9 @@ static void port_died(darwin_broker *broker, mach_port_t port) {
 
 // What a worker needs while it puts the image of a process in place.
 static bool allowed_early(mach_msg_id_t kind) {
-    return kind == BROKER_SIGN_PREPARE || kind == BROKER_JIT_AVAILABLE || kind == BROKER_USE_JIT ||
-           kind == BROKER_SET_GROUP || kind == BROKER_SET_SESSION || kind == BROKER_PROCESS_INFO ||
-           kind == BROKER_PTY_IDENTIFY || kind == BROKER_PTY_MODE;
+    return kind == BROKER_FS_ATTACH || kind == BROKER_SIGN_PREPARE || kind == BROKER_JIT_AVAILABLE ||
+           kind == BROKER_USE_JIT || kind == BROKER_SET_GROUP || kind == BROKER_SET_SESSION ||
+           kind == BROKER_PROCESS_INFO || kind == BROKER_PTY_IDENTIFY || kind == BROKER_PTY_MODE;
 }
 
 static void receive(darwin_broker *broker, broker_packet *packet) {
@@ -234,6 +234,9 @@ static void run_callback(darwin_broker *broker, callback *item) {
         break;
     case CALLBACK_ENDED:
         callbacks->worker_ended(context, item->id);
+        break;
+    case CALLBACK_FS_WORKER_ENDED:
+        broker->options.fs_worker_ended(context, item->id);
         break;
     case CALLBACK_STARTED:
         callbacks->process_started(context, (pid_t)item->id, item->value, item->message);
@@ -422,7 +425,7 @@ void darwin_broker_destroy(darwin_broker *broker) {
     callback *callback;
     while ((callback = STAILQ_FIRST(&broker->callbacks))) {
         STAILQ_REMOVE_HEAD(&broker->callbacks, entry);
-        if (callback->kind == CALLBACK_KILL) {
+        if (callback->kind == CALLBACK_KILL || callback->kind == CALLBACK_FS_WORKER_ENDED) {
             run_callback(broker, callback);
         } else {
             broker_right_release(&callback->port);
@@ -444,7 +447,11 @@ void darwin_broker_destroy(darwin_broker *broker) {
     slots_destroy(broker);
     while ((callback = STAILQ_FIRST(&broker->callbacks))) {
         STAILQ_REMOVE_HEAD(&broker->callbacks, entry);
-        broker_right_release(&callback->port);
+        if (callback->kind == CALLBACK_FS_WORKER_ENDED) {
+            run_callback(broker, callback);
+        } else {
+            broker_right_release(&callback->port);
+        }
         callback_free(callback);
     }
     broker_port_destroy(&broker->notifications);

@@ -1,13 +1,11 @@
 #include "control/launchd.h"
 
+#include "control/files.h"
 #include "shared/container.h"
 #include "shared/log.h"
-#include "shared/namespace.h"
 #include "shared/plist.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +13,6 @@
 #include <sys/wait.h>
 #include <sysexits.h>
 #include <time.h>
-#include <unistd.h>
 
 // MARK: - Definitions
 
@@ -337,7 +334,8 @@ static void disabled_path(uid_t uid, char path[DARWIN_PATH_MAX]) {
 }
 
 static xpc_object_t plist_read(darwin_container *container, const char *path) {
-    return darwin_plist_read(darwin_namespace_open(container, path, O_RDONLY | O_CLOEXEC));
+    DARWIN_NODE(node);
+    return darwin_namespace_resolve(container, path, true, &node) ? darwin_plist_load(&node) : nullptr;
 }
 
 launch_domain *launch_domain_find(const darwin_services *server, uid_t uid) {
@@ -433,33 +431,37 @@ static bool loads_in_session(xpc_object_t plist) {
     return false;
 }
 
-static void directory_load(launch_domain *domain, const char *directory) {
-    darwin_container *container = domain->server->container;
-    int fd = darwin_namespace_open(container, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *listing = fd < 0 ? nullptr : fdopendir(fd);
-    if (!listing) {
+static void directory_load_file(launch_domain *domain, const char *directory, const char *name) {
+    static const char suffix[] = ".plist";
+    size_t length = strlen(name);
+    if (*name == '.' || length < sizeof(suffix) || strcmp(name + length - strlen(suffix), suffix)) {
         return;
     }
-    static const char suffix[] = ".plist";
-    for (struct dirent *entry; (entry = readdir(listing));) {
-        size_t length = strlen(entry->d_name);
-        if (*entry->d_name == '.' || length < sizeof(suffix) ||
-            strcmp(entry->d_name + length - strlen(suffix), suffix)) {
-            continue;
-        }
-        char path[DARWIN_PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
-        xpc_object_t plist = plist_read(container, path);
-        launch_job *job;
-        int error = !plist ? EINVAL : loads_in_session(plist) ? launch_job_load(domain, path, plist, false, &job) : 0;
-        if (error && error != LAUNCH_ERROR_DISABLED) {
-            darwin_log("launchd: %s: %s\n", path, strerror(error));
-        }
-        if (plist) {
-            xpc_release(plist);
-        }
+    char path[DARWIN_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    xpc_object_t plist = plist_read(domain->server->container, path);
+    launch_job *job;
+    int error = !plist ? EINVAL : loads_in_session(plist) ? launch_job_load(domain, path, plist, false, &job) : 0;
+    if (error && error != LAUNCH_ERROR_DISABLED) {
+        darwin_log("launchd: %s: %s\n", path, strerror(error));
     }
-    closedir(listing);
+    if (plist) {
+        xpc_release(plist);
+    }
+}
+
+static void directory_load(launch_domain *domain, const char *directory) {
+    DARWIN_NODE(node);
+    char **names;
+    size_t count;
+    if (!darwin_namespace_resolve(domain->server->container, directory, true, &node) || !node.exists ||
+        !S_ISDIR(node.host.st_mode) || darwin_node_names(&node, &names, &count) != 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        directory_load_file(domain, directory, names[i]);
+    }
+    darwin_names_free(names, count);
 }
 
 static void domain_activate(launch_domain *domain) {
@@ -471,7 +473,7 @@ static void domain_activate(launch_domain *domain) {
 void swipterm_darwin_start_services(darwin_container *container, const char *user) {
     darwin_services *server = container->services;
     darwin_cred cred;
-    uid_t uid = darwin_users_login(container, user, &cred) ? cred.uid : LAUNCH_SYSTEM;
+    uid_t uid = darwin_users_login(container, user, &cred) == 0 ? cred.uid : LAUNCH_SYSTEM;
     dispatch_async(server->queue, ^{
         if (!server->broker || server->login != LAUNCH_SYSTEM) {
             return;
@@ -483,7 +485,7 @@ void swipterm_darwin_start_services(darwin_container *container, const char *use
         }
         launch_domain *domain = launch_domain_open(server, uid);
         char home[DARWIN_PATH_MAX], agents[DARWIN_PATH_MAX];
-        if (darwin_users_home(container, uid, home, nullptr)) {
+        if (darwin_users_home(container, uid, home, nullptr) == 0) {
             snprintf(agents, sizeof(agents), "%s/Library/LaunchAgents", home);
             directory_load(domain, agents);
         }

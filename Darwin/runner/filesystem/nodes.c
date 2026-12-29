@@ -1,8 +1,10 @@
 #include "runner/filesystem/nodes.h"
 
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/sandbox/sandbox.h"
 #include "shared/descriptors.h"
-#include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -74,14 +76,12 @@ bool darwin_node_permits_create(const darwin_node *node, mode_t type) {
         errno = EACCES;
         return false;
     }
-    return darwin_sandbox_permits("file-write-create", node, type);
-}
-
-bool darwin_node_at(const darwin_node *node, darwin_access access, darwin_at *at) {
-    if (!darwin_node_permits(node, access)) {
+    if (!darwin_sandbox_permits("file-write-create", node, type)) {
+        if (darwin_node_occupied(node)) {
+            errno = EEXIST;
+        }
         return false;
     }
-    *at = darwin_node_location(node);
     return true;
 }
 
@@ -90,9 +90,7 @@ int darwin_node_stat(const darwin_node *node, struct stat *info) {
         errno = ENOENT;
         return -1;
     }
-    *info = node->host;
-    darwin_meta_stat(node->mount, -1, node->rel, info);
-    return 0;
+    return darwin_node_ops(node)->stat(node, -1, info);
 }
 
 int darwin_node_access(const darwin_node *node, int mode, bool effective) {
@@ -107,8 +105,11 @@ int darwin_node_access(const darwin_node *node, int mode, bool effective) {
         errno = EROFS;
         return -1;
     }
-    darwin_attr attr;
-    darwin_node_attr(node, &attr);
+    struct stat info;
+    if (darwin_node_ops(node)->stat(node, -1, &info) != 0) {
+        return -1;
+    }
+    darwin_attr attr = darwin_attr_from(&info);
     if (!darwin_cred_permits(darwin_cred_current(), &attr, mode, effective)) {
         errno = EACCES;
         return -1;
@@ -125,35 +126,23 @@ bool darwin_node_writable(const darwin_node *node, const char *operation) {
 }
 
 bool darwin_fd_writable(int fd, const char *operation, darwin_node *node) {
-    return darwin_fd_visible(fd) &&
-           (!darwin_fd_resolve(fd, node) || (fstat(fd, &node->host) == 0 && darwin_node_writable(node, operation)));
+    // Only the sandbox asks where the file is, but the one of the host also decides whether it is in the container.
+    bool need_path = !darwin_vfd_is_virtual(fd) || darwin_sandbox_profile() != nullptr;
+    return darwin_fd_find(fd, node, need_path) && (node->mount == nullptr || darwin_node_writable(node, operation));
 }
 
-bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
-                        darwin_at *at) {
-    return darwin_node_resolve_at(dirfd, path, follow, node) && darwin_node_at(node, access, at);
+bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node) {
+    return darwin_node_resolve_at(dirfd, path, follow, node) && darwin_node_permits(node, access);
 }
 
-bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node, darwin_at *at) {
-    if (!darwin_node_resolve_at(dirfd, path, false, node) || !darwin_node_permits_create(node, type)) {
-        return false;
-    }
-    *at = darwin_node_location(node);
-    return true;
+bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node) {
+    return darwin_node_resolve_open_at(dirfd, path, O_CREAT | O_EXCL, node) && darwin_node_permits_create(node, type);
 }
 
-bool darwin_node_lookup_host(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
-                             char host[PATH_MAX]) {
-    darwin_at at;
-    return darwin_node_lookup(dirfd, path, follow, access, node, &at) && darwin_node_host_path(node, host) == 0;
-}
-
-void darwin_node_created(const darwin_node *node, mode_t mode) {
-    darwin_attr attr = {.uid = darwin_cred_current()->uid, .gid = node->parent.gid, .mode = mode};
-    struct stat info;
-    darwin_at at = darwin_node_location(node);
-    if (fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0) {
-        attr.mode &= info.st_mode | S_ISUID | S_ISGID | S_ISVTX;
-        darwin_meta_set(node->mount, -1, node->rel, &info, &attr);
-    }
+darwin_attr darwin_node_new_attr(const darwin_node *node, mode_t mode) {
+    return (darwin_attr){
+        .uid = darwin_cred_current()->uid,
+        .gid = node->parent.gid,
+        .mode = (mode & S_IFMT) | (mode & ALLPERMS & ~darwin_current_umask()),
+    };
 }

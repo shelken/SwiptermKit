@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 typedef struct swipterm_darwin_container swipterm_darwin_container;
@@ -44,6 +45,9 @@ typedef struct {
     void (*listeners_changed)(void *context, const swipterm_darwin_listener *listeners, size_t count);
     // Called once when a device of swipterm_darwin_usb_attach is detached, for whatever reason.
     void (*usb_released)(void *device_context);
+    // Called at most once, from any thread, when the data volume can no longer store changes. It keeps what it stored
+    // before. The container has to be destroyed, though not from within the callback.
+    void (*data_failed)(void *context, int error, const char *message);
     void *context;
 } swipterm_darwin_callbacks;
 
@@ -68,9 +72,21 @@ typedef struct {
 
 bool swipterm_darwin_supported(const char *runner_path);
 int swipterm_darwin_cleanup(const char *run_path, char **error_message);
+// Requires swipterm_darwin_data_prepare.
 int swipterm_darwin_create(const swipterm_darwin_options *options, swipterm_darwin_container **container_out,
                            char **error_message);
+// Stores all changes, and calls data_failed before it returns when that fails. Leaves the data volume alone when the
+// container is suspended.
 void swipterm_darwin_destroy(swipterm_darwin_container *container);
+// Stores the changes and releases the locks of the container, which iOS terminates suspended apps for. Uses of the data
+// volume wait until swipterm_darwin_resume. The container is suspended even if this fails.
+// Changes to files that programs map shared, unless msync(2) or fsync(2) stored them already, are only stored for about a
+// second. The rest follows after swipterm_darwin_resume, and is lost when that fails or the app ends before.
+int swipterm_darwin_suspend(swipterm_darwin_container *container, char **error_message);
+// Fails with EWOULDBLOCK while another process uses the data volume and with ESTALE once one has changed it. The
+// container stays suspended then, and all uses of the data volume fail, including those that wait.
+int swipterm_darwin_resume(swipterm_darwin_container *container, char **error_message);
+void swipterm_darwin_memory_pressure(swipterm_darwin_container *container, bool critical);
 int swipterm_darwin_spawn(swipterm_darwin_container *container, const swipterm_darwin_spawn_options *options,
                           pid_t *pid_out, char **error_message);
 // Must precede waitpid(2) for a process that swipterm_darwin_spawn started, for swipterm_darwin_collect_usage to report
@@ -103,10 +119,18 @@ int swipterm_darwin_mount(swipterm_darwin_container *container, const char *host
                           bool read_only, uid_t owner, gid_t group, char **error_message);
 int swipterm_darwin_unmount(swipterm_darwin_container *container, const char *guest_path);
 
+typedef bool (*swipterm_darwin_dirent_handler)(void *context, const char *name, uint8_t type);
+
 // Finds the host file that `path` names in the container, which need not exist as long as its directory does. A final
-// symbolic link is followed on `follow`. Returns EROFS on `writable` when the container cannot write there.
+// symbolic link is followed on `follow`. Returns EROFS on `writable` when the container cannot write there, and ENOTSUP
+// when the host has no such file because the path is on an APFS data volume.
 int swipterm_darwin_host_path(swipterm_darwin_container *container, const char *path, bool follow, bool writable,
                               char host_out[PATH_MAX]);
+int swipterm_darwin_stat(swipterm_darwin_container *container, const char *path, bool follow, struct stat *stat_out);
+int swipterm_darwin_read_file(swipterm_darwin_container *container, const char *path, void **content_out,
+                              size_t *size_out);
+int swipterm_darwin_read_range(swipterm_darwin_container *container, const char *path, uint64_t offset, void *buffer,
+                               size_t size, size_t *read_out);
 // Replaces the content of the file at `path`, which belongs to the owner of its directory afterwards, following
 // symbolic links.
 int swipterm_darwin_write_file(swipterm_darwin_container *container, const char *path, const void *content, size_t size,
@@ -114,6 +138,16 @@ int swipterm_darwin_write_file(swipterm_darwin_container *container, const char 
 // Makes the directory `path`, which belongs to the owner of the directory that contains it. With `ancestors` its
 // missing ancestors are made as well, and an existing directory is not an error.
 int swipterm_darwin_make_directory(swipterm_darwin_container *container, const char *path, mode_t mode, bool ancestors);
+int swipterm_darwin_rename(swipterm_darwin_container *container, const char *from_path, const char *to_path,
+                           unsigned int flags);
+int swipterm_darwin_unlink(swipterm_darwin_container *container, const char *path, bool recursive);
+int swipterm_darwin_list_directory(swipterm_darwin_container *container, const char *path, void *context,
+                                   swipterm_darwin_dirent_handler handler);
+int swipterm_darwin_resolve_path(swipterm_darwin_container *container, const char *path, bool follow,
+                                 char guest_out[PATH_MAX]);
+int swipterm_darwin_copy_to_host(swipterm_darwin_container *container, const char *guest_path, const char *host_path);
+int swipterm_darwin_copy_from_host(swipterm_darwin_container *container, const char *host_path, const char *guest_path,
+                                   mode_t mode);
 // Looks up the local user `name`. Returns ENOENT when there is none.
 int swipterm_darwin_find_user(swipterm_darwin_container *container, const char *name, char home_out[PATH_MAX],
                               char shell_out[PATH_MAX]);
@@ -140,7 +174,9 @@ int swipterm_darwin_usb_attach(swipterm_darwin_container *container, int fd, uin
 // Returns ENOENT when the device is gone already.
 int swipterm_darwin_usb_detach(swipterm_darwin_container *container, uint32_t attachment);
 
-// Returns false to stop the operation, which then fails with ECANCELED.
+// Returns false to stop the operation, which then fails with ECANCELED. The operation holds no lock during the call,
+// which may last as long as the app is suspended, and calls it several times a second so that a suspension doesn't have
+// to wait.
 typedef bool (*swipterm_darwin_progress_handler)(void *context, double fraction);
 
 typedef struct {
@@ -149,25 +185,41 @@ typedef struct {
     size_t size;
 } swipterm_darwin_export_file;
 
-// Creates an empty data volume whose size swipterm_darwin_data_size reads without visiting its files.
-int swipterm_darwin_data_create(const char *data_path, char **error_message);
+typedef enum {
+    // A directory of the host with a file for each file of the volume.
+    SWIPTERM_DARWIN_DATA_FAKEFS,
+    // A disk image that takes up the space its files need.
+    SWIPTERM_DARWIN_DATA_APFS,
+} swipterm_darwin_data_format;
+
+// Creates an empty data volume.
+int swipterm_darwin_data_create(const char *data_path, swipterm_darwin_data_format format, char **error_message);
 int swipterm_darwin_data_size(const char *data_path, int64_t *size_out, char **error_message);
 // Writes a data volume that no container uses to a gzip-compressed tar archive, after `files`.
 int swipterm_darwin_data_export(const char *data_path, const char *archive_path,
                                 const swipterm_darwin_export_file *files, size_t count,
                                 swipterm_darwin_progress_handler progress, void *context, char **error_message);
-// Creates a data volume from an archive. Nothing remains at `data_path` when it fails.
-int swipterm_darwin_data_import(const char *archive_path, const char *data_path,
-                                swipterm_darwin_progress_handler progress, void *context, char **error_message);
-int swipterm_darwin_data_set_attributes(const char *data_path, const char *path, uid_t uid, gid_t gid, mode_t mode);
-int swipterm_darwin_data_get_attributes(const char *data_path, const char *path, uid_t *uid, gid_t *gid, mode_t *mode);
+// Creates a data volume from an archive without the files at `excluded`, a list of paths of swipterm_darwin_export_file
+// that ends with NULL. Nothing remains at `data_path` when it fails.
+int swipterm_darwin_data_import(const char *archive_path, const char *data_path, swipterm_darwin_data_format format,
+                                const char *const *excluded, swipterm_darwin_progress_handler progress, void *context,
+                                char **error_message);
+// Converts a fakefs data volume directory into a new APFS disk image at `destination_path`. Nothing remains at
+// `destination_path` when it fails.
+int swipterm_darwin_data_convert_to_apfs(const char *source_path, const char *destination_path,
+                                         swipterm_darwin_progress_handler progress, void *context,
+                                         char **error_message);
+// Installs what the data volume needs from the system at `system_path`, unless it has it already. What the container
+// changed remains. After a failure, another call continues.
+int swipterm_darwin_data_prepare(const char *system_path, const char *data_path,
+                                 swipterm_darwin_progress_handler progress, void *context, char **error_message);
 // Creates the empty home directory `path`, owned by `uid` and `gid`.
 int swipterm_darwin_data_create_home(const char *data_path, const char *path, uid_t uid, gid_t gid,
                                      char **error_message);
-// Prepares the data layer and adds a local user under the volume lock, unless it already exists. A NULL password
-// disables password login and grants passwordless sudo to administrators.
-int swipterm_darwin_data_create_user(const char *system_path, const char *data_path, const char *name,
-                                     const char *real_name, uid_t uid, gid_t primary_gid, const char *home,
-                                     const char *shell, const char *password, bool administrator, char **error_message);
+// Adds a local user to a volume after swipterm_darwin_data_prepare, unless it already exists. A NULL password disables
+// password login and grants passwordless sudo to administrators.
+int swipterm_darwin_data_create_user(const char *data_path, const char *name, const char *real_name, uid_t uid,
+                                     gid_t primary_gid, const char *home, const char *shell, const char *password,
+                                     bool administrator, char **error_message);
 
 #endif

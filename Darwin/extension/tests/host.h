@@ -13,6 +13,7 @@ typedef struct {
     pthread_mutex_t signing;
     pthread_cond_t changed;
     swipterm_darwin_container *container;
+    char run_path[PATH_MAX];
     char worker_path[PATH_MAX];
     pid_t workers[HOST_WORKERS];
     size_t launches;

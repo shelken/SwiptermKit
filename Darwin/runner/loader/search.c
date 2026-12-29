@@ -2,9 +2,11 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/resolve.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/host.h"
 #include "runner/loader/macho.h"
 #include "runner/runtime.h"
+#include "shared/volume.h"
 
 #include <TargetConditionals.h>
 #include <errno.h>
@@ -62,11 +64,7 @@ void darwin_load_chain_release(darwin_load_chain *link) {
 // link.
 static const char *loader_directory(darwin_load_chain *link) {
     if (link->loader_directory == nullptr) {
-        char host[PATH_MAX], guest[DARWIN_PATH_MAX];
-        const char *path = realpath(link->image->host_path, host) != nullptr &&
-                                   darwin_guest_path_from_host(&darwin_runtime, host, guest)
-                               ? guest
-                               : link->image->path;
+        const char *path = link->image->real_path;
         const char *slash = strrchr(path, '/');
         link->loader_directory = strndup(path, slash != nullptr ? (size_t)(slash - path) : 0);
     }
@@ -102,7 +100,7 @@ static bool is_libsystem(const char *name) {
 void darwin_library_file_release(darwin_library_file *file) {
     if (file->candidate != nullptr) {
         darwin_image_discard(file->candidate);
-        close(file->fd);
+        shim_close(file->fd);
         file->candidate = nullptr;
     }
     darwin_node_release(&file->node);
@@ -120,7 +118,7 @@ darwin_image *darwin_library_loaded(const darwin_library_file *file) {
 }
 
 int darwin_library_read(darwin_library_file *file) {
-    file->fd = darwin_node_open_host(&file->node, O_RDONLY | O_CLOEXEC);
+    file->fd = darwin_node_ops(&file->node)->open(&file->node, O_RDONLY | O_CLOEXEC, nullptr);
     if (file->fd < 0) {
         return errno;
     }
@@ -286,7 +284,7 @@ static void add_versioned_directory(const char *directory, bool frameworks) {
             add_versioned(&file);
         }
     }
-    closedir(entries);
+    darwin_closedir(entries);
 }
 
 // What a library of the host was built with has to come from the host as well.

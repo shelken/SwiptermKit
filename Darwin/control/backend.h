@@ -1,5 +1,6 @@
 #pragma once
 
+#include "control/fs_server.h"
 #include "shared/container.h"
 
 #include <termios.h>
@@ -25,10 +26,11 @@ typedef struct {
 
 // What runs the processes of a container in place of the runner.
 typedef struct darwin_backend {
-    int (*spawn)(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                 pid_t *pid_out, char **error_message);
-    int (*spawn_service)(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                         pid_t *pid_out, char **error_message);
+    // `directory` is the working directory, or -1 for one that the process gets with `transfer`.
+    int (*spawn)(darwin_container *container, const swipterm_darwin_spawn_options *options, int directory,
+                 fs_transfer_ref transfer, darwin_slot *slot, pid_t *pid_out, char **error_message);
+    int (*spawn_service)(darwin_container *container, const swipterm_darwin_spawn_options *options, int directory,
+                         fs_transfer_ref transfer, darwin_slot *slot, pid_t *pid_out, char **error_message);
     // Finds the process that runs in the host process `peer`, or 0.
     pid_t (*process_of)(darwin_container *container, pid_t peer);
     int (*kill)(darwin_container *container, pid_t process, int signal);
@@ -38,6 +40,12 @@ typedef struct darwin_backend {
     void (*destroy)(darwin_container *container);
     darwin_terminals terminals;
 } darwin_backend;
+
+// Opens a file for a program that is about to start. A file of an image, which has no descriptor of the host, becomes
+// the descriptor `fd` of the program that gets `transfer`, or its working directory for -1. `host_out` is -1 then.
+int darwin_spawn_file_open(const darwin_container *container, const darwin_node *node, int flags, int fd, int *host_out,
+                           fs_transfer_ref *transfer);
+void darwin_spawn_transfer_abort(const darwin_container *container, fs_transfer_ref transfer);
 
 int darwin_container_create(const swipterm_darwin_options *options, const darwin_backend *backend,
                             darwin_container **out, char **error_message);

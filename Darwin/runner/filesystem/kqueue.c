@@ -1,0 +1,715 @@
+#include "runner/filesystem/kqueue.h"
+
+#include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/vfd.h"
+#include "runner/shim.h"
+#include "shared/fs_client.h"
+#include "shared/wait_limit.h"
+#ifdef DARWIN_WORKER
+#include "broker/message.h"
+#include "broker/protocol.h"
+#include "worker/events.h"
+#include "worker/process.h"
+#endif
+
+#include <errno.h>
+#include <os/lock.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/queue.h>
+#include <sys/stat.h>
+
+// MARK: - Structures of the kernel
+
+typedef enum {
+    KEVENT_LEGACY,
+    KEVENT_64,
+    KEVENT_QOS,
+} kevent_type;
+
+enum : size_t { KEVENT_MAX_SIZE = 72 };
+
+// The three structures begin with the same members and differ in where the others lie.
+typedef struct {
+    size_t size;
+    size_t fflags;
+    size_t data;
+    size_t context;
+} kevent_layout;
+
+static const kevent_layout layouts[] = {
+    [KEVENT_LEGACY] = {32, 12, 16, 24},
+    [KEVENT_64] = {48, 12, 16, 24},
+    [KEVENT_QOS] = {KEVENT_MAX_SIZE, 24, 32, 16},
+};
+
+static_assert(sizeof(struct kevent) == 32 && offsetof(struct kevent, udata) == 24);
+static_assert(sizeof(struct kevent64_s) == 48 && offsetof(struct kevent64_s, udata) == 24);
+
+typedef struct {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+} kevent_head;
+
+enum : size_t { KEVENT_HEAD_SIZE = 12 };
+
+typedef struct {
+    int fd;
+    kevent_type type;
+    unsigned flags;
+    void *data_out;
+    size_t *data_available;
+} kevent_call;
+
+extern int kevent_qos(int queue, const void *changes, int change_count, void *events, int event_count, void *data_out,
+                      size_t *data_available, unsigned flags);
+
+static int native(const kevent_call *call, const void *changes, int change_count, void *events, int event_count,
+                  const struct timespec *timeout, bool immediate) {
+    static const struct timespec none;
+    switch (call->type) {
+    case KEVENT_LEGACY:
+        return (kevent)(call->fd, changes, change_count, events, event_count, immediate ? &none : timeout);
+    case KEVENT_64:
+        return kevent64(call->fd, changes, change_count, events, event_count, call->flags, immediate ? &none : timeout);
+    case KEVENT_QOS:
+        return kevent_qos(call->fd, changes, change_count, events, event_count, call->data_out, call->data_available,
+                          call->flags | (immediate ? KEVENT_FLAG_IMMEDIATE : 0));
+    }
+}
+
+static void write_event(uint8_t *event, const kevent_layout *layout, const kevent_head *head, uint32_t fflags,
+                        int64_t data, uint64_t context) {
+    memset(event, 0, layout->size);
+    memcpy(event, head, KEVENT_HEAD_SIZE);
+    memcpy(event + layout->fflags, &fflags, sizeof(fflags));
+    memcpy(event + layout->data, &data, sizeof(data));
+    memcpy(event + layout->context, &context, sizeof(context));
+}
+
+// MARK: - Watches
+
+// What the kernel cannot watch, since only this process or the broker knows it.
+typedef struct event_watch {
+    TAILQ_ENTRY(event_watch) link;
+    uint64_t id;
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    uint32_t pending;
+    int64_t data;
+    uint64_t context;
+    // NULL for a process.
+    fs_client *client;
+    apfs_ino_t ino;
+    bool enabled;
+    // Whether there can be something to report.
+    bool active;
+} event_watch;
+
+typedef TAILQ_HEAD(event_watches, event_watch) event_watches;
+
+// The kernel reports the event `wake_ident` of a queue as long as one of its watches is enabled and active.
+typedef struct event_queue {
+    LIST_ENTRY(event_queue) link;
+    int fd;
+    kevent_type type;
+    event_watches watches;
+#ifdef DARWIN_WORKER
+    mach_port_t port;
+#endif
+} event_queue;
+
+static const uint8_t wake_ident;
+static os_unfair_lock queues_lock = OS_UNFAIR_LOCK_INIT;
+static LIST_HEAD(, event_queue) queues = LIST_HEAD_INITIALIZER(queues);
+static _Atomic uint32_t queue_count;
+static uint64_t last_watch_id;
+
+// A handler of a signal can use queues as well.
+static sigset_t lock_queues(void) {
+    sigset_t all, previous;
+    sigfillset(&all);
+    (pthread_sigmask)(SIG_SETMASK, &all, &previous);
+    os_unfair_lock_lock(&queues_lock);
+    return previous;
+}
+
+static void unlock_queues(sigset_t previous) {
+    os_unfair_lock_unlock(&queues_lock);
+    (pthread_sigmask)(SIG_SETMASK, &previous, nullptr);
+}
+
+static event_queue *find_queue(int fd) {
+    event_queue *queue;
+    LIST_FOREACH(queue, &queues, link) {
+        if (queue->fd == fd) {
+            break;
+        }
+    }
+    return queue;
+}
+
+static int change_queue(const event_queue *queue, uint64_t ident, int16_t filter, uint16_t flags, uint32_t fflags) {
+    kevent_call call = {.fd = queue->fd, .type = queue->type};
+    alignas(uint64_t) uint8_t change[KEVENT_MAX_SIZE];
+    write_event(change, &layouts[queue->type], &(kevent_head){.ident = ident, .filter = filter, .flags = flags}, fflags,
+                0, 0);
+    return native(&call, change, 1, nullptr, 0, nullptr, true);
+}
+
+static void wake(const event_queue *queue) {
+    change_queue(queue, (uintptr_t)&wake_ident, EVFILT_USER, 0, NOTE_TRIGGER);
+}
+
+static int change_client(const event_queue *queue, const fs_client *client, uint16_t flags) {
+    int fd = fs_client_vnode_fd(client);
+    return darwin_fd_unlimited(^{ return change_queue(queue, (uint64_t)fd, EVFILT_READ, flags, 0); });
+}
+
+static bool uses_client(const event_queue *queue, const fs_client *client) {
+    const event_watch *watch;
+    TAILQ_FOREACH(watch, &queue->watches, link) {
+        if (watch->client == client) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static event_queue *open_queue(const kevent_call *call) {
+    event_queue *queue = find_queue(call->fd);
+    if (queue) {
+        return queue;
+    }
+    queue = calloc(1, sizeof(*queue));
+    if (!queue) {
+        return nullptr;
+    }
+    // The kernel ties a queue to the structure that it is first used with.
+    queue->fd = call->fd;
+    queue->type = call->type;
+    TAILQ_INIT(&queue->watches);
+    if (change_queue(queue, (uintptr_t)&wake_ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0) != 0) {
+        int saved = errno;
+        free(queue);
+        errno = saved;
+        return nullptr;
+    }
+#ifdef DARWIN_WORKER
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &queue->port) != KERN_SUCCESS) {
+        free(queue);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    mach_port_limits_t limits = {.mpl_qlimit = MACH_PORT_QLIMIT_LARGE};
+    mach_port_set_attributes(mach_task_self(), queue->port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits,
+                             MACH_PORT_LIMITS_INFO_COUNT);
+    change_queue(queue, queue->port, EVFILT_MACHPORT, EV_ADD, 0);
+#endif
+    LIST_INSERT_HEAD(&queues, queue, link);
+    ++queue_count;
+    return queue;
+}
+
+// Ends what the server or the broker does for the watch.
+static void remove_watch(event_queue *queue, event_watch *watch) {
+    TAILQ_REMOVE(&queue->watches, watch, link);
+    if (watch->client) {
+        fs_client_vnode_unwatch(watch->client, watch->ino, watch->id);
+    }
+#ifdef DARWIN_WORKER
+    else if (!(watch->pending & NOTE_EXIT)) {
+        darwin_client_unwatch_process(worker_process.broker, watch->id);
+    }
+#endif
+    free(watch);
+}
+
+static void remove_queue(event_queue *queue) {
+    event_watch *watch, *next;
+    TAILQ_FOREACH_SAFE(watch, &queue->watches, link, next) {
+        remove_watch(queue, watch);
+    }
+#ifdef DARWIN_WORKER
+    mach_port_mod_refs(mach_task_self(), queue->port, MACH_PORT_RIGHT_RECEIVE, -1);
+#endif
+    LIST_REMOVE(queue, link);
+    --queue_count;
+    free(queue);
+}
+
+static void remove_file_watch(event_queue *queue, event_watch *watch) {
+    fs_client *client = watch->client;
+    remove_watch(queue, watch);
+    if (!uses_client(queue, client)) {
+        change_client(queue, client, EV_DELETE);
+    }
+}
+
+void darwin_kqueue_forget(int fd) {
+    if (fd < 0 || !queue_count) {
+        return;
+    }
+    sigset_t previous = lock_queues();
+    event_queue *queue, *next_queue;
+    LIST_FOREACH_SAFE(queue, &queues, link, next_queue) {
+        if (queue->fd == fd) {
+            remove_queue(queue);
+            continue;
+        }
+        event_watch *watch, *next;
+        TAILQ_FOREACH_SAFE(watch, &queue->watches, link, next) {
+            if (watch->client && watch->ident == (uint64_t)fd) {
+                remove_file_watch(queue, watch);
+            }
+        }
+    }
+    unlock_queues(previous);
+}
+
+void darwin_kqueue_moved(const fs_client *client, apfs_ino_t ino) {
+    if (!queue_count) {
+        return;
+    }
+    sigset_t previous = lock_queues();
+    event_queue *queue;
+    LIST_FOREACH(queue, &queues, link) {
+        event_watch *watch;
+        TAILQ_FOREACH(watch, &queue->watches, link) {
+            if (watch->client == client && watch->ino == ino && watch->filter != EVFILT_VNODE) {
+                watch->active = true;
+                if (watch->enabled) {
+                    wake(queue);
+                }
+            }
+        }
+    }
+    unlock_queues(previous);
+}
+
+#ifdef DARWIN_WORKER
+void darwin_kqueue_reset(void) {
+    while (!LIST_EMPTY(&queues)) {
+        remove_queue(LIST_FIRST(&queues));
+    }
+}
+
+void darwin_kqueue_lock(void) {
+    os_unfair_lock_lock(&queues_lock);
+}
+
+void darwin_kqueue_unlock(void) {
+    os_unfair_lock_unlock(&queues_lock);
+}
+#else
+// The kernel does not hand queues to a child.
+void darwin_kqueue_fork_child(void) {
+    queues_lock = OS_UNFAIR_LOCK_INIT;
+    LIST_INIT(&queues);
+    queue_count = 0;
+}
+#endif
+
+// MARK: - Changes
+
+// Whether the kernel must not see a change.
+static bool handles(const kevent_head *head) {
+#ifdef DARWIN_WORKER
+    if (head->filter == EVFILT_PROC) {
+        return true;
+    }
+#endif
+    return (head->filter == EVFILT_VNODE || head->filter == EVFILT_READ || head->filter == EVFILT_WRITE) &&
+           darwin_vfd_is_virtual((int)head->ident);
+}
+
+// Starts what makes the watch active, or changes what it is about.
+static int watch_file(event_queue *queue, event_watch *watch, uint32_t events) {
+    int error = -fs_client_vnode_watch(watch->client, watch->ino, events, watch->id);
+    if (!error && change_client(queue, watch->client, EV_ADD | EV_CLEAR) != 0) {
+        error = errno;
+    }
+    return error;
+}
+
+static int change_watch(const kevent_call *call, const kevent_head *head, uint32_t fflags, uint64_t context) {
+    event_queue *queue = open_queue(call);
+    if (!queue) {
+        return errno;
+    }
+    event_watch *watch;
+    TAILQ_FOREACH(watch, &queue->watches, link) {
+        if (watch->ident == head->ident && watch->filter == head->filter) {
+            break;
+        }
+    }
+    bool process = head->filter == EVFILT_PROC;
+    if (head->flags & EV_DELETE) {
+        if (!watch) {
+            return ENOENT;
+        }
+        if (process) {
+            remove_watch(queue, watch);
+        } else {
+            remove_file_watch(queue, watch);
+        }
+        return 0;
+    }
+    if (head->flags & EV_ADD) {
+        darwin_vfd_file file = {};
+        apfs_stat info = {};
+        if (!process) {
+            if (!darwin_vfd_get_file((int)head->ident, &file)) {
+                return EBADF;
+            }
+            int error = head->filter != EVFILT_VNODE ? -fs_client_getattr(file.client, file.ino, &info) : 0;
+            if (error || S_ISDIR(info.mode)) {
+                return error ?: EINVAL;
+            }
+        }
+        if (!watch) {
+            watch = calloc(1, sizeof(*watch));
+            if (!watch) {
+                return ENOMEM;
+            }
+            *watch = (event_watch){
+                .id = process ? 0 : ++last_watch_id,
+                .ident = head->ident,
+                .filter = head->filter,
+                .client = file.client,
+                .ino = file.ino,
+                .enabled = true,
+            };
+            TAILQ_INSERT_TAIL(&queue->watches, watch, link);
+        }
+#ifdef DARWIN_WORKER
+        else if (process) {
+            darwin_client_unwatch_process(worker_process.broker, watch->id);
+        }
+#endif
+        watch->flags = (uint16_t)(head->flags & ~(EV_ENABLE | EV_DISABLE));
+        watch->context = context;
+#ifdef DARWIN_WORKER
+        if (process) {
+            watch->flags |= EV_CLEAR;
+            int error = events_watch_process((pid_t)head->ident, fflags, queue->port, &watch->id);
+            if (error) {
+                remove_watch(queue, watch);
+                return error;
+            }
+        } else
+#endif
+        {
+            // The kernel looks at the size again after any event of the file.
+            int error = watch_file(queue, watch, head->filter == EVFILT_VNODE ? fflags : UINT32_MAX);
+            if (error) {
+                remove_file_watch(queue, watch);
+                return error;
+            }
+        }
+    } else if (!watch) {
+        return ENOENT;
+    }
+    if (head->flags & EV_DISABLE) {
+        watch->enabled = false;
+    } else if (head->flags & EV_ENABLE) {
+        watch->enabled = true;
+    }
+    if (head->filter == EVFILT_READ || head->filter == EVFILT_WRITE) {
+        watch->active = true;
+    }
+    if (watch->enabled && watch->active) {
+        wake(queue);
+    }
+    return 0;
+}
+
+// Applies the changes one by one, since the kernel must not see all of them.
+static int apply_changes(const kevent_call *call, const uint8_t *changes, int change_count, uint8_t *events,
+                         int event_count) {
+    const kevent_layout *layout = &layouts[call->type];
+    int reported = 0;
+    for (int index = 0; index < change_count; ++index) {
+        alignas(uint64_t) uint8_t change[KEVENT_MAX_SIZE], receipt[KEVENT_MAX_SIZE];
+        kevent_head head;
+        // The events can take the place of the changes.
+        memcpy(change, changes + (size_t)index * layout->size, layout->size);
+        memcpy(&head, change, KEVENT_HEAD_SIZE);
+        int64_t error;
+        if (handles(&head)) {
+            uint32_t fflags;
+            uint64_t context;
+            memcpy(&fflags, change + layout->fflags, sizeof(fflags));
+            memcpy(&context, change + layout->context, sizeof(context));
+            sigset_t previous = lock_queues();
+            error = change_watch(call, &head, fflags, context);
+            unlock_queues(previous);
+        } else {
+            kevent_head request = head;
+            request.flags |= EV_RECEIPT;
+            memcpy(change, &request, KEVENT_HEAD_SIZE);
+            if (native(call, change, 1, receipt, 1, nullptr, true) < 0) {
+                return -1;
+            }
+            memcpy(&error, receipt + layout->data, sizeof(error));
+        }
+        if (!error && !(head.flags & EV_RECEIPT)) {
+            continue;
+        }
+        if (reported == event_count) {
+            if (error) {
+                return shim_fail((int)error);
+            }
+            continue;
+        }
+        head.flags |= EV_ERROR;
+        memcpy(change, &head, KEVENT_HEAD_SIZE);
+        memcpy(change + layout->data, &error, sizeof(error));
+        memcpy(events + (size_t)reported++ * layout->size, change, layout->size);
+    }
+    return reported;
+}
+
+// MARK: - Events
+
+static void take_file_events(int queue_fd, fs_client *client) {
+    sigset_t previous = lock_queues();
+    fs_client_vnode_events(client, ^(const fs_vnode_event *event) {
+        event_queue *queue;
+        LIST_FOREACH(queue, &queues, link) {
+            event_watch *watch;
+            TAILQ_FOREACH(watch, &queue->watches, link) {
+                if (watch->client != client || watch->id != event->watch_id) {
+                    continue;
+                }
+                watch->pending |= event->events;
+                watch->active = true;
+                if (watch->enabled && queue->fd != queue_fd) {
+                    wake(queue);
+                }
+                return;
+            }
+        }
+    });
+    unlock_queues(previous);
+}
+
+#ifdef DARWIN_WORKER
+// Returns false for a port of the program.
+static bool take_process_events(int queue_fd, uint64_t port) {
+    sigset_t previous = lock_queues();
+    event_queue *queue = find_queue(queue_fd);
+    bool ours = queue && queue->port == port;
+    broker_packet packet;
+    while (ours && broker_receive(queue->port, MACH_RCV_TIMEOUT, &packet) == KERN_SUCCESS) {
+        darwin_event event;
+        memcpy(&event, packet.message.data, sizeof(event));
+        broker_packet_dispose(&packet);
+        event_watch *watch;
+        TAILQ_FOREACH(watch, &queue->watches, link) {
+            if (!watch->client && watch->id == event.watch.id) {
+                watch->pending |= event.watch.flags;
+                watch->active = watch->pending != 0;
+                if (event.watch.flags & NOTE_EXITSTATUS) {
+                    watch->data = event.watch.data;
+                }
+                break;
+            }
+        }
+    }
+    unlock_queues(previous);
+    return ours;
+}
+
+// Returns false to drop the event of a terminal that has nothing to read.
+static bool accept_terminal(const kevent_call *call, uint8_t *event, kevent_head *head) {
+    int64_t size;
+    bool ended;
+    switch (events_confirm_terminal((int)head->ident, &size, &ended)) {
+    case TERMINAL_OTHER:
+        return true;
+    case TERMINAL_IDLE:
+        if (head->flags & (EV_ONESHOT | EV_DISPATCH)) {
+            head->flags = (uint16_t)((head->flags & ~EV_EOF) | EV_ADD | EV_ENABLE);
+            memcpy(event, head, KEVENT_HEAD_SIZE);
+            native(call, event, 1, nullptr, 0, nullptr, true);
+        }
+        return false;
+    case TERMINAL_READABLE:
+        memcpy(event + layouts[call->type].data, &size, sizeof(size));
+        head->flags = (uint16_t)(ended ? head->flags | EV_EOF : head->flags & ~EV_EOF);
+        memcpy(event, head, KEVENT_HEAD_SIZE);
+        return true;
+    }
+}
+#endif
+
+// Tells what the program sees of a watch. Returns false when it is not ready.
+static bool report(event_watch *watch, const kevent_layout *layout, uint8_t *event) {
+    kevent_head head = {.ident = watch->ident, .filter = watch->filter, .flags = watch->flags};
+    uint32_t fflags = 0;
+    int64_t data = 0;
+    if (watch->filter == EVFILT_READ) {
+        if (darwin_vfd_remaining((int)watch->ident, &data) != 0 || data == 0) {
+            return false;
+        }
+    } else if (watch->filter == EVFILT_WRITE) {
+        data = 1;
+    } else {
+        fflags = watch->pending;
+        data = watch->data;
+    }
+    if (watch->filter == EVFILT_PROC && (fflags & NOTE_EXIT)) {
+        watch->flags |= EV_ONESHOT;
+        head.flags |= EV_EOF | EV_ONESHOT;
+    }
+    write_event(event, layout, &head, fflags, data, watch->context);
+    return true;
+}
+
+// Adds the events of the watches behind the first `count` ones.
+static int collect(const kevent_call *call, uint8_t *events, int count, int event_count) {
+    const kevent_layout *layout = &layouts[call->type];
+    sigset_t previous = lock_queues();
+    event_queue *queue = find_queue(call->fd);
+    bool more = false;
+    event_watch *last = queue ? TAILQ_LAST(&queue->watches, event_watches) : nullptr;
+    for (event_watch *watch = last ? TAILQ_FIRST(&queue->watches) : nullptr, *next; watch; watch = next) {
+        next = watch == last ? nullptr : TAILQ_NEXT(watch, link);
+        if (!watch->enabled || !watch->active) {
+            continue;
+        }
+        if (count == event_count) {
+            more = true;
+            break;
+        }
+        if (!report(watch, layout, events + (size_t)count * layout->size)) {
+            watch->active = false;
+            continue;
+        }
+        ++count;
+        if (watch->flags & EV_ONESHOT) {
+            if (watch->client) {
+                remove_file_watch(queue, watch);
+            } else {
+                remove_watch(queue, watch);
+            }
+            continue;
+        }
+        // Others come first the next time.
+        TAILQ_REMOVE(&queue->watches, watch, link);
+        TAILQ_INSERT_TAIL(&queue->watches, watch, link);
+        if (watch->flags & EV_CLEAR) {
+            watch->active = false;
+            watch->pending = 0;
+        }
+        if (watch->flags & EV_DISPATCH) {
+            watch->enabled = false;
+        }
+        more |= watch->enabled && watch->active;
+    }
+    if (more) {
+        wake(queue);
+    }
+    unlock_queues(previous);
+    return count;
+}
+
+// Turns the events of the kernel into those that the program asked for.
+static int accept_events(const kevent_call *call, uint8_t *events, int count, int event_count) {
+    const kevent_layout *layout = &layouts[call->type];
+    bool woken = false;
+    int kept = 0;
+    for (int index = 0; index < count; ++index) {
+        uint8_t *event = events + (size_t)index * layout->size;
+        kevent_head head;
+        memcpy(&head, event, KEVENT_HEAD_SIZE);
+        if (!(head.flags & EV_ERROR)) {
+            if (head.filter == EVFILT_USER && head.ident == (uintptr_t)&wake_ident) {
+                woken = true;
+                continue;
+            }
+            fs_client *client = head.filter == EVFILT_READ && !darwin_fd_public((int)head.ident)
+                                    ? fs_client_of_vnode_fd((int)head.ident)
+                                    : nullptr;
+            if (client) {
+                take_file_events(call->fd, client);
+                woken = true;
+                continue;
+            }
+#ifdef DARWIN_WORKER
+            if (head.filter == EVFILT_MACHPORT && take_process_events(call->fd, head.ident)) {
+                woken = true;
+                continue;
+            }
+            if (head.filter == EVFILT_READ && !accept_terminal(call, event, &head)) {
+                continue;
+            }
+#endif
+        }
+        if (kept != index) {
+            memcpy(events + (size_t)kept * layout->size, event, layout->size);
+        }
+        ++kept;
+    }
+    return woken ? collect(call, events, kept, event_count) : kept;
+}
+
+static int wait_events(const kevent_call *call, const uint8_t *changes, int change_count, uint8_t *events,
+                       int event_count, const struct timespec *timeout) {
+    if (!darwin_fd_visible(call->fd)) {
+        return -1;
+    }
+    const kevent_layout *layout = &layouts[call->type];
+    for (int index = 0; index < change_count; ++index) {
+        kevent_head head;
+        memcpy(&head, changes + (size_t)index * layout->size, KEVENT_HEAD_SIZE);
+        if (handles(&head)) {
+            int reported = apply_changes(call, changes, change_count, events, event_count);
+            if (reported || !event_count || (call->flags & KEVENT_FLAG_ERROR_EVENTS)) {
+                return reported;
+            }
+            change_count = 0;
+        }
+    }
+    wait_limit limit = limit_after(timeout);
+    struct timespec storage;
+    for (;;) {
+        int count = native(call, change_count ? changes : nullptr, change_count, events, event_count, timeout, false);
+        if (count > 0) {
+            count = accept_events(call, events, count, event_count);
+            if (!count) {
+                change_count = 0;
+                timeout = limit_remaining(&limit, &storage);
+                continue;
+            }
+        }
+        return count;
+    }
+}
+
+int shim_kevent(int fd, const struct kevent *changes, int change_count, struct kevent *events, int event_count,
+                const struct timespec *timeout) {
+    kevent_call call = {.fd = fd, .type = KEVENT_LEGACY};
+    return wait_events(&call, (const uint8_t *)changes, change_count, (uint8_t *)events, event_count, timeout);
+}
+DARWIN_SHIM(kevent)
+
+static int shim_kevent64(int fd, const struct kevent64_s *changes, int change_count, struct kevent64_s *events,
+                         int event_count, unsigned flags, const struct timespec *timeout) {
+    kevent_call call = {.fd = fd, .type = KEVENT_64, .flags = flags};
+    return wait_events(&call, (const uint8_t *)changes, change_count, (uint8_t *)events, event_count, timeout);
+}
+DARWIN_SHIM(kevent64)
+
+static int shim_kevent_qos(int fd, const void *changes, int change_count, void *events, int event_count, void *data_out,
+                           size_t *data_available, unsigned flags) {
+    kevent_call call = {
+        .fd = fd, .type = KEVENT_QOS, .flags = flags, .data_out = data_out, .data_available = data_available};
+    return wait_events(&call, changes, change_count, events, event_count, nullptr);
+}
+DARWIN_SHIM(kevent_qos)

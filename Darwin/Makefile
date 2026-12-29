@@ -9,9 +9,12 @@ CC := xcrun --sdk $(SDK) clang -target $(TARGET_$(SDK))
 BASE_CFLAGS := -std=gnu2x -O2 -g -fno-common -fblocks -fno-autolink -Wall -Wextra -Werror -I. -Iinclude
 CASFLAGS := -fdepscan=inline -Xclang -fcas-path -Xclang "$(ROOT)/build/CompilationCache"
 CFLAGS := $(BASE_CFLAGS) -MMD -MP $(CASFLAGS)
-SHARED := $(wildcard shared/*.c shared/utmpx/*.c)
-CONTROL := $(SHARED) $(wildcard control/*.c)
-RUNNER := $(SHARED) $(wildcard runner/*.c runner/*/*.c runner/*/*.m runner/*/*.S)
+APFS := $(wildcard apfs/*.c)
+APFS_PURE := apfs/apfs_unicode.c
+HOT := $(APFS) control/fs_server.c control/fs_volume.c shared/fs_client.c runner/filesystem/vfd.c
+SHARED := $(filter-out shared/fs_client.c,$(wildcard shared/*.c shared/utmpx/*.c))
+CONTROL := $(SHARED) $(wildcard control/*.c) $(APFS)
+RUNNER := $(SHARED) shared/fs_client.c $(APFS_PURE) $(wildcard runner/*.c runner/*/*.c runner/*/*.m runner/*/*.S)
 # libtool names the members of a library after the files alone, and dsymutil skips members that share a name.
 object = $(OUT)/$(subst /,-,$(1)).o
 LIB_OBJECTS := $(foreach source,$(CONTROL),$(call object,$(source)))
@@ -24,11 +27,12 @@ GUEST := $(addprefix runner/loader/,link.c images.c host.c search.c missing.c dy
 	segments.c fixups.c classes.c sections.c signature.c) \
 	$(addprefix runner/process/,credentials.c shell.c file_actions.c executable.c spawn.c responsibility.c) \
 	$(addprefix runner/filesystem/,directory.c root.c fts.c temporary.c copy.c xattr.c paths.c open.c statfs.c \
-	quarantine.c descriptors.c) $(wildcard runner/sandbox/*.c) \
-	$(addprefix runner/system/,environment.c user_directories.c) shared/program.c
-ADAPTED := $(filter-out $(GUEST) runner/main.c runner/loader/loader.c runner/process/fork.c runner/process/memory.c \
-	runner/process/wait.c runner/system/jit.c,$(RUNNER))
-WORKER := $(GUEST) $(ADAPTED) $(wildcard worker/*.c worker/*.m worker/*.S) broker/client.c broker/message.c
+	quarantine.c descriptors.c translate.c vfd.c mmap.c) $(wildcard runner/sandbox/*.c) \
+	$(addprefix runner/system/,environment.c user_directories.c utmpx.c wtmpx.c) shared/program.c shared/utmpx/utmpx.c
+ADAPTED := $(filter-out $(GUEST) shared/fs_client.c $(APFS_PURE) runner/main.c runner/loader/loader.c \
+	runner/process/fork.c runner/process/memory.c runner/process/wait.c runner/system/jit.c,$(RUNNER))
+WORKER := $(GUEST) $(ADAPTED) shared/fs_client.c $(APFS_PURE) $(wildcard worker/*.c worker/*.m worker/*.S) \
+	broker/client.c broker/message.c
 worker_object = $(OUT)/worker/$(subst /,-,$(1)).o
 WORKER_OBJECTS := $(foreach source,$(WORKER),$(call worker_object,$(source)))
 # The module that a worker maps at a fixed address, and what its main executable links to do so.
@@ -52,7 +56,7 @@ cli: all workers $(BUILD)/darwin_run $(BUILD)/darwin_worker $(BUILD)/Frameworks/
 define compile
 $(call object,$(1)): $(1) Makefile
 	@mkdir -p $$(@D)
-	@$$(CC) $$(CFLAGS) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
+	@$$(CC) $$(CFLAGS) $$(if $$(filter $(1),$$(HOT)),-O3) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
 endef
 $(foreach source,$(sort $(CONTROL) $(RUNNER) $(filter-out signer/certificate.c,$(HOST)) $(BOOTSTRAP)),\
 	$(eval $(call compile,$(source))))
@@ -66,7 +70,7 @@ $(call object,signer/certificate.c): signer/certificate.c Makefile
 define compile_worker
 $(call worker_object,$(1)): $(1) Makefile
 	@mkdir -p $$(@D)
-	@$$(CC) $$(CFLAGS) -DDARWIN_WORKER -fno-exceptions -fno-stack-protector $(2) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
+	@$$(CC) $$(CFLAGS) $$(if $$(filter $(1),$$(HOT)),-O3) -DDARWIN_WORKER -fno-exceptions -fno-stack-protector $(2) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
 endef
 $(foreach source,$(GUEST),$(eval $(call compile_worker,$(source),-include worker/guest.h)))
 $(foreach source,$(ADAPTED),$(eval $(call compile_worker,$(source),$(if $(filter %.S,$(source)),,-include worker/names.h))))

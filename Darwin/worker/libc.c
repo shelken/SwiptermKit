@@ -1,27 +1,20 @@
 #include "worker/libc.h"
 
-#include "runner/filesystem/filesystem.h"
-#include "runner/filesystem/root.h"
-#include "runner/runtime.h"
 #include "runner/system/environment.h"
+#include "runner/system/locale.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 
 #include <crt_externs.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <getopt.h>
 #include <locale.h>
 #include <netdb.h>
-#include <paths.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/param.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <xlocale.h>
-
-extern char *_PathLocale;
 
 static libc_state *state(void) {
     return &worker_control->libc;
@@ -151,52 +144,8 @@ WORKER_SHIM(putenv)
 
 // MARK: - Locale
 
-static void set_locale_path(void) {
-    static char paths[2][PATH_MAX];
-    static unsigned active;
-    static uint64_t default_generation = UINT64_MAX;
-    static bool default_valid;
-    int saved = errno;
-    const char *guest = darwin_cred_current()->sugid ? nullptr : guest_getenv("PATH_LOCALE");
-    bool use_default = !guest || !*guest;
-    bool cache_default = use_default && !*darwin_root();
-    uint64_t generation = atomic_load_explicit(&darwin_runtime.registry->mount_generation, memory_order_acquire);
-    if (cache_default && generation == default_generation) {
-        __atomic_store_n(&_PathLocale, default_valid ? paths[active] : (char *)_PATH_LOCALE, __ATOMIC_RELEASE);
-        return;
-    }
-    if (!cache_default) {
-        default_generation = UINT64_MAX;
-    }
-    DARWIN_NODE(node);
-    char host[PATH_MAX];
-    // Libc appends the names of the encoding and the category to it in a buffer of PATH_MAX.
-    // Libc may initialize _PathLocale to a read-only string literal and never frees it.
-    bool valid = darwin_node_resolve_at(AT_FDCWD, use_default ? _PATH_LOCALE : guest, true, &node) && node.exists &&
-                 S_ISDIR(node.host.st_mode) && darwin_node_host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host);
-    errno = saved;
-    if (valid) {
-        if (cache_default) {
-            default_generation = generation;
-            default_valid = true;
-        }
-        if (_PathLocale == paths[active] && strcmp(paths[active], host) == 0) {
-            return;
-        }
-        unsigned next = active ^ 1;
-        strlcpy(paths[next], host, sizeof(paths[next]));
-        __atomic_store_n(&_PathLocale, paths[next], __ATOMIC_RELEASE);
-        active = next;
-        return;
-    }
-    if (cache_default) {
-        default_generation = generation;
-        default_valid = false;
-    }
-    __atomic_store_n(&_PathLocale, (char *)_PATH_LOCALE, __ATOMIC_RELEASE);
-}
-
 static char *shim_setlocale(int category, const char *locale) {
+    darwin_locale_prepare(locale);
     char *result = setlocale(category, locale);
     if (result && locale) {
         strlcpy(state()->locale, setlocale(LC_ALL, nullptr), sizeof(state()->locale));
@@ -287,7 +236,7 @@ void libc_start(char **environment) {
     }
     strcpy(state()->locale, "C");
     random_reset();
-    set_locale_path();
+    darwin_locale_init();
 }
 
 void libc_discard(void) {
@@ -376,8 +325,9 @@ void libc_restored(void) {
     optreset = libc->getopt.option_reset;
     optopt = libc->getopt.option;
     optarg = libc->getopt.option_argument;
-    set_locale_path();
+    darwin_locale_init();
     if (strcmp(libc->locale, "C") != 0) {
+        darwin_locale_prepare(libc->locale);
         setlocale(LC_ALL, libc->locale);
     }
     replay_expressions();

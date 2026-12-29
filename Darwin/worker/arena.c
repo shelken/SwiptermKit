@@ -1,5 +1,7 @@
 #include "worker/arena.h"
 
+#include "runner/filesystem/vfd.h"
+#include "shared/descriptors.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
@@ -38,6 +40,7 @@ typedef struct {
     arena_source_key source_key;
     arena_exec_range exec_ranges[ARENA_IMAGE_EXEC_RANGES];
     size_t exec_count;
+    off_t data_offset;
     mach_port_t signed_fileport;
 } persistent_image;
 
@@ -314,7 +317,8 @@ bool arena_find_cached_by_source(const arena_source_key *key, arena_cached_image
     for (size_t index = 0; index < persistent_image_count; ++index) {
         const persistent_image *item = &persistent_images[index];
         if (item->has_source_key && source_key_equal(&item->source_key, key)) {
-            *out = (arena_cached_image){.image_id = item->image_id, .base = item->base, .size = item->size};
+            *out = (arena_cached_image){
+                .image_id = item->image_id, .base = item->base, .size = item->size, .data_offset = item->data_offset};
             found = true;
             break;
         }
@@ -328,18 +332,20 @@ bool arena_find_cached_by_id(uint64_t image_id, arena_cached_image *out) {
     const persistent_image *item = find_persistent_by_id(image_id);
     bool found = item != nullptr;
     if (found) {
-        *out = (arena_cached_image){.image_id = item->image_id, .base = item->base, .size = item->size};
+        *out = (arena_cached_image){
+            .image_id = item->image_id, .base = item->base, .size = item->size, .data_offset = item->data_offset};
     }
     arena_unlock();
     return found;
 }
 
-void arena_cache_update_source(uint64_t image_id, const arena_source_key *key) {
+void arena_cache_update_source(uint64_t image_id, const arena_source_key *key, off_t data_offset) {
     arena_lock();
     persistent_image *item = find_persistent_by_id(image_id);
     if (item) {
         item->source_key = *key;
         item->has_source_key = true;
+        item->data_offset = data_offset;
     }
     arena_unlock();
 }
@@ -429,6 +435,21 @@ int arena_activate_cached_image(uint64_t image_id) {
 }
 
 int arena_map_image_data(void *address, size_t size, int protection, int fd, off_t offset) {
+    if (fd >= 0 && darwin_vfd_is_virtual(fd)) {
+        size_t rounded = DARWIN_PAGE_ROUND(size);
+        if (mmap(address, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            return errno;
+        }
+        size_t done = 0;
+        while (done < size) {
+            ssize_t n = darwin_vfd_pread(fd, (uint8_t *)address + done, size - done, offset + (off_t)done);
+            if (n <= 0) {
+                return n < 0 ? errno : EIO;
+            }
+            done += (size_t)n;
+        }
+        return protection != (PROT_READ | PROT_WRITE) && mprotect(address, rounded, protection) != 0 ? errno : 0;
+    }
     int flags = MAP_PRIVATE | MAP_FIXED | (fd < 0 ? MAP_ANON : 0);
     return mmap(address, size, protection, flags, fd, offset) == MAP_FAILED ? errno : 0;
 }
@@ -469,7 +490,7 @@ void arena_undo_image_code(uint64_t image_id, uintptr_t address) {
     arena_unlock();
 }
 
-int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key, int code_fd) {
+int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key, int code_fd, off_t data_offset) {
     mach_port_t port = MACH_PORT_NULL;
     if (fileport_makeport(code_fd, &port) != 0) {
         return errno;
@@ -483,6 +504,7 @@ int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key
     } else if (existing) {
         existing->source_key = *key;
         existing->has_source_key = true;
+        existing->data_offset = data_offset;
         if (existing->signed_fileport == MACH_PORT_NULL) {
             existing->signed_fileport = port;
             port = MACH_PORT_NULL;
@@ -499,6 +521,7 @@ int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key
             .has_source_key = true,
             .source_key = *key,
             .exec_count = active->exec_count,
+            .data_offset = data_offset,
             .signed_fileport = port,
         };
         memcpy(entry->exec_ranges, active->exec_ranges, active->exec_count * sizeof(*entry->exec_ranges));
@@ -523,6 +546,14 @@ int arena_record_image_port(uint64_t image_id, int code_fd) {
         mach_port_deallocate(mach_task_self(), port);
     }
     return 0;
+}
+
+int arena_dup_cached_fd(uint64_t image_id) {
+    arena_lock();
+    mach_port_t port = arena_active_image_port(image_id);
+    int fd = MACH_PORT_VALID(port) ? fileport_makefd(port) : -1;
+    arena_unlock();
+    return fd >= 0 ? darwin_fd_private(fd) : -1;
 }
 
 void arena_release_image(uintptr_t base, size_t size) {
@@ -659,6 +690,7 @@ int arena_fork_restore_code(uint64_t image_id, uint64_t slot_base, uint64_t slot
             .size = slot_size,
             .has_source_key = false,
             .exec_count = 1,
+            .data_offset = -1,
             .signed_fileport = *port_slot,
         };
         entry->exec_ranges[0] = (arena_exec_range){.address = address, .size = size, .offset = offset};
@@ -749,7 +781,7 @@ bool arena_claim(uintptr_t address, size_t size) {
     return true;
 }
 
-void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off_t offset) {
+void *arena_mmap_host(void *hint, size_t size, int protection, int flags, int fd, off_t offset) {
     uintptr_t address = (uintptr_t)hint;
     size_t length = DARWIN_PAGE_ROUND(size);
     if (!size || length < size) {
@@ -806,6 +838,13 @@ void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off
     return result;
 }
 
+void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off_t offset) {
+    if (!(flags & MAP_ANON) && fd >= 0 && darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_mmap(hint, size, protection, flags, fd, offset);
+    }
+    return arena_mmap_host(hint, size, protection, flags, fd, offset);
+}
+
 void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flags) {
     size_t length = DARWIN_PAGE_ROUND(size);
     if ((protection & PROT_EXEC) != 0) {
@@ -835,6 +874,7 @@ int arena_munmap(void *start, size_t size) {
         errno = EINVAL;
         return -1;
     }
+    darwin_vfd_munmap(start, size);
     if (!arena_contains(start) && !arena_file_range(address, 1)) {
         return munmap(start, size);
     }

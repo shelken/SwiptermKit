@@ -1,13 +1,13 @@
 #include "runner/filesystem/filesystem.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "runner/system/usb.h"
-#include "shared/files.h"
-#include "shared/metadata.h"
+#include "shared/volume.h"
 
 #include <ctype.h>
 #include <db.h>
@@ -15,56 +15,59 @@
 #include <fcntl.h>
 #include <ndbm.h>
 #include <nl_types.h>
+#include <os/lock.h>
 #include <paths.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <util.h>
 
-static const int guest_only_flags = O_RESOLVE_BENEATH | O_NOFOLLOW | O_NOFOLLOW_ANY | O_CREAT | O_EXCL;
+enum : uint32_t { UMASK_VALID_BIT = 0x80000000u };
 
-typedef struct {
-    int protection_class;
-    int flags;
-} protection_options;
+static _Atomic uint32_t cached_umask;
 
-static int open_location(darwin_at at, int flags, mode_t mode, const protection_options *protection) {
-    if (protection) {
-        return openat_dprotected_np(at.fd, at.name, flags, protection->protection_class, protection->flags, mode);
+mode_t darwin_current_umask(void) {
+    uint32_t val = atomic_load_explicit(&cached_umask, memory_order_acquire);
+    if ((val & UMASK_VALID_BIT) != 0) {
+        return (mode_t)(val & ACCESSPERMS);
     }
-    return openat(at.fd, at.name, flags, mode);
+    pthread_mutex_lock(&darwin_locks.fd);
+    val = atomic_load_explicit(&cached_umask, memory_order_relaxed);
+    if ((val & UMASK_VALID_BIT) == 0) {
+        mode_t mask = (umask)(0);
+        (umask)(mask);
+        val = (uint32_t)(mask & ACCESSPERMS) | UMASK_VALID_BIT;
+        atomic_store_explicit(&cached_umask, val, memory_order_release);
+    }
+    pthread_mutex_unlock(&darwin_locks.fd);
+    return (mode_t)(val & ACCESSPERMS);
 }
 
-static int create_file(const darwin_node *node, int flags, mode_t mode, const protection_options *protection) {
-    darwin_at at = darwin_node_location(node);
-    int fd = -1;
-    if (darwin_node_permits_create(node, S_IFREG)) {
-        fd = open_location(at, (flags & ~guest_only_flags) | O_CREAT | O_EXCL | O_NOFOLLOW_ANY,
-                           darwin_meta_host_mode(mode), protection);
-    }
-    struct stat info;
-    if (fd < 0) {
-        if ((flags & O_EXCL) != 0 && errno != EEXIST) {
-            int saved = errno;
-            errno = fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? EEXIST : saved;
-        }
+mode_t shim_umask(mode_t mask) {
+    pthread_mutex_lock(&darwin_locks.fd);
+    mode_t prev = (umask)(mask);
+    atomic_store_explicit(&cached_umask, (uint32_t)(mask & ACCESSPERMS) | UMASK_VALID_BIT, memory_order_release);
+    pthread_mutex_unlock(&darwin_locks.fd);
+    return prev;
+}
+DARWIN_SHIM(umask)
+
+static int create_file(darwin_node *node, int flags, mode_t mode, const darwin_protection *protection) {
+    if (!darwin_node_permits_create(node, S_IFREG)) {
         return -1;
     }
-    if (fstat(fd, &info) == 0) {
-        darwin_attr attr = {
-            .uid = darwin_cred_current()->uid,
-            .gid = node->parent.gid,
-            .mode = S_IFREG | (mode & ALLPERMS & (info.st_mode | S_ISUID | S_ISGID | S_ISVTX)),
-        };
-        darwin_meta_set(node->mount, fd, node->rel, &info, &attr);
+    darwin_attr attr = darwin_node_new_attr(node, S_IFREG | (mode & ALLPERMS));
+    int fd = darwin_node_ops(node)->create(node, flags, &attr, protection);
+    if (fd >= 0) {
+        darwin_quarantine_created(fd);
     }
-    darwin_quarantine_created(fd);
     return fd;
 }
 
-static int open_existing(const darwin_node *node, int flags, const protection_options *protection, bool *created) {
+static int open_existing(const darwin_node *node, int flags, const darwin_protection *protection) {
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
         errno = EEXIST;
         return -1;
@@ -92,21 +95,15 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
     int wanted = (flags & O_EXEC) != 0
                      ? X_OK
                      : (access_mode == O_RDONLY || access_mode == O_RDWR ? R_OK : 0) | (writing ? W_OK : 0);
-    const darwin_cred *cred = darwin_cred_current();
-    if (cred->uid != 0 || (wanted & X_OK) != 0) {
-        darwin_attr attr;
-        darwin_node_attr(node, &attr);
-        if (!darwin_cred_permits(cred, &attr, wanted, true)) {
-            errno = EACCES;
-            return -1;
-        }
+    if ((darwin_cred_current()->uid != 0 || (wanted & X_OK) != 0) && darwin_node_access(node, wanted, true) != 0) {
+        return -1;
     }
     if (writing && !darwin_sandbox_permits("file-write-data", node, info->st_mode)) {
         return -1;
     }
     if (node->mount->options.fd_directory == DARWIN_FD_DIR_PROCESS && strcmp(node->rel, node->mount->leaf) != 0) {
         int fd = atoi(node->rel);
-        int status = fcntl(fd, F_GETFL);
+        int status = shim_fcntl(fd, F_GETFL);
         if (status < 0) {
             return -1;
         }
@@ -114,8 +111,7 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
             errno = EACCES;
             return -1;
         }
-        *created = true;
-        return darwin_fd_created_from(fcntl(fd, flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0), fd, true);
+        return shim_fcntl(fd, (flags & O_CLOEXEC) != 0 ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
     }
     int serial;
     if (!darwin_serial_open(info, &serial)) {
@@ -125,21 +121,15 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
     int terminal;
     if (terminal_open(node->guest, flags, &terminal)) {
         darwin_serial_opened(serial);
-        *created = true;
         return terminal;
     }
 #endif
-    int host_flags = flags & ~(guest_only_flags | O_EXEC);
-    if ((flags & O_SYMLINK) == 0) {
-        host_flags |= O_NOFOLLOW_ANY;
-    }
-    darwin_at at = darwin_node_location(node);
-    int fd = open_location(at, host_flags, 0, protection);
+    int fd = darwin_node_ops(node)->open(node, flags, protection);
     darwin_serial_opened(serial);
     return fd;
 }
 
-static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const protection_options *protection) {
+static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const darwin_protection *protection) {
     bool create_or_open = (flags & (O_CREAT | O_EXCL)) == O_CREAT;
     for (;;) {
         DARWIN_NODE(node);
@@ -158,11 +148,10 @@ static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const
             errno = ENOENT;
             return -1;
         }
-        bool created = false;
-        int fd = node.exists ? open_existing(&node, flags, protection, &created)
-                             : create_file(&node, flags, mode, protection);
-        if (fd >= 0 || !create_or_open || errno != (node.exists ? ENOENT : EEXIST)) {
-            return created ? fd : darwin_fd_created(fd);
+        bool existed = node.exists;
+        int fd = existed ? open_existing(&node, flags, protection) : create_file(&node, flags, mode, protection);
+        if (fd >= 0 || !create_or_open || errno != (existed ? ENOENT : EEXIST)) {
+            return fd;
         }
     }
 }
@@ -179,7 +168,7 @@ static int shim_open_dprotected_np(const char *path, int flags, int protection_c
         mode = (mode_t)va_arg(args, int);
         va_end(args);
     }
-    return open_guest(AT_FDCWD, path, flags, mode, &(protection_options){protection_class, dpflags});
+    return open_guest(AT_FDCWD, path, flags, mode, &(darwin_protection){protection_class, dpflags});
 }
 DARWIN_SHIM(open_dprotected_np)
 
@@ -256,7 +245,7 @@ DARWIN_SHIM(opendev)
 
 // MARK: - Streams
 
-static int stream_open(const char *path, const char *mode) {
+int darwin_stream_open(const char *path, const char *mode) {
     int flags;
     switch (*mode) {
     case 'r':
@@ -284,19 +273,141 @@ static int stream_open(const char *path, const char *mode) {
     return darwin_open_at(AT_FDCWD, path, flags, 0666);
 }
 
+#ifndef DARWIN_WORKER
+typedef struct vfd_stream {
+    struct vfd_stream *next;
+    FILE *stream;
+    int fd;
+} vfd_stream;
+
+static os_unfair_lock vfd_stream_lock = OS_UNFAIR_LOCK_INIT;
+static vfd_stream *vfd_streams;
+
+static vfd_stream *vfd_stream_find(FILE *stream) {
+    os_unfair_lock_lock(&vfd_stream_lock);
+    vfd_stream *cur = vfd_streams;
+    while (cur && cur->stream != stream) {
+        cur = cur->next;
+    }
+    os_unfair_lock_unlock(&vfd_stream_lock);
+    return cur;
+}
+
+static int vfd_sread(void *cookie, char *buf, int len) {
+    vfd_stream *vs = cookie;
+    return darwin_vfd_is_virtual(vs->fd) ? (int)darwin_vfd_read(vs->fd, buf, (size_t)len)
+                                         : (int)(read)(vs->fd, buf, (size_t)len);
+}
+
+static int vfd_swrite(void *cookie, const char *buf, int len) {
+    vfd_stream *vs = cookie;
+    return darwin_vfd_is_virtual(vs->fd) ? (int)darwin_vfd_write(vs->fd, buf, (size_t)len)
+                                         : (int)(write)(vs->fd, buf, (size_t)len);
+}
+
+static fpos_t vfd_sseek(void *cookie, fpos_t off, int whence) {
+    vfd_stream *vs = cookie;
+    return darwin_vfd_is_virtual(vs->fd) ? (fpos_t)darwin_vfd_lseek(vs->fd, (off_t)off, whence)
+                                         : (fpos_t)(lseek)(vs->fd, (off_t)off, whence);
+}
+
+static int vfd_sclose(void *cookie) {
+    vfd_stream *vs = cookie;
+    int fd = vs->fd;
+    os_unfair_lock_lock(&vfd_stream_lock);
+    vfd_stream **link = &vfd_streams;
+    while (*link) {
+        if (*link == vs) {
+            *link = vs->next;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    os_unfair_lock_unlock(&vfd_stream_lock);
+    free(vs);
+    return shim_close(fd);
+}
+
+static FILE *vfd_fdopen_runner(int fd, const char *mode) {
+    int status = darwin_vfd_get_status_flags(fd);
+    if (status < 0) {
+        errno = EBADF;
+        return nullptr;
+    }
+    bool want_r = *mode == 'r' || strchr(mode, '+') != nullptr;
+    bool want_w = *mode == 'w' || *mode == 'a' || strchr(mode, '+') != nullptr;
+    int acc = status & O_ACCMODE;
+    if ((want_r && acc == O_WRONLY) || (want_w && acc == O_RDONLY)) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (*mode == 'a' && (status & O_APPEND) == 0) {
+        darwin_vfd_fcntl(fd, F_SETFL, status | O_APPEND);
+    }
+    vfd_stream *vs = calloc(1, sizeof(*vs));
+    if (!vs) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    vs->fd = fd;
+    FILE *stream = funopen(vs, want_r ? vfd_sread : nullptr, want_w ? vfd_swrite : nullptr, vfd_sseek, vfd_sclose);
+    if (!stream) {
+        free(vs);
+        return nullptr;
+    }
+    vs->stream = stream;
+    os_unfair_lock_lock(&vfd_stream_lock);
+    vs->next = vfd_streams;
+    vfd_streams = vs;
+    os_unfair_lock_unlock(&vfd_stream_lock);
+    return stream;
+}
+
+FILE *darwin_fdopen(int fd, const char *mode) {
+    if (darwin_vfd_is_virtual(fd)) {
+        return vfd_fdopen_runner(fd, mode);
+    }
+    return fdopen(fd, mode);
+}
+
+static FILE *shim_fdopen(int fd, const char *mode) {
+    return darwin_fdopen(fd, mode);
+}
+DARWIN_SHIM(fdopen)
+
+int darwin_fileno(FILE *stream) {
+    const vfd_stream *virtual = vfd_stream_find(stream);
+    return virtual != nullptr ? virtual->fd : fileno(stream);
+}
+
+static int shim_fileno(FILE *stream) {
+    return darwin_fileno(stream);
+}
+DARWIN_SHIM(fileno)
+
+#else
+FILE *darwin_fdopen(int fd, const char *mode) {
+    return fdopen(fd, mode);
+}
+
+int darwin_fileno(FILE *stream) {
+    return fileno(stream);
+}
+#endif
+
 static FILE *stream_from_fd(int fd, const char *mode) {
     if (fd < 0) {
         return nullptr;
     }
-    FILE *stream = fdopen(fd, mode);
+    FILE *stream = darwin_fdopen(fd, mode);
     if (stream == nullptr) {
-        darwin_close(fd);
+        darwin_close_keep_errno(fd);
     }
     return stream;
 }
 
 FILE *shim_fopen(const char *path, const char *mode) {
-    return stream_from_fd(stream_open(path, mode), mode);
+    return stream_from_fd(darwin_stream_open(path, mode), mode);
 }
 DARWIN_SHIM(fopen)
 
@@ -305,20 +416,46 @@ FILE *shim_freopen(const char *path, const char *mode, FILE *stream) {
         return freopen(nullptr, mode, stream);
     }
     fflush(stream);
-    int target = fileno(stream);
-    int fd = stream_open(path, mode);
-    if (fd < 0 || dup2(fd, target) < 0 || (strchr(mode, 'e') && fcntl(target, F_SETFD, FD_CLOEXEC) < 0)) {
+    int target = darwin_fileno(stream);
+    int fd = darwin_stream_open(path, mode);
+    if (fd < 0 || shim_dup2(fd, target) < 0 || (strchr(mode, 'e') && shim_fcntl(target, F_SETFD, FD_CLOEXEC) < 0)) {
         int saved = errno;
         if (fd >= 0) {
-            close(fd);
+            shim_close(fd);
         }
         fclose(stream);
         errno = saved;
         return nullptr;
     }
     if (fd != target) {
-        close(fd);
+        shim_close(fd);
     }
+#ifndef DARWIN_WORKER
+    if (vfd_stream_find(stream) != nullptr) {
+        bool want_r = *mode == 'r' || strchr(mode, '+') != nullptr;
+        bool want_w = *mode == 'w' || *mode == 'a' || strchr(mode, '+') != nullptr;
+        stream->_flags &= (short)~(__SRD | __SWR | __SRW | __SEOF | __SERR | __SAPP);
+        stream->_flags |= (short)((want_r && want_w) ? __SRW : (want_w ? __SWR : __SRD));
+        if (*mode == 'a') {
+            stream->_flags |= __SAPP;
+        }
+        stream->_read = want_r ? vfd_sread : nullptr;
+        stream->_write = want_w ? vfd_swrite : nullptr;
+        stream->_r = 0;
+        stream->_w = 0;
+        stream->_p = stream->_bf._base;
+        return stream;
+    }
+    if (darwin_vfd_is_virtual(target)) {
+        if (stream == __stdinp || stream == __stdoutp || stream == __stderrp) {
+            clearerr(stream);
+            return stream;
+        }
+        stream->_file = -1;
+        fclose(stream);
+        return vfd_fdopen_runner(target, mode);
+    }
+#endif
     char access[3] = {*mode, strchr(mode, '+') ? '+' : '\0'};
     return freopen(nullptr, access, stream);
 }
@@ -326,29 +463,82 @@ DARWIN_SHIM(freopen)
 
 // MARK: - Databases and catalogs
 
+// Host code works on the file as long as the database is open.
+typedef struct open_database {
+    struct open_database *next;
+    DB *database;
+    int (*close_database)(DB *database);
+    bool writable;
+    darwin_node node;
+} open_database;
+
+static os_unfair_lock databases_lock = OS_UNFAIR_LOCK_INIT;
+static open_database *databases;
+
+static void database_free(open_database *entry) {
+    int saved = errno;
+    darwin_node_release(&entry->node);
+    free(entry);
+    errno = saved;
+}
+
+static int database_close(DB *database) {
+    os_unfair_lock_lock(&databases_lock);
+    open_database **link = &databases;
+    while ((*link)->database != database) {
+        link = &(*link)->next;
+    }
+    open_database *entry = *link;
+    *link = entry->next;
+    os_unfair_lock_unlock(&databases_lock);
+    int result = entry->close_database(database);
+    darwin_node_ops(&entry->node)->release(&entry->node, entry->writable);
+    database_free(entry);
+    return result;
+}
+
 DB *shim_dbopen(const char *path, int flags, int mode, DBTYPE type, const void *information) {
     if (path == nullptr) {
         return dbopen(nullptr, flags, mode, type, information);
     }
-    DARWIN_NODE(node);
-    if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node)) {
+    open_database *entry = calloc(1, sizeof(*entry));
+    if (entry == nullptr) {
         return nullptr;
     }
-    bool creating = (flags & O_CREAT) != 0 && !node.exists;
-    bool writing = (flags & O_ACCMODE) != O_RDONLY;
+    darwin_node *node = &entry->node;
+    if (!darwin_node_resolve_at(AT_FDCWD, path, true, node)) {
+        database_free(entry);
+        return nullptr;
+    }
+    bool creating = (flags & O_CREAT) != 0 && !node->exists;
+    entry->writable = (flags & O_ACCMODE) != O_RDONLY;
+    bool permitted = creating ? darwin_node_permits_create(node, S_IFREG)
+                              : darwin_node_permits(node, entry->writable ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_READ) &&
+                                    darwin_node_access(node, entry->writable ? R_OK | W_OK : R_OK, true) == 0;
+    const darwin_volume_ops *ops = darwin_node_ops(node);
+    if (permitted && creating) {
+        darwin_attr attr = darwin_node_new_attr(node, S_IFREG | ((mode_t)mode & ACCESSPERMS));
+        permitted = ops->make(node, &attr) == 0;
+    }
     char host[PATH_MAX];
-    if (!(creating ? darwin_node_permits_create(&node, S_IFREG)
-                   : darwin_node_permits(&node, writing ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_READ)) ||
-        (!creating && darwin_node_access(&node, writing ? R_OK | W_OK : R_OK, true) != 0) ||
-        darwin_node_host_path(&node, host) != 0) {
+    if (!permitted || ops->materialize(node, entry->writable, host) != 0) {
+        database_free(entry);
         return nullptr;
     }
-    mode_t guest_mode = S_IFREG | ((mode_t)mode & ACCESSPERMS);
-    DB *db = dbopen(host, flags, darwin_meta_host_mode(guest_mode), type, information);
-    if (db != nullptr && creating) {
-        darwin_node_created(&node, guest_mode);
+    DB *database = dbopen(host, flags & ~(O_CREAT | O_EXCL), 0, type, information);
+    if (database == nullptr) {
+        ops->release(node, entry->writable);
+        database_free(entry);
+        return nullptr;
     }
-    return db;
+    entry->database = database;
+    entry->close_database = database->close;
+    database->close = database_close;
+    os_unfair_lock_lock(&databases_lock);
+    entry->next = databases;
+    databases = entry;
+    os_unfair_lock_unlock(&databases_lock);
+    return database;
 }
 DARWIN_SHIM(dbopen)
 
@@ -368,12 +558,18 @@ nl_catd shim_catopen(const char *name, int flags) {
         return catopen(name, flags);
     }
     DARWIN_NODE(node);
-    char host[PATH_MAX];
-    if (!darwin_node_lookup_host(AT_FDCWD, name, true, DARWIN_ACCESS_READ, &node, host) ||
+    if (!darwin_node_resolve_at(AT_FDCWD, name, true, &node) || !node.exists ||
         darwin_node_access(&node, R_OK, true) != 0) {
         return (nl_catd)-1;
     }
-    return catopen(host, flags);
+    char host[PATH_MAX];
+    const darwin_volume_ops *ops = darwin_node_ops(&node);
+    if (ops->materialize(&node, false, host) != 0) {
+        return (nl_catd)-1;
+    }
+    nl_catd catalog = catopen(host, flags);
+    ops->release(&node, false);
+    return catalog;
 }
 DARWIN_SHIM(catopen)
 

@@ -1,17 +1,18 @@
 #include "runner/filesystem/filesystem.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "runner/services/control.h"
 #include "runner/shim.h"
 #include "shared/descriptors.h"
 #include "shared/ipc.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/fsgetpath.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -64,7 +65,7 @@ static void statfs_place(const darwin_mount *mount, struct statfs *info) {
 }
 
 static int statfs_mount(const darwin_mount *mount, struct statfs *info) {
-    if ((mount->fd >= 0 ? fstatfs(mount->fd, info) : statfs(mount->host, info)) != 0) {
+    if (mount->ops->statfs(mount, info) != 0) {
         return -1;
     }
     statfs_place(mount, info);
@@ -90,11 +91,16 @@ DARWIN_SHIM(statfs)
 DARWIN_SHIM_AS(statfs64, shim_statfs)
 
 int darwin_fd_statfs(int fd, struct statfs *info) {
-    if (!darwin_fd_visible(fd) || fstatfs(fd, info) != 0) {
+    DARWIN_NODE(node);
+    if (!darwin_fd_find(fd, &node, true)) {
         return -1;
     }
-    DARWIN_NODE(node);
-    if (darwin_fd_resolve(fd, &node)) {
+    // A mount of the host can be a single file, which the host may not tell about.
+    const darwin_volume_ops *ops = darwin_node_ops(&node);
+    if ((ops->host_files ? fstatfs(fd, info) : ops->statfs(node.mount, info)) != 0) {
+        return -1;
+    }
+    if (node.mount != nullptr) {
         statfs_place(node.mount, info);
     }
     return 0;
@@ -106,7 +112,7 @@ static int mount_compare(const void *left, const void *right) {
     return strcmp((*(darwin_mount *const *)left)->guest, (*(darwin_mount *const *)right)->guest);
 }
 
-static int mounts_list(struct statfs *out, size_t capacity) {
+static int mounts_list(struct statfs *out, size_t capacity, bool images) {
     darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
     size_t count = mounts->count;
     darwin_mount **sorted = malloc(count * sizeof(*sorted));
@@ -116,7 +122,7 @@ static int mounts_list(struct statfs *out, size_t capacity) {
     struct statfs info;
     for (size_t index = 0; index < count; ++index) {
         if (!sorted[index]->directory || sorted[index]->volume != sorted[index] ||
-            statfs_mount(sorted[index], &info) != 0) {
+            (images && sorted[index]->ops->host_files) || statfs_mount(sorted[index], &info) != 0) {
             continue;
         }
         if (total < capacity) {
@@ -129,10 +135,30 @@ static int mounts_list(struct statfs *out, size_t capacity) {
     return (int)total;
 }
 
+int darwin_images_statfs(struct statfs *out, size_t capacity) {
+    return mounts_list(out, capacity, true);
+}
+
+bool darwin_image_mount_point(dev_t device, char path[MNAMELEN]) {
+    darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
+    const darwin_mount *found = nullptr;
+    for (size_t i = 0; i < mounts->count && found == nullptr; ++i) {
+        const darwin_mount *mount = mounts->entries[i];
+        if (mount->options.image != nullptr && mount->options.image_device == device) {
+            found = mount->volume;
+        }
+    }
+    if (found != nullptr) {
+        strlcpy(path, guest_display(found->guest), MNAMELEN);
+    }
+    darwin_mounts_release(mounts);
+    return found != nullptr;
+}
+
 int shim_getfsstat(struct statfs *buffer, int size, int mode) {
     (void)mode;
     size_t capacity = buffer == nullptr || size < 0 ? 0 : (size_t)size / sizeof(struct statfs);
-    int total = mounts_list(buffer, capacity);
+    int total = mounts_list(buffer, capacity, false);
     return buffer == nullptr ? total : (int)((size_t)total < capacity ? (size_t)total : capacity);
 }
 DARWIN_SHIM(getfsstat)
@@ -140,13 +166,13 @@ DARWIN_SHIM_AS(getfsstat64, shim_getfsstat)
 
 int shim_getmntinfo_r_np(struct statfs **result, int mode) {
     (void)mode;
-    int total = mounts_list(nullptr, 0);
+    int total = mounts_list(nullptr, 0, false);
     struct statfs *list = malloc((size_t)total * sizeof(*list));
     if (list == nullptr) {
         return 0;
     }
     int capacity = total;
-    total = mounts_list(list, (size_t)capacity);
+    total = mounts_list(list, (size_t)capacity, false);
     total = total < capacity ? total : capacity;
     *result = list;
     return total;
@@ -218,14 +244,11 @@ DARWIN_SHIM(fstatvfs)
 
 ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object) {
     darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
-    char host[PATH_MAX];
     char guest[DARWIN_PATH_MAX];
     bool found = false;
     for (size_t index = 0; index < mounts->count && !found; ++index) {
-        darwin_mount *mount = mounts->entries[index];
-        fsid_t host_fsid = mount->host_fsid;
-        found = (int32_t)mount->device == fsid->val[0] && fsgetpath(host, sizeof(host), &host_fsid, object) >= 0 &&
-                (darwin_guest_in_mount(mount, host, guest) || darwin_mount_of_host(mounts, host, guest) != nullptr);
+        const darwin_mount *mount = mounts->entries[index];
+        found = (int32_t)mount->device == fsid->val[0] && mount->ops->path_of_inode(mounts, mount, object, guest) == 0;
     }
     darwin_mounts_release(mounts);
     if (!found) {

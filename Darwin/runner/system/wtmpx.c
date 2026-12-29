@@ -25,6 +25,7 @@
 #include "runner/system/wtmpx.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,7 +37,7 @@
 
 void darwin_wtmpx_end(struct wtmp_reader *reader) {
     if (reader->fd >= 0) {
-        close(reader->fd);
+        shim_close(reader->fd);
         reader->fd = -1;
     }
     reader->left = 0;
@@ -60,12 +61,12 @@ void darwin_wtmpx_set(struct wtmp_reader *reader, int forward) {
         return;
     }
     if (reader->fd >= 0) {
-        close(reader->fd);
+        shim_close(reader->fd);
     }
     if ((reader->fd = shim_open(reader->file ?: DARWIN_WTMPX, O_RDONLY | O_CLOEXEC)) < 0) {
         return;
     }
-    if (fstat(reader->fd, &s) < 0) {
+    if (shim_fstat(reader->fd, &s) < 0) {
         goto set_file_error;
     }
     /*
@@ -75,7 +76,7 @@ void darwin_wtmpx_set(struct wtmp_reader *reader, int forward) {
     if ((reader->count = s.st_size / sizeof(struct utmpx32)) <= 1) {
         goto set_file_error;
     }
-    if (read(reader->fd, reader->buf, sizeof(struct utmpx32)) != sizeof(struct utmpx32)) {
+    if (darwin_fd_read(reader->fd, reader->buf, sizeof(struct utmpx32)) != sizeof(struct utmpx32)) {
         goto set_file_error;
     }
     if (memcmp(reader->buf->ut_user, DARWIN_UTMPX_VERSION, sizeof(DARWIN_UTMPX_VERSION)) != 0 ||
@@ -96,14 +97,14 @@ void darwin_wtmpx_set(struct wtmp_reader *reader, int forward) {
     /* Seek to the end for reverse reading */
     if (reader->dir < 0) {
         reader->off = (c + 1) * sizeof(struct utmpx32);
-        if (lseek(reader->fd, reader->off, SEEK_SET) < 0) {
+        if (darwin_fd_seek(reader->fd, reader->off, SEEK_SET) < 0) {
             goto set_file_error;
         }
     }
     n = reader->left * sizeof(struct utmpx32);
     cp = (char *)reader->buf;
     do {
-        if ((r = read(reader->fd, cp, n)) <= 0) {
+        if ((r = (int)darwin_fd_read(reader->fd, cp, (size_t)n)) <= 0) {
             if (r < 0 && (errno == EINTR || errno == EAGAIN)) {
                 continue;
             }
@@ -122,7 +123,7 @@ void darwin_wtmpx_set(struct wtmp_reader *reader, int forward) {
 
 set_file_error:
     reader->left = 0;
-    close(reader->fd);
+    shim_close(reader->fd);
     reader->fd = -1;
     return;
 }
@@ -155,7 +156,7 @@ get_file_repeat:
     } else {
         reader->next = reader->buf + WTMP_COUNT - 1;
         reader->off -= n;
-        if (lseek(reader->fd, reader->off, SEEK_SET) < 0) {
+        if (darwin_fd_seek(reader->fd, reader->off, SEEK_SET) < 0) {
         get_file_done:
             reader->count = 0;
             return NULL;
@@ -164,7 +165,7 @@ get_file_repeat:
 
     cp = (char *)reader->buf;
     do {
-        if ((r = read(reader->fd, cp, n)) <= 0) {
+        if ((r = (int)darwin_fd_read(reader->fd, cp, (size_t)n)) <= 0) {
             if (r < 0 && (errno == EINTR || errno == EAGAIN)) {
                 continue;
             }

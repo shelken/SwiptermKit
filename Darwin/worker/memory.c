@@ -1,3 +1,4 @@
+#include "runner/filesystem/vfd.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/arena.h"
 #include "worker/control.h"
@@ -63,6 +64,9 @@ static void *shim_mmap(void *address, size_t size, int protection, int flags, in
         jit_clear((uintptr_t)address, size);
         return address;
     }
+    if (!(flags & MAP_ANON) && fd >= 0 && darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_mmap(address, size, protection, flags, fd, offset);
+    }
     if (executable && (flags & MAP_ANON)) {
         errno = EACCES;
         return MAP_FAILED;
@@ -82,6 +86,7 @@ static int shim_munmap(void *address, size_t size) {
         jit_munmap((uintptr_t)address, size);
         return 0;
     }
+    darwin_vfd_munmap(address, size);
     return arena_munmap(address, size);
 }
 WORKER_SHIM(munmap)

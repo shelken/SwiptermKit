@@ -1,6 +1,8 @@
 #include "runner/process/process.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/image.h"
 #include "runner/process/credentials.h"
 #include "runner/process/entitlements.h"
@@ -221,7 +223,7 @@ int darwin_process_apply(const darwin_program_attributes *attributes) {
     if (!attributes->present) {
         return 0;
     }
-    umask(attributes->umask);
+    shim_umask(attributes->umask);
     if (attributes->priority) {
         // Only root of the host may raise the priority.
         shim_setpriority(PRIO_PROCESS, 0, attributes->priority);

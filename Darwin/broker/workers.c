@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 enum : uint64_t {
     WORKER_IDLE_TIMEOUT_NS = 25ULL * NSEC_PER_SEC,
@@ -146,6 +147,9 @@ void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
     broker_port_destroy(&worker->channel);
     broker_right_release(&worker->control);
     broker_right_release(&worker->task);
+    if (worker->fs_attached) {
+        broker_callback(broker, CALLBACK_FS_WORKER_ENDED, worker->id, 0);
+    }
     broker_callback(broker, CALLBACK_ENDED, worker->id, 0);
     broker->dirty |= BROKER_DIRTY_WORKERS;
     if (assigned) {
@@ -171,17 +175,12 @@ void worker_message(darwin_broker *broker, worker *worker, broker_message *messa
         broker_map_put(&broker->workers_by_port, worker->control, worker);
         request request = {message->reply, message->request};
         message->reply = MACH_PORT_NULL;
-        if (MACH_PORT_VALID(broker->service_port)) {
-            mach_port_t port = broker->service_port;
-            broker_reply_message(&request,
-                                 (broker_message){.data = broker->options.worker_data,
-                                                  .size = broker->options.worker_data_size,
-                                                  .ports = &port,
-                                                  .port_count = 1},
-                                 MACH_MSG_TYPE_COPY_SEND);
-        } else {
-            broker_reply(&request, 0, broker->options.worker_data, broker->options.worker_data_size);
-        }
+        broker_reply_message(&request,
+                             (broker_message){.data = broker->options.worker_data,
+                                              .size = broker->options.worker_data_size,
+                                              .ports = &broker->service_port,
+                                              .port_count = MACH_PORT_VALID(broker->service_port) ? 1 : 0},
+                             MACH_MSG_TYPE_COPY_SEND);
         broker_watch_death(broker, worker->control);
     } else if (message->kind == BROKER_WORKER_IDLE && launching && worker->control) {
         if (message->size >= sizeof(uint64_t)) {

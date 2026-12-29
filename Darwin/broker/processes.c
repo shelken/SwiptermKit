@@ -594,8 +594,59 @@ static void begin_claim(darwin_broker *broker, process *process, broker_message 
     message->port_count = 0;
 }
 
+static int make_attachment(darwin_fs_attachment *attachment, mach_port_t ports[5]) {
+    ports[0] = attachment->shm_ro_entry;
+    ports[1] = attachment->ring_rw_entry;
+    const int files[] = {attachment->doorbell_fd, attachment->vnode_fd, attachment->image_ro_fd};
+    int error = 0;
+    for (size_t index = 0; index < 3; ++index) {
+        if (!error && fileport_makeport(files[index], &ports[2 + index]) < 0) {
+            error = errno;
+        }
+        close(files[index]);
+    }
+    return error;
+}
+
+static void attach_volume(darwin_broker *broker, worker *requester, dev_t device, request request) {
+    if (!broker->options.fs_attach_worker) {
+        broker_reply(&request, ENXIO, nullptr, 0);
+        return;
+    }
+    uint64_t worker_id = requester->id;
+    dispatch_group_async(broker->requests, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        struct request reply = request;
+        darwin_fs_attachment attachment;
+        mach_port_t ports[5] = {};
+        int error = broker->options.fs_attach_worker(broker->options.context, worker_id, device, &attachment);
+        if (!error) {
+            error = make_attachment(&attachment, ports);
+            pthread_mutex_lock(&broker->lock);
+            worker *item = worker_find(broker, worker_id);
+            if (item) {
+                item->fs_attached = true;
+            }
+            pthread_mutex_unlock(&broker->lock);
+            if (!item) {
+                broker->options.fs_worker_ended(broker->options.context, worker_id);
+            }
+        }
+        if (error) {
+            broker_reply(&reply, error, nullptr, 0);
+        } else {
+            broker_fs_attachment sizes = {.shm_size = attachment.shm_size, .ring_size = attachment.ring_size};
+            broker_reply_message(
+                &reply, (broker_message){.data = &sizes, .size = sizeof(sizes), .ports = ports, .port_count = 5},
+                MACH_MSG_TYPE_COPY_SEND);
+        }
+        for (size_t index = 0; index < 5; ++index) {
+            broker_right_release(&ports[index]);
+        }
+    });
+}
+
 static void sign(darwin_broker *broker, worker *requester, const broker_message *message, request request) {
-    if (message->size < sizeof(broker_sign_prepare) || message->port_count < 1) {
+    if (message->size < sizeof(broker_sign_prepare)) {
         broker_reply(&request, EINVAL, nullptr, 0);
         return;
     }
@@ -625,10 +676,13 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
         broker_reply(&request, 0, &reply_data, sizeof(reply_data));
         return;
     }
-    int source = fileport_makefd(message->ports[0]);
-    if (source < 0) {
-        broker_reply(&request, errno, nullptr, 0);
-        return;
+    int source = -1;
+    if (message->port_count > 0) {
+        source = fileport_makefd(message->ports[0]);
+        if (source < 0) {
+            broker_reply(&request, errno, nullptr, 0);
+            return;
+        }
     }
     typeof(broker->options.sign) prepare = broker->options.sign;
     void *context = broker->options.context;
@@ -638,8 +692,11 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
         int fd = -1;
         uint8_t digest[32] = {};
         char *text = nullptr;
-        int error = prepare(context, source, options.offset, options.size, &fd, digest, &text);
-        close(source);
+        int error = prepare(context, source, (dev_t)options.dev, (ino_t)options.ino, options.offset, options.size, &fd,
+                            digest, &text);
+        if (source >= 0) {
+            close(source);
+        }
         mach_port_t port = MACH_PORT_NULL;
         broker_sign_reply reply_data = {};
         if (!error) {
@@ -823,6 +880,9 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
         broker_reply(&request, remove_watch(broker, process, options->id), nullptr, 0);
         return;
     }
+    case BROKER_FS_ATTACH:
+        attach_volume(broker, requester, *(const dev_t *)message->data, request);
+        return;
     case BROKER_SIGN_PREPARE:
         sign(broker, requester, message, request);
         return;

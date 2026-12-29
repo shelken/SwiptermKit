@@ -19,10 +19,12 @@ int payload_directory(payload_ports *ports, int fd);
 // Adds the descriptors of the program that a fork or an execve(2) passes on.
 int payload_open_files(payload_ports *ports, launch_fd **fds_out, uint32_t *count_out, bool forking);
 // Changes to the directory and puts the descriptors in place.
-int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t count, char **error_message);
+int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t count, bool has_virtual_cwd,
+                       char **error_message);
 void payload_apply_state(const launch_state *state);
 
 int program_init(char **error_message);
+void program_end_session(void);
 // Starts the program of a slot on its own stack.
 int program_launch(darwin_assignment *assignment, char **error_message);
 [[noreturn]] void program_replace(void);

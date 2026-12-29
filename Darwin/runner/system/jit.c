@@ -1,5 +1,6 @@
 #include "runner/system/jit.h"
 
+#include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "runner/state.h"
 
@@ -62,6 +63,9 @@ bool darwin_jit_fault(const ucontext_t *context) {
 }
 
 static void *shim_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
+    if ((flags & MAP_ANON) == 0 && fd >= 0 && darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_mmap(address, size, protection, flags, fd, offset);
+    }
     if ((flags & MAP_JIT) != 0) {
         flags &= ~MAP_JIT;
         fd = VM_MAKE_TAG(JIT_TAG);

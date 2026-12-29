@@ -3,8 +3,10 @@
 #include "broker/protocol.h"
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/kqueue.h"
 #include "runner/filesystem/mounts.h"
 #include "runner/filesystem/root.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/dyld_process.h"
 #include "runner/loader/link.h"
 #include "runner/loader/load.h"
@@ -20,10 +22,12 @@
 #include "runner/services/command.h"
 #include "runner/services/jobs.h"
 #include "runner/system/ports.h"
+#include "shared/descriptors.h"
 #include "shared/directory.h"
+#include "shared/fs_client.h"
 #include "shared/log.h"
+#include "shared/mach_vm_compat.h"
 #include "worker/control.h"
-#include "worker/events.h"
 #include "worker/glue.h"
 #include "worker/shim.h"
 #include "worker/loop.h"
@@ -269,16 +273,17 @@ bool program_prepare_replace(void) {
     }
     for (int index = 0; index < count; ++index) {
         int fd = files[index].fd;
-        if (!darwin_fd_public(fd) || program_host_file(fd)) {
+        if (!darwin_fd_public(fd) || program_host_file(fd) || darwin_vfd_is_virtual(fd)) {
             continue;
         }
         int flags = fcntl(fd, F_GETFD);
         if (flags >= 0 && (flags & FD_CLOEXEC)) {
             terminal_forget(fd);
-            events_forget(fd);
+            darwin_kqueue_forget(fd);
             close(fd);
         }
     }
+    darwin_vfd_close_all(true);
     if (files != stack_files) {
         free(files);
     }
@@ -336,6 +341,9 @@ int payload_open_files(payload_ports *ports, launch_fd **fds_out, uint32_t *coun
     uint32_t used = 0;
     for (int index = 0; index < count; ++index) {
         int fd = files[index].fd;
+        if (darwin_vfd_is_virtual(fd)) {
+            continue;
+        }
         int flags = fcntl(fd, F_GETFD);
         if (flags < 0 || (flags & (forking ? FD_CLOFORK : FD_CLOEXEC))) {
             continue;
@@ -381,14 +389,19 @@ static int take_file(mach_port_t port, const launch_fd *file) {
     return 0;
 }
 
-int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t count, char **error_message) {
-    int directory = fileport_makefd(ports[0]);
-    if (directory < 0 || fchdir(directory) != 0) {
-        return darwin_error(error_message, "enter", "the working directory", errno);
+int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t count, bool has_virtual_cwd,
+                       char **error_message) {
+    size_t base = 0;
+    if (!has_virtual_cwd) {
+        int directory = fileport_makefd(ports[0]);
+        if (directory < 0 || fchdir(directory) != 0) {
+            return darwin_error(error_message, "enter", "the working directory", errno);
+        }
+        close(directory);
+        base = 1;
     }
-    close(directory);
     for (size_t index = 0; index < count; ++index) {
-        int error = take_file(ports[1 + index], &fds[index]);
+        int error = take_file(ports[base + index], &fds[index]);
         if (error) {
             char name[32];
             snprintf(name, sizeof(name), "descriptor %d", fds[index].fd);
@@ -396,6 +409,11 @@ int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t co
         }
     }
     return 0;
+}
+
+void program_end_session(void) {
+    darwin_vfd_reset();
+    fs_clients_end();
 }
 
 void payload_state(launch_state *state, const darwin_slot *slot, sigset_t mask) {
@@ -624,7 +642,10 @@ static int enter_program(sigset_t mask, sigset_t ignored, bool replacing) {
 
 int program_launch(darwin_assignment *assignment, char **error_message) {
     const launch_program *launch = assignment->data;
-    int error = payload_take_files(assignment->ports, launch->fds, launch->state.fd_count, error_message);
+    int error = payload_take_files(assignment->ports, launch->fds, launch->state.fd_count,
+                                   launch->state.has_virtual_cwd, error_message)
+                    ?: darwin_error(error_message, "receive", "the open files",
+                                    darwin_vfd_import(worker_process.id, launch->state.transfer));
     if (error) {
         return error;
     }
@@ -652,7 +673,9 @@ int program_launch(darwin_assignment *assignment, char **error_message) {
 
 void program_replace(void) {
     sigset_t mask = thread_self()->mask, ignored = signals_ignored();
+    darwin_vfd_saved *saved = darwin_vfd_save_for_replace();
     program_discard();
+    darwin_vfd_restore_after_replace(saved);
     int status = enter_program(mask, ignored, true);
     signals_resume();
     worker_exit(status);
@@ -661,6 +684,7 @@ void program_replace(void) {
 // MARK: - Ending
 
 void program_close_files(bool only_close_on_exec) {
+    darwin_vfd_close_all(only_close_on_exec);
     static darwin_fd_info files[8192];
     uint64_t mask = host_files_mask_64();
     bool found;
@@ -669,7 +693,7 @@ void program_close_files(bool only_close_on_exec) {
         int size = proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, sizeof(files));
         for (int index = 0; index < size / (int)sizeof(*files); ++index) {
             int fd = files[index].fd;
-            if (!darwin_fd_public(fd) || program_host_file(fd)) {
+            if (!darwin_fd_public(fd) || program_host_file(fd) || darwin_vfd_is_virtual(fd)) {
                 continue;
             }
             if (!terminal_known_fd(fd) && program_guarded_fd_type(fd, files[index].type)) {
@@ -682,7 +706,7 @@ void program_close_files(bool only_close_on_exec) {
             int flags = only_close_on_exec ? fcntl(fd, F_GETFD) : FD_CLOEXEC;
             if (flags >= 0 && (flags & FD_CLOEXEC)) {
                 terminal_forget(fd);
-                events_forget(fd);
+                darwin_kqueue_forget(fd);
                 close(fd);
                 found |= size == sizeof(files);
             }
@@ -696,7 +720,7 @@ void program_close_files(bool only_close_on_exec) {
 void program_discard(void) {
     static char *none[] = {nullptr};
     static char empty[] = "";
-    events_reset();
+    darwin_kqueue_reset();
     terminals_reset();
     stdio_discard();
     libc_discard();
@@ -710,6 +734,7 @@ void program_discard(void) {
     darwin_ports_reset();
     calls_reset();
     threads_reset();
+    darwin_vfd_reset_mmaps();
     memcpy((void *)ARENA_VARIABLES, initial_variables, variables_size);
     arena_reset();
     heap_reset();
@@ -730,7 +755,7 @@ void program_reset_limits(void) {
         }
         limits_dirty = false;
     }
-    chdir(darwin_runtime.run_path);
+    darwin_leave_host_directory(false);
 }
 
 void program_record_files(void) {
@@ -774,12 +799,16 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
     arena_cached_image cached;
     if (arena_can_activate_image() && arena_find_cached_by_source(&key, &cached) && cached.size >= image->size &&
         !image_base_occupied((uintptr_t)cached.base)) {
+        int cached_fd =
+            darwin_vfd_is_virtual(source) && cached.data_offset >= 0 ? arena_dup_cached_fd(cached.image_id) : -1;
+        int data_fd = cached_fd >= 0 ? cached_fd : source;
+        off_t data_offset = cached_fd >= 0 ? cached.data_offset : key.slice_offset;
         *out = (darwin_mapping){
-            .fd = source,
-            .slice_offset = key.slice_offset,
+            .fd = data_fd,
+            .slice_offset = data_offset,
             .allow_anonymous = false,
-            .source_fd = source,
-            .source_slice_offset = key.slice_offset,
+            .source_fd = data_fd,
+            .source_slice_offset = data_offset,
             .image_id = cached.image_id,
             .slot_base = (uintptr_t)cached.base,
             .slot_size = (size_t)cached.size,
@@ -789,8 +818,13 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
         return 0;
     }
     darwin_prepared_image prepared = {.fd = -1};
-    int error = darwin_client_sign_prepare(worker_process.broker, source, key.slice_offset, image->slice_size,
-                                           image->size, &prepared, error_message);
+    struct stat status;
+    bool is_virtual = darwin_vfd_is_virtual(source);
+    if ((is_virtual ? darwin_vfd_fstat(source, &status) : fstat(source, &status)) != 0) {
+        return errno;
+    }
+    int error = darwin_client_sign_prepare(worker_process.broker, is_virtual ? -1 : source, &status, key.slice_offset,
+                                           image->slice_size, image->size, &prepared, error_message);
     if (error) {
         return error;
     }
@@ -803,6 +837,8 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
     }
     int code_fd = prepared.fd >= 0 ? prepared.fd : source;
     off_t code_offset = prepared.fd >= 0 ? 0 : key.slice_offset;
+    int data_fd = is_virtual && prepared.fd >= 0 ? prepared.fd : source;
+    off_t data_offset = is_virtual && prepared.fd >= 0 ? 0 : key.slice_offset;
     bool allow_anonymous = prepared.fd < 0;
     if (!prepared.slot_base || !prepared.image_id || prepared.slot_size < image->size ||
         !arena_image_range((uintptr_t)prepared.slot_base, (size_t)prepared.slot_size) || !arena_can_activate_image() ||
@@ -812,24 +848,33 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
             .fd = code_fd,
             .slice_offset = code_offset,
             .allow_anonymous = allow_anonymous,
-            .source_fd = source,
-            .source_slice_offset = key.slice_offset,
+            .source_fd = data_fd,
+            .source_slice_offset = data_offset,
             .source_key = key,
         };
         return 0;
     }
     if (arena_find_cached_by_id(prepared.image_id, &cached) && cached.base == prepared.slot_base &&
         cached.size == prepared.slot_size) {
-        arena_cache_update_source(prepared.image_id, &key);
-        if (prepared.fd >= 0) {
+        off_t cached_data_offset = prepared.fd >= 0 ? 0 : key.slice_offset;
+        if (is_virtual && prepared.fd < 0) {
+            int backing_fd = -1;
+            off_t backing_offset = 0;
+            cached_data_offset =
+                darwin_vfd_single_extent(source, (uint64_t)status.st_size, &backing_fd, &backing_offset)
+                    ? backing_offset + key.slice_offset
+                    : -1;
+        }
+        arena_cache_update_source(prepared.image_id, &key, cached_data_offset);
+        if (!is_virtual && prepared.fd >= 0) {
             close(prepared.fd);
         }
         *out = (darwin_mapping){
-            .fd = source,
-            .slice_offset = key.slice_offset,
+            .fd = data_fd,
+            .slice_offset = data_offset,
             .allow_anonymous = false,
-            .source_fd = source,
-            .source_slice_offset = key.slice_offset,
+            .source_fd = data_fd,
+            .source_slice_offset = data_offset,
             .image_id = prepared.image_id,
             .slot_base = (uintptr_t)prepared.slot_base,
             .slot_size = (size_t)prepared.slot_size,
@@ -844,8 +889,8 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
             .fd = code_fd,
             .slice_offset = code_offset,
             .allow_anonymous = allow_anonymous,
-            .source_fd = source,
-            .source_slice_offset = key.slice_offset,
+            .source_fd = data_fd,
+            .source_slice_offset = data_offset,
             .source_key = key,
         };
         return 0;
@@ -854,8 +899,8 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
         .fd = code_fd,
         .slice_offset = code_offset,
         .allow_anonymous = allow_anonymous,
-        .source_fd = source,
-        .source_slice_offset = key.slice_offset,
+        .source_fd = data_fd,
+        .source_slice_offset = data_offset,
         .image_id = prepared.image_id,
         .slot_base = (uintptr_t)prepared.slot_base,
         .slot_size = (size_t)prepared.slot_size,
@@ -865,7 +910,44 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
     return 0;
 }
 
+static int connect_volume(dev_t device, fs_link *link) {
+    darwin_fs_attachment fs;
+    int error = darwin_client_fs_attach(worker_process.broker, device, &fs);
+    if (error) {
+        return -error;
+    }
+    mach_vm_address_t shm = 0, ring = 0;
+    kern_return_t result = mach_vm_map(mach_task_self(), &shm, fs.shm_size, 0, VM_FLAGS_ANYWHERE, fs.shm_ro_entry, 0,
+                                       false, VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE);
+    if (result == KERN_SUCCESS) {
+        result = mach_vm_map(mach_task_self(), &ring, fs.ring_size, 0, VM_FLAGS_ANYWHERE, fs.ring_rw_entry, 0, false,
+                             VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    }
+    mach_port_deallocate(mach_task_self(), fs.shm_ro_entry);
+    mach_port_deallocate(mach_task_self(), fs.ring_rw_entry);
+    if (result != KERN_SUCCESS) {
+        if (shm) {
+            mach_vm_deallocate(mach_task_self(), shm, fs.shm_size);
+        }
+        (close)(fs.doorbell_fd);
+        (close)(fs.vnode_fd);
+        (close)(fs.image_ro_fd);
+        return -ENOMEM;
+    }
+    *link = (fs_link){
+        .shm = (fs_shm_header *)shm,
+        .shm_size = fs.shm_size,
+        .ring = (fs_ring_header *)ring,
+        .ring_size = fs.ring_size,
+        .doorbell_fd = fs.doorbell_fd,
+        .vnode_fd = fs.vnode_fd,
+        .image_fd = fs.image_ro_fd,
+    };
+    return 0;
+}
+
 int program_init(char **error_message) {
+    fs_clients_init(darwin_runtime.run_path, connect_volume);
     // The descriptors of the runner must leave the numbers of a program free.
     int error = init_files(error_message);
     if (error) {

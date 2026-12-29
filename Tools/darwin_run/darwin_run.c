@@ -256,13 +256,18 @@ int main(int argc, char **argv) {
   const char *login = nullptr;
   bool verbose = false;
   bool worker_mode = false;
+  // The format of a volume that does not exist yet.
+  swipterm_darwin_data_format format = SWIPTERM_DARWIN_DATA_FAKEFS;
   static const char usage[] =
-      "usage: darwin_run [-lw] [-u user] [-d directory] [-m host:guest[:ro]] "
+      "usage: darwin_run [-alw] [-u user] [-d directory] [-m host:guest[:ro]] "
       "[-U name:uid[:password]] [-s user] "
       "system data path [argument ...]\n";
   int option;
-  while ((option = getopt(argc, argv, "d:lm:s:u:U:w")) != -1) {
+  while ((option = getopt(argc, argv, "ad:lm:s:u:U:w")) != -1) {
     switch (option) {
+    case 'a':
+      format = SWIPTERM_DARWIN_DATA_APFS;
+      break;
     case 'w':
       worker_mode = true;
       break;
@@ -311,6 +316,16 @@ int main(int argc, char **argv) {
     fprintf(stderr, "darwin_run: %s\n", error);
     return 1;
   }
+  if (access(argv[optind + 1], F_OK) != 0 &&
+      swipterm_darwin_data_create(argv[optind + 1], format, &error) != 0) {
+    fprintf(stderr, "darwin_run: %s\n", error);
+    return 1;
+  }
+  if (swipterm_darwin_data_prepare(argv[optind], argv[optind + 1], nullptr,
+                                   nullptr, &error) != 0) {
+    fprintf(stderr, "darwin_run: %s\n", error);
+    return 1;
+  }
   for (int index = 0; index < user_count; ++index) {
     char *name = users[index];
     char *uid = strchr(name, ':');
@@ -325,7 +340,7 @@ int main(int argc, char **argv) {
     }
     char home[PATH_MAX];
     snprintf(home, sizeof(home), "/Users/%s", name);
-    if (swipterm_darwin_data_create_user(argv[optind], argv[optind + 1], name, name,
+    if (swipterm_darwin_data_create_user(argv[optind + 1], name, name,
                                          (uid_t)atoi(uid), 20, home, "/bin/zsh",
                                          password, true, &error) != 0 ||
         swipterm_darwin_data_create_home(argv[optind + 1], home + 1,

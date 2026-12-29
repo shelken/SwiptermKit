@@ -1,8 +1,11 @@
 #include "runner/filesystem/resolve.h"
 
 #include "runner/filesystem/root.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "shared/descriptors.h"
+#include "shared/fs_protocol.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -26,12 +29,8 @@ static bool resolve_at(int dirfd, const char *path, darwin_lookup lookup, darwin
     if (!darwin_guest_path_from_host(&darwin_runtime, path, guest)) {
         return resolved;
     }
-    if (resolved && lookup == LOOKUP_EXCLUSIVE) {
-        darwin_at at = darwin_node_location(node);
-        struct stat info;
-        if (fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
-            return true;
-        }
+    if (resolved && lookup == LOOKUP_EXCLUSIVE && darwin_node_occupied(node)) {
+        return true;
     }
     return darwin_node_resolve(&darwin_runtime, cred, "", AT_FDCWD, guest, lookup, node);
 }
@@ -84,11 +83,63 @@ bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char
     return darwin_node_sibling(source, new_name, target);
 }
 
-bool darwin_fd_resolve(int fd, darwin_node *node) {
+bool darwin_endpoint_find(const darwin_mounts *mounts, const char *host, darwin_vfd_file *file) {
+    dev_t device;
+    if (!fs_endpoint_parse(host, &device, &file->ino)) {
+        return false;
+    }
+    for (size_t index = 0; index < mounts->count; ++index) {
+        const darwin_mount *mount = mounts->entries[index];
+        if (mount->options.image != nullptr && mount->options.image_device == device) {
+            file->client = mount->options.image;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool darwin_fd_resolve(int fd, darwin_node *node, bool need_path) {
     if (node->mounts == nullptr) {
         node->mounts = darwin_mounts_acquire(&darwin_runtime);
     }
-    return darwin_node_locate(fd, node);
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_vfd_locate(node->mounts, fd, need_path, node);
+    }
+    if (darwin_node_locate(fd, node)) {
+        return true;
+    }
+    char host[PATH_MAX];
+    darwin_vfd_file file;
+    return node->mounts->locate != nullptr && fcntl(fd, F_GETPATH, host) == 0 &&
+           darwin_endpoint_find(node->mounts, host, &file) &&
+           darwin_vfd_locate_file(node->mounts, &file, need_path, node);
+}
+
+bool darwin_fd_find(int fd, darwin_node *node, bool need_path) {
+    if (!darwin_fd_visible(fd)) {
+        return false;
+    }
+    if (darwin_vfd_is_virtual(fd)) {
+        return darwin_fd_resolve(fd, node, need_path);
+    }
+    if (!need_path) {
+        return true;
+    }
+    if (fstat(fd, &node->host) != 0) {
+        return false;
+    }
+    int saved = errno;
+    node->exists = darwin_fd_resolve(fd, node, true);
+    errno = saved;
+    return true;
+}
+
+bool darwin_node_occupied(const darwin_node *node) {
+    DARWIN_NODE(current);
+    int saved = errno;
+    bool occupied = darwin_node_sibling(node, darwin_node_name(node), &current) && current.exists;
+    errno = saved;
+    return occupied;
 }
 
 dev_t darwin_mount_device(const char *path, int flags) {

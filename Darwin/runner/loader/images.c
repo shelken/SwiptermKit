@@ -1,5 +1,6 @@
 #include "runner/loader/image.h"
 
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/fixups.h"
 #include "runner/loader/host.h"
 #include "runner/loader/macho.h"
@@ -189,7 +190,7 @@ void darwin_image_detach_file(darwin_image *image) {
     image->chained_fixups = nullptr;
     image->dyld_info = nullptr;
     image->slice = nullptr;
-    munmap(image->file, image->file_size);
+    darwin_fd_unmap(image->file, image->file_size);
     image->file = nullptr;
     image->file_size = 0;
 }
@@ -214,7 +215,7 @@ void darwin_image_discard(darwin_image *image) {
 #endif
     }
     if (image->file != nullptr) {
-        munmap(image->file, image->file_size);
+        darwin_fd_unmap(image->file, image->file_size);
     }
     if (image->tlv_key != 0) {
         pthread_key_delete(image->tlv_key);
@@ -229,5 +230,6 @@ void darwin_image_discard(darwin_image *image) {
     free(image->rpaths);
     free(image->path);
     free(image->host_path);
+    free(image->real_path);
     free(image);
 }

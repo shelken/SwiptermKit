@@ -11,18 +11,18 @@ typedef enum {
 
 bool darwin_node_permits(const darwin_node *node, darwin_access access);
 bool darwin_node_permits_create(const darwin_node *node, mode_t type);
-bool darwin_node_at(const darwin_node *node, darwin_access access, darwin_at *at);
-bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
-                        darwin_at *at);
-bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node, darwin_at *at);
-bool darwin_node_lookup_host(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
-                             char host[PATH_MAX]);
+bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node);
+bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node);
 
 bool darwin_node_writable(const darwin_node *node, const char *operation);
 bool darwin_fd_writable(int fd, const char *operation, darwin_node *node);
 
 int darwin_node_stat(const darwin_node *node, struct stat *info);
 int darwin_node_access(const darwin_node *node, int mode, bool effective);
-void darwin_node_created(const darwin_node *node, mode_t mode);
+// What a new file at the node belongs to and allows. `mode` has the type.
+darwin_attr darwin_node_new_attr(const darwin_node *node, mode_t mode);
 // Gives the file at the host path `host`, which host code created, to the current user.
 void darwin_host_created(const char *host);
+// Around host code that can create a file or a directory at the host path `host`.
+void *darwin_creation_begin(const char *host);
+void darwin_creation_end(void *creation);

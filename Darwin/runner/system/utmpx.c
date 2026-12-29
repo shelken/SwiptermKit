@@ -1,10 +1,12 @@
 #include "shared/utmpx/utmpx.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/wtmpx.h"
 #include "shared/directory.h"
+#include "shared/log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,21 +15,33 @@
 #include <string.h>
 #include <unistd.h>
 
-FILE *darwin_utmpx_open(struct _utmpx *db) {
+static FILE *database_open(struct _utmpx *db) {
     const char *path = db->utfile ?: _PATH_UTMPX;
     int fd = shim_open(path, O_RDWR | O_CLOEXEC | O_CREAT, 0644);
     if (fd < 0) {
         fd = shim_open(path, O_RDONLY | O_CLOEXEC);
         db->readonly = fd >= 0;
     }
-    return fd < 0 ? nullptr : fdopen(fd, db->readonly ? "r" : "r+");
+    return fd < 0 ? nullptr : darwin_fdopen(fd, db->readonly ? "r" : "r+");
 }
 
-int darwin_wtmpx_open(darwin_container *) {
-    return shim_open("/private" DARWIN_WTMPX, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW_ANY);
+static int database_lock(struct _utmpx *db, int command, struct flock *range) {
+    return shim_fcntl(darwin_fileno(db->fp), command, range);
 }
 
-static struct _utmpx current = {.container = &darwin_runtime};
+static int history_append(const struct utmpx *record) {
+    int fd = shim_open("/private" DARWIN_WTMPX, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW_ANY);
+    if (fd < 0) {
+        return errno;
+    }
+    struct utmpx32 item;
+    darwin_utmpx_encode(record, &item);
+    int error = darwin_fd_write(fd, &item, sizeof(item)) == sizeof(item) ? 0 : errno;
+    shim_close(fd);
+    return error;
+}
+
+static struct _utmpx current = {.open = database_open, .lock = database_lock};
 static struct wtmp_reader history = {.fd = -1, .dir = -1};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -92,7 +106,14 @@ static struct utmpx *shim_pututxline(const struct utmpx *record) {
     } else if (current.utfile != nullptr) {
         result = darwin_pututxline(&current, &filled);
     } else {
-        result = darwin_utmpx_record(&current, &filled);
+        result = darwin_pututxline(&current, &filled);
+        int error = result != nullptr ? history_append(result) : 0;
+        if (error != 0) {
+            darwin_log("wtmpx: %s\n", strerror(error));
+        }
+        if (result != nullptr) {
+            darwin_utmpx_notify(&darwin_runtime);
+        }
     }
     pthread_mutex_unlock(&lock);
     return result;
@@ -178,7 +199,8 @@ DARWIN_SHIM(getlastlogxbyname)
 
 static struct lastlogx *shim_getlastlogx(uid_t uid, struct lastlogx *log) {
     char user[_UTX_USERSIZE];
-    return darwin_users_name(&darwin_runtime, uid, user, sizeof(user)) ? shim_getlastlogxbyname(user, log) : nullptr;
+    return darwin_users_name(&darwin_runtime, uid, user, sizeof(user)) == 0 ? shim_getlastlogxbyname(user, log)
+                                                                            : nullptr;
 }
 DARWIN_SHIM(getlastlogx)
 
@@ -241,6 +263,6 @@ static void shim_logwtmp(const char *line, const char *user, const char *host) {
         strncpy(record.ut_host, host, sizeof(record.ut_host));
     }
     gettimeofday(&record.ut_tv, nullptr);
-    darwin_wtmpx_append(&darwin_runtime, &record);
+    history_append(&record);
 }
 DARWIN_SHIM(logwtmp)

@@ -10,13 +10,13 @@ MODULE := $(OUT)/Frameworks/libdarwin_runner.dylib
 PARTS := guest host signed
 
 .PHONY: all test libraries $(PARTS:%=test-%)
-all: $(OUT)/worker $(OUT)/run $(OUT)/test $(OUT)/guest $(OUT)/library.dylib $(MODULE)
+all: $(OUT)/worker $(OUT)/run $(OUT)/test $(OUT)/guest $(OUT)/foundation $(OUT)/library.dylib $(MODULE)
 
 # SYSTEM names the directory of the macOS system.
 test: $(PARTS:%=test-%)
 
 $(PARTS:%=test-%): test-%: all
-	@$(OUT)/test $* $(OUT)/worker $(or $(SYSTEM),$(error SYSTEM is not set)) $(OUT)/guest $(OUT)/library.dylib
+	@$(OUT)/test $* $(OUT)/worker $(or $(SYSTEM),$(error SYSTEM is not set)) $(OUT)/guest $(OUT)/foundation $(OUT)/library.dylib
 
 libraries:
 	@$(MAKE) -C ../.. SDK=macosx workers
@@ -36,6 +36,10 @@ $(OUT)/run $(OUT)/test: $(OUT)/%: %.c host.c host.h libraries
 $(OUT)/guest: guest.c Makefile
 	@mkdir -p $(@D)
 	@$(CC) $(CFLAGS) $< -o $@
+
+$(OUT)/foundation: foundation.m Makefile
+	@mkdir -p $(@D)
+	@$(CC) $(CFLAGS) -fobjc-arc $< -framework Foundation -o $@
 
 $(OUT)/library.dylib: library.c Makefile
 	@mkdir -p $(@D)

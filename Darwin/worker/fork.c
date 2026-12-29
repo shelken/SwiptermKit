@@ -3,6 +3,7 @@
 #include "broker/protocol.h"
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/host.h"
 #include "runner/loader/image.h"
 #include "runner/loader/symbols.h"
@@ -10,6 +11,7 @@
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/system/ports.h"
+#include "shared/fs_client.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
@@ -264,7 +266,13 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         slot->service = (bool)darwin_self->service;
         slot->dyld_info = darwin_self->dyld_info;
         payload_state(&launch.state, slot, *mask);
-        error = payload_directory(&ports, AT_FDCWD);
+        error = darwin_vfd_export_transfer(true, &launch.state.transfer);
+        if (!error) {
+            launch.state.has_virtual_cwd = darwin_vfd_get_cwd(&(darwin_vfd_file){});
+            if (!launch.state.has_virtual_cwd) {
+                error = payload_directory(&ports, AT_FDCWD);
+            }
+        }
     }
     if (!error) {
         error = payload_open_files(&ports, &fds, &launch.state.fd_count, true);
@@ -306,6 +314,9 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
                                   .port_count = snapshot.port_count};
         error = darwin_client_fork(worker_process.broker, &payload, process);
         free(data);
+    }
+    if (error) {
+        fs_transfer_abort(launch.state.transfer);
     }
     if (error && slot) {
         darwin_slot_release(slot);
@@ -483,15 +494,23 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     const launch_fd *fds = (const launch_fd *)(launch + 1);
     const fork_region *regions = (const fork_region *)(fds + launch->state.fd_count);
     mach_port_t *ports = assignment->ports;
+    size_t cwd_ports = launch->state.has_virtual_cwd ? 0 : 1;
     mach_port_t code[CONTROL_CODE_MAPPINGS];
-    int error = map_memory(regions, launch->region_count, ports + 1 + launch->state.fd_count, code, error_message);
+    int error =
+        map_memory(regions, launch->region_count, ports + cwd_ports + launch->state.fd_count, code, error_message);
     if (error) {
         return error;
     }
     darwin_self = &darwin_runtime.registry->slots[launch->state.slot];
     ++worker_control->fork_generation;
     heap_restored();
-    error = payload_take_files(ports, fds, launch->state.fd_count, error_message);
+    // It is still the state of the other process.
+    darwin_vfd_post_fork_reset();
+    error = payload_take_files(ports, fds, launch->state.fd_count, launch->state.has_virtual_cwd, error_message);
+    if (!error) {
+        error = darwin_error(error_message, "receive", "the open files",
+                             darwin_vfd_import(worker_process.id, launch->state.transfer));
+    }
     if (!error) {
         error =
             darwin_error(error_message, "publish", "the process", darwin_slot_publish(darwin_self, worker_process.id));

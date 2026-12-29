@@ -1,13 +1,23 @@
+#include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
+#include "runner/system/locale.h"
 
+#include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
+#include <locale.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <ttyent.h>
+#include <unistd.h>
+#include <xlocale.h>
 
 static void shim___clear_cache(void *begin, void *end) {
     if ((uintptr_t)end > (uintptr_t)begin) {
@@ -105,3 +115,86 @@ static char *shim_strchrnul(const char *string, int character) {
     return (char *)string;
 }
 DARWIN_SHIM(strchrnul)
+
+// MARK: - Messages that libc writes to a descriptor by itself
+
+static int shim_vdprintf(int fd, const char *format, va_list arguments) {
+    char *text;
+    int length = vasprintf(&text, format, arguments);
+    if (length < 0) {
+        return -1;
+    }
+    int written = 0;
+    while (written < length) {
+        ssize_t count = darwin_fd_write(fd, text + written, (size_t)(length - written));
+        if (count < 0) {
+            length = -1;
+        } else {
+            written += (int)count;
+        }
+    }
+    free(text);
+    return length;
+}
+DARWIN_SHIM(vdprintf)
+
+static int shim_dprintf(int fd, const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    int length = shim_vdprintf(fd, format, arguments);
+    va_end(arguments);
+    return length;
+}
+DARWIN_SHIM(dprintf)
+
+static void write_message(const char *prefix, const char *message) {
+    bool prefixed = prefix != nullptr && *prefix != '\0';
+    shim_dprintf(STDERR_FILENO, "%s%s%s\n", prefixed ? prefix : "", prefixed ? ": " : "", message);
+}
+
+static void shim_perror(const char *prefix) {
+    write_message(prefix, strerror(errno));
+}
+DARWIN_SHIM(perror)
+
+static void shim_psignal(int number, const char *prefix) {
+    char unknown[32];
+    snprintf(unknown, sizeof(unknown), "Unknown signal: %d", number);
+    write_message(prefix, number >= 0 && number < NSIG ? sys_siglist[number] : unknown);
+}
+DARWIN_SHIM(psignal)
+
+static void shim_psiginfo(const siginfo_t *info, const char *prefix) {
+    shim_psignal(info->si_signo, prefix);
+}
+DARWIN_SHIM(psiginfo)
+
+#ifndef DARWIN_WORKER
+[[noreturn]] static void shim___assert_rtn(const char *function, const char *file, int line, const char *expression) {
+    if (darwin_vfd_is_virtual(STDERR_FILENO)) {
+        if (function == (const char *)-1) {
+            fprintf(stderr, "Assertion failed: %s, file %s, line %d.\n", expression, file, line);
+        } else {
+            fprintf(stderr, "Assertion failed: (%s), function %s, file %s, line %d.\n", expression, function, file,
+                    line);
+        }
+        abort();
+    }
+    __assert_rtn(function, file, line, expression);
+}
+DARWIN_SHIM(__assert_rtn)
+#endif
+
+#ifndef DARWIN_WORKER
+static char *shim_setlocale(int category, const char *locale) {
+    darwin_locale_prepare(locale);
+    return setlocale(category, locale);
+}
+DARWIN_SHIM(setlocale)
+#endif
+
+static locale_t shim_newlocale(int mask, const char *locale, locale_t base) {
+    darwin_locale_prepare(locale);
+    return newlocale(mask, locale, base);
+}
+DARWIN_SHIM(newlocale)

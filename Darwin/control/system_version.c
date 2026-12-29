@@ -1,33 +1,37 @@
 #include "control/system.h"
 
+#include "control/data.h"
 #include "shared/container.h"
 #include "shared/identity.h"
+#include "shared/volume.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 
-int darwin_system_digest(const darwin_container *container, char digest[static DARWIN_SYSTEM_DIGEST_SIZE]) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/digest", container->system_path);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+int darwin_system_digest_of(const darwin_data *system, char digest[static DARWIN_SYSTEM_DIGEST_SIZE]) {
+    DARWIN_NODE(node);
+    if (!darwin_data_resolve(system, "/digest", &node)) {
         return errno;
     }
-    ssize_t length = read(fd, digest, DARWIN_SYSTEM_DIGEST_SIZE - 1);
-    int code = length < 0 ? errno : 0;
-    close(fd);
+    if (!node.exists) {
+        return ENOENT;
+    }
+    ssize_t length = darwin_node_ops(&node)->read_at(&node, digest, DARWIN_SYSTEM_DIGEST_SIZE - 1, 0);
     if (length < 0) {
         digest[0] = '\0';
-        return code;
+        return errno;
     }
     while (length > 0 && (digest[length - 1] == '\n' || digest[length - 1] == '\r')) {
         --length;
     }
     digest[length] = '\0';
     return length > 0 ? 0 : EINVAL;
+}
+
+int darwin_system_digest(const darwin_container *container, char digest[static DARWIN_SYSTEM_DIGEST_SIZE]) {
+    return darwin_system_digest_of(container->system, digest);
 }
 
 static void system_build_id(const char *digest, uuid_string_t text) {

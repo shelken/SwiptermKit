@@ -1,12 +1,14 @@
+#include "runner/filesystem/kqueue.h"
 #include "runner/filesystem/mounts.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/objc.h"
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "shared/directory.h"
+#include "shared/fs_client.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
-#include "worker/events.h"
 #include "worker/fork.h"
 #include "worker/shim.h"
 #include "worker/loop.h"
@@ -75,12 +77,13 @@ static void perform(darwin_assignment *assignment) {
         }
         darwin_log("darwin worker: %s\n", message ?: strerror(error));
         darwin_client_assignment_dispose(&current);
+        program_close_files(false);
+        program_end_session();
         bool recycle;
         if (darwin_client_fail(worker_process.broker, error, message, !worker_tainted, &recycle) != 0 || !recycle) {
             (_exit)(0);
         }
         free(message);
-        program_close_files(false);
         break;
     }
     case LOOP_REPLACE:
@@ -199,19 +202,22 @@ static void take_over(void) {
             pause();
         }
     }
-    events_lock();
+    darwin_kqueue_lock();
     threads_suspend(true);
-    events_unlock();
+    darwin_kqueue_unlock();
 }
 
 [[noreturn]] static void finish(int status) {
+    darwin_objc_discard_replacements();
     take_over();
     signals_pause();
-    program_close_files(false);
-    if (worker_tainted) {
-        darwin_objc_discard_replacements();
-    } else if (!threads_all_exited()) {
+    bool exited = threads_all_exited();
+    if (!exited) {
         worker_taint();
+    }
+    if (exited) {
+        program_close_files(false);
+        program_end_session();
     }
     bool recycle;
     int error = darwin_client_exit(worker_process.broker, status, !worker_tainted, &recycle);
@@ -283,12 +289,21 @@ int worker_exec(const darwin_jit_traits *jit) {
     launch_fd *fds = nullptr;
     payload_ports ports = {};
     payload_state(&launch.state, darwin_self, mask);
-    int error = payload_directory(&ports, AT_FDCWD);
+    int error = darwin_vfd_export_transfer(false, &launch.state.transfer);
+    if (!error) {
+        launch.state.has_virtual_cwd = darwin_vfd_get_cwd(&(darwin_vfd_file){});
+        if (!launch.state.has_virtual_cwd) {
+            error = payload_directory(&ports, AT_FDCWD);
+        }
+    }
     if (!error) {
         error = payload_open_files(&ports, &fds, &launch.state.fd_count, false);
     }
     if (!error) {
         error = worker_exec_move(&launch, fds, &ports);
+    }
+    if (error) {
+        fs_transfer_abort(launch.state.transfer);
     }
     payload_ports_free(&ports);
     free(fds);

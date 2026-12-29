@@ -1,15 +1,21 @@
 #include "runner/loader/classes.h"
 
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/host.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
-#include "shared/files.h"
 #include "shared/log.h"
+#include "shared/namespace.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char class_prefix[] = "_OBJC_CLASS_$_";
@@ -105,11 +111,20 @@ static const char *class_string(uint32_t offset) {
 
 static const class_record *class_definition(const char *library, const char *name) {
     if (hierarchy == nullptr) {
-        char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/usr/share/objc-classes", darwin_runtime.system_path);
-        void *data;
-        size_t size;
-        int error = darwin_map_file(path, &data, &size);
+        static const char path[] = "/usr/share/objc-classes";
+        int fd = darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC);
+        struct stat info;
+        void *data = MAP_FAILED;
+        int error = fd < 0 ? errno
+                           : (darwin_vfd_is_virtual(fd) ? darwin_vfd_fstat(fd, &info) : fstat(fd, &info)) != 0 ? errno
+                                                                                                               : 0;
+        if (error == 0) {
+            data = info.st_size > 0 ? darwin_fd_map(fd, (size_t)info.st_size) : MAP_FAILED;
+            error = data == MAP_FAILED ? (errno ?: EINVAL) : 0;
+        }
+        if (fd >= 0) {
+            shim_close(fd);
+        }
         if (error) {
             darwin_log("dyld: cannot read %s: %s\n", path, strerror(error));
             _exit(127);

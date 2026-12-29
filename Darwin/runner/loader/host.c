@@ -1,6 +1,10 @@
 #include "runner/loader/host.h"
 
+#include "runner/filesystem/foundation.h"
+#include "runner/filesystem/host_calls.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
+#include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
@@ -10,6 +14,7 @@
 #include <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <uuid/uuid.h>
 
 // From <mach-o/dyld_priv.h>
@@ -188,6 +193,15 @@ void darwin_host_library_map(darwin_host_library *library, bool local) {
         library->load_order = darwin_next_load_order();
         library->local = local;
         TAILQ_INSERT_TAIL(&darwin_mapped_hosts, library, mapping);
+        if (library->handle != darwin_libsystem_handle) {
+            darwin_host_calls_install();
+            darwin_foundation_install();
+        }
+        // Either writes messages to the standard error by itself.
+        if (strstr(library->path, "/CoreFoundation.framework/") != nullptr ||
+            strcmp(library->path, "/usr/lib/swift/libswiftCore.dylib") == 0) {
+            darwin_vfd_use_host(STDERR_FILENO);
+        }
     } else if (!local) {
         library->local = false;
     }

@@ -1,11 +1,9 @@
 #include "control/launchd.h"
-#include "control/mount.h"
 #include "shared/container.h"
 #include "shared/log.h"
-#include "shared/metadata.h"
-#include "shared/namespace.h"
 #include "shared/ports.h"
 #include "shared/socket_address.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -110,67 +108,85 @@ static int socket_type(xpc_object_t options) {
                                                                                           : SOCK_STREAM;
 }
 
-static void set_owner(darwin_container *container, const char *path, const darwin_attr *attr) {
-    DARWIN_NODE(node);
-    if (darwin_namespace_resolve(container, path, false, &node) && node.exists) {
-        darwin_meta_set(node.mount, -1, node.rel, &node.host, attr);
-    }
-}
-
 static darwin_attr domain_owner(const launch_domain *domain, mode_t mode) {
     darwin_attr attr = {.mode = mode};
     char user[256];
     darwin_cred cred;
-    if (domain->uid != LAUNCH_SYSTEM && darwin_users_name(domain->server->container, domain->uid, user, sizeof(user)) &&
-        darwin_users_login(domain->server->container, user, &cred)) {
+    if (domain->uid != LAUNCH_SYSTEM &&
+        darwin_users_name(domain->server->container, domain->uid, user, sizeof(user)) == 0 &&
+        darwin_users_login(domain->server->container, user, &cred) == 0) {
         attr.uid = cred.uid;
         attr.gid = cred.groups[0];
     }
     return attr;
 }
 
+// Returns an error code. `host` is where the host has the socket.
+static int socket_attach(const darwin_container *container, int fd, int type, const char *host, bool listens) {
+    darwin_socket_address address;
+    int error = darwin_socket_address_set(container->registry->socket_dir, host, &address);
+    if (error != 0) {
+        return error;
+    }
+    if (!darwin_socket_address_enter(&address)) {
+        return errno;
+    }
+    const struct sockaddr *target = (const struct sockaddr *)&address.storage;
+    if ((listens ? bind(fd, target, address.length) : connect(fd, target, address.length)) != 0 ||
+        (listens && type != SOCK_DGRAM && listen(fd, SOMAXCONN) != 0)) {
+        error = errno;
+    }
+    darwin_socket_address_leave(&address);
+    return error;
+}
+
+static int listener_make(const launch_job *job, xpc_object_t options, darwin_node *node, int fd, int type) {
+    const darwin_container *container = job->domain->server->container;
+    if ((node->mount->options.flags & MNT_RDONLY) != 0) {
+        return EROFS;
+    }
+    mode_t mode = xpc_dictionary_get_value(options, "SockPathMode")
+                      ? (mode_t)xpc_dictionary_get_int64(options, "SockPathMode") & ALLPERMS
+                      : 0755;
+    darwin_attr attr = domain_owner(job->domain, S_IFSOCK | mode);
+    if (job->domain->uid == LAUNCH_SYSTEM) {
+        attr.uid = (uid_t)xpc_dictionary_get_int64(options, "SockPathOwner");
+        attr.gid = (gid_t)xpc_dictionary_get_int64(options, "SockPathGroup");
+    }
+    const darwin_volume_ops *ops = node->mount->ops;
+    if (node->exists && ops->remove(node, false) != 0) {
+        return errno;
+    }
+    return ops->make_socket(node, &attr,
+                            ^(const char *host) {
+                                errno = socket_attach(container, fd, type, host, true);
+                                return errno == 0 ? 0 : -1;
+                            }) == 0
+               ? 0
+               : errno;
+}
+
 static int open_file(launch_job *job, const char *name, xpc_object_t options, const char *path) {
     darwin_container *container = job->domain->server->container;
-    char host[PATH_MAX];
-    darwin_socket_address address;
     bool listens = passive(options);
-    int error = swipterm_darwin_host_path(container, path, true, listens, host)
-                    ?: darwin_socket_address_set(container->registry->socket_dir, host, &address);
-    if (error) {
-        return error;
+    DARWIN_NODE(node);
+    if (!darwin_namespace_resolve(container, path, true, &node)) {
+        return errno;
     }
     int type = socket_type(options);
     int fd = socket(AF_UNIX, type, 0);
     if (fd < 0) {
         return errno;
     }
-    if (listens) {
-        unlink(host);
-    }
-    const struct sockaddr *target = (const struct sockaddr *)&address.storage;
-    if (!darwin_socket_address_enter(&address)) {
-        error = errno;
-    } else {
-        if ((listens ? bind(fd, target, address.length) : connect(fd, target, address.length)) != 0 ||
-            (listens && type != SOCK_DGRAM && listen(fd, SOMAXCONN) != 0)) {
-            error = errno;
-        }
-        darwin_socket_address_leave(&address);
-    }
-    if (error) {
+    char host[PATH_MAX];
+    int error = listens                                       ? listener_make(job, options, &node, fd, type)
+                : !node.exists                                ? ENOENT
+                : !S_ISSOCK(node.host.st_mode)                ? ENOTSOCK
+                : node.mount->ops->endpoint(&node, host) != 0 ? errno
+                                                              : socket_attach(container, fd, type, host, false);
+    if (error != 0) {
         close(fd);
         return error;
-    }
-    if (listens) {
-        mode_t mode = xpc_dictionary_get_value(options, "SockPathMode")
-                          ? (mode_t)xpc_dictionary_get_int64(options, "SockPathMode") & ALLPERMS
-                          : 0755;
-        darwin_attr attr = domain_owner(job->domain, S_IFSOCK | mode);
-        if (job->domain->uid == LAUNCH_SYSTEM) {
-            attr.uid = (uid_t)xpc_dictionary_get_int64(options, "SockPathOwner");
-            attr.gid = (gid_t)xpc_dictionary_get_int64(options, "SockPathGroup");
-        }
-        set_owner(container, path, &attr);
     }
     socket_add(job, name, listens ? path : nullptr, fd, listens);
     return 0;
@@ -185,14 +201,15 @@ static int open_secure(launch_job *job, const char *name, xpc_object_t options, 
         path[length++] = letters[arc4random_uniform(sizeof(letters) - 1)];
     }
     darwin_container *container = job->domain->server->container;
-    int error = swipterm_darwin_make_directory(container, path, 0700, false);
-    if (error) {
-        return error;
-    }
     darwin_attr attr = domain_owner(job->domain, S_IFDIR | 0700);
-    set_owner(container, path, &attr);
+    {
+        DARWIN_NODE(node);
+        if (!darwin_namespace_resolve(container, path, true, &node) || node.mount->ops->make(&node, &attr) != 0) {
+            return errno;
+        }
+    }
     snprintf(path + length, sizeof(path) - length, "/%s", name);
-    error = open_file(job, name, options, path);
+    int error = open_file(job, name, options, path);
     if (!error) {
         xpc_dictionary_set_string(job->domain->environment, key, path);
     }
@@ -315,10 +332,11 @@ void launch_sockets_close(launch_job *job) {
             dispatch_source_cancel(socket->lost);
             dispatch_release(socket->lost);
         }
-        char host[PATH_MAX];
-        if (socket->path &&
-            swipterm_darwin_host_path(job->domain->server->container, socket->path, true, true, host) == 0) {
-            unlink(host);
+        if (socket->path) {
+            DARWIN_NODE(node);
+            if (darwin_namespace_resolve(job->domain->server->container, socket->path, true, &node) && node.exists) {
+                node.mount->ops->remove(&node, false);
+            }
         }
         free(socket->name);
         free(socket->path);

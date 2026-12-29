@@ -115,7 +115,7 @@ public final class DarwinSigner: @unchecked Sendable {
     }
 
     fileprivate func sign(
-        _ source: Int32,
+        _ source: UnsafePointer<darwin_code_source>?,
         offset: off_t,
         size: Int,
         signed: UnsafeMutablePointer<Int32>?,

@@ -5,8 +5,7 @@
 #include "shared/container.h"
 #include "shared/files.h"
 #include "shared/log.h"
-#include "shared/metadata.h"
-#include "shared/namespace.h"
+#include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +16,10 @@
 
 static const dev_t mount_device_base = 0x01000010;
 
+static dev_t device_allocate(darwin_container *container) {
+    return mount_device_base + container->vfs.next_device++;
+}
+
 static bool mount_extensible(const darwin_mount *mount) {
     return mount->options.mount_points || (mount->options.flags & MNT_RDONLY) == 0;
 }
@@ -25,29 +28,11 @@ static int node_make(darwin_node *node, mode_t mode, char ***made, size_t *made_
     if (!mount_extensible(node->mount)) {
         return EROFS;
     }
-    char host[PATH_MAX];
-    if (darwin_node_host_path(node, host) != 0) {
+    if (darwin_node_ops(node)->make(node, &(darwin_attr){.mode = mode}) != 0) {
         return errno;
     }
-    mode_t host_mode = darwin_meta_host_mode(mode);
-    if (S_ISDIR(mode)) {
-        if (mkdirat(node->mount->fd, node->rel, host_mode) != 0) {
-            return errno;
-        }
-    } else {
-        int fd = openat(node->mount->fd, node->rel, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, host_mode);
-        if (fd < 0) {
-            return errno;
-        }
-        close(fd);
-    }
-    if (fstatat(node->mount->fd, node->rel, &node->host, AT_SYMLINK_NOFOLLOW) == 0) {
-        node->exists = true;
-        darwin_attr attr = {.mode = mode};
-        darwin_meta_set(node->mount, -1, node->rel, &node->host, &attr);
-    }
     *made = realloc(*made, (*made_count + 1) * sizeof(char *));
-    (*made)[(*made_count)++] = strdup(host);
+    (*made)[(*made_count)++] = strdup(node->guest);
     return 0;
 }
 
@@ -116,21 +101,15 @@ int darwin_namespace_provide(darwin_container *container, const char *guest, con
     if (!mount_extensible(node.mount)) {
         return EROFS;
     }
-    error = darwin_file_provide(node.mount->fd, node.rel, content, size, darwin_meta_host_mode(S_IFREG | mode));
-    if (error == 0 && fstatat(node.mount->fd, node.rel, &node.host, AT_SYMLINK_NOFOLLOW) == 0) {
-        darwin_attr attr = {.mode = S_IFREG | mode};
-        darwin_meta_set(node.mount, -1, node.rel, &node.host, &attr);
-    }
-    return error;
+    return darwin_node_store(&node, &(darwin_attr){.mode = S_IFREG | mode}, content, size);
 }
 
-static void mount_point_remove(darwin_mount *mount) {
+static void mount_point_remove(darwin_container *container, darwin_mount *mount) {
     for (size_t index = mount->made_count; index > 0; --index) {
-        const char *host = mount->made[index - 1];
-        struct stat info;
-        bool removed = lstat(host, &info) == 0 &&
-                       (S_ISDIR(info.st_mode) ? rmdir(host) == 0 : info.st_size == 0 && unlink(host) == 0);
-        if (!removed) {
+        DARWIN_NODE(node);
+        if (!darwin_namespace_resolve(container, mount->made[index - 1], false, &node) || !node.exists ||
+            darwin_node_is_mount_point(&node) || (S_ISREG(node.host.st_mode) && node.host.st_size != 0) ||
+            darwin_node_ops(&node)->remove(&node, S_ISDIR(node.host.st_mode)) != 0) {
             break;
         }
     }
@@ -144,9 +123,13 @@ static int publish(darwin_container *container, const darwin_mounts *mounts, cha
         darwin_mount_record *record = &records[i];
         *record = (darwin_mount_record){
             .device = mount->device,
+            .image_device = options->image_device,
             .flags = options->flags,
             .metadata = options->metadata,
             .fd_directory = options->fd_directory,
+            .host_files = mount->ops->host_files,
+            .system = options->system,
+            .root_ino = mount->root_ino,
             .owner = options->owner,
             .group = options->group,
             .directory = mount->directory,
@@ -154,9 +137,6 @@ static int publish(darwin_container *container, const darwin_mounts *mounts, cha
         };
         strcpy(record->guest, mount->guest);
         strcpy(record->host, mount->host);
-        if (options->manifest_prefix != nullptr) {
-            strcpy(record->manifest_prefix, options->manifest_prefix);
-        }
         while (mounts->entries[record->volume] != mount->volume) {
             ++record->volume;
         }
@@ -213,44 +193,74 @@ static int mount_replace(darwin_container *container, const char *guest, darwin_
     return 0;
 }
 
-int darwin_mount_add(darwin_container *container, const char *host_path, const char *guest_path,
-                     const darwin_mount_options *options, char **error_message) {
-    char host[PATH_MAX];
-    struct stat info;
-    if (realpath(host_path, host) == nullptr || stat(host, &info) != 0) {
-        return darwin_error(error_message, "stat", host_path, errno);
-    }
+static int mount_create(const char *source, const darwin_mount_options *options, darwin_mount **out,
+                        char **error_message) {
     darwin_mount *mount = calloc(1, sizeof(*mount));
     atomic_init(&mount->refs, 1);
-    mount->manifest = container->vfs.manifest;
-    mount->host = strdup(host);
-    mount->host_length = strlen(host);
-    mount->directory = S_ISDIR(info.st_mode);
+    mount->fd = -1;
     mount->options = *options;
-    mount->options.manifest_prefix = options->manifest_prefix == nullptr ? nullptr : strdup(options->manifest_prefix);
+    mount->ops = options->ops ?: &darwin_host_volume;
+    char host[PATH_MAX];
+    if (mount->ops->host_files) {
+        struct stat info;
+        if (realpath(source, host) == nullptr || stat(host, &info) != 0) {
+            int error = errno;
+            darwin_mount_release(mount);
+            return darwin_error(error_message, "stat", source, error);
+        }
+        mount->directory = S_ISDIR(info.st_mode);
+        source = host;
+    }
+    mount->host = strdup(source);
+    mount->host_length = strlen(source);
+    int error = mount->ops->attach(mount, error_message);
+    if (error != 0) {
+        darwin_mount_release(mount);
+        return darwin_error(error_message, "mount", source, error);
+    }
+    *out = mount;
+    return 0;
+}
+
+int darwin_mount_alone(const char *source, const darwin_mount_options *options, darwin_mounts **out,
+                       char **error_message) {
+    darwin_mount *mount;
+    int error = mount_create(source, options, &mount, error_message);
+    if (error != 0) {
+        return error;
+    }
+    mount->guest = strdup("");
+    mount->volume = mount;
+    mount->device = options->device;
+    *out = darwin_mounts_create(1);
+    darwin_mounts_insert(*out, mount);
+    return 0;
+}
+
+int darwin_mount_add(darwin_container *container, const char *source, const char *guest_path,
+                     const darwin_mount_options *options, char **error_message) {
+    darwin_mount *mount;
+    int error = mount_create(source, options, &mount, error_message);
+    if (error != 0) {
+        return error;
+    }
     char guest[DARWIN_PATH_MAX];
     pthread_mutex_lock(&container->vfs.lock);
-    int error = darwin_mount_open(mount, error_message);
-    if (error == 0) {
-        error = path_make(container, guest_path, mount->directory, guest, &mount->made, &mount->made_count);
-        if (error != 0) {
-            darwin_error(error_message, "make the mount point", guest_path, error);
-            mount_point_remove(mount);
-        }
-    }
-    if (error == 0) {
+    error = path_make(container, guest_path, mount->directory, guest, &mount->made, &mount->made_count);
+    if (error != 0) {
+        darwin_error(error_message, "make the mount point", guest_path, error);
+        mount_point_remove(container, mount);
+    } else {
+        const darwin_mounts *mounts = atomic_load(&container->vfs.mounts);
         mount->guest = strdup(guest);
         mount->guest_length = strlen(guest);
-        mount->volume = options->volume == nullptr
-                            ? mount
-                            : darwin_mount_covering(atomic_load(&container->vfs.mounts), options->volume);
-        mount->device = mount->volume != mount ? mount->volume->device :
-                        options->device ?: mount_device_base + container->vfs.next_device++;
-        bool busy = options->device != 0 &&
-                    strcmp(darwin_mount_covering(atomic_load(&container->vfs.mounts), guest)->guest, guest) == 0;
+        mount->volume = options->volume == nullptr ? mount : darwin_mount_covering(mounts, options->volume);
+        mount->device = mount->volume != mount ? mount->volume->device : options->device ?: device_allocate(container);
+        bool busy = mounts != nullptr && options->device != 0 &&
+                    strcmp(darwin_mount_covering(mounts, guest)->guest, guest) == 0;
         error = busy ? EBUSY : mount_replace(container, guest, mount, error_message);
         if (error != 0) {
-            mount_point_remove(mount);
+            mount_point_remove(container, mount);
         }
     }
     darwin_mount_release(mount);
@@ -276,7 +286,7 @@ int swipterm_darwin_mount(darwin_container *container, const char *host_path, co
 static int unmount_locked(darwin_container *container, darwin_mount *mount) {
     int error = mount_replace(container, mount->guest, nullptr, nullptr);
     if (!error) {
-        mount_point_remove(mount);
+        mount_point_remove(container, mount);
     }
     return error;
 }

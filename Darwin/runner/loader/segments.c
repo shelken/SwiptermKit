@@ -1,3 +1,4 @@
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
 #include "runner/loader/signature.h"
 #include "runner/state.h"
@@ -34,8 +35,30 @@ static int protect_zero_pages(uint8_t *address, const struct segment_command_64 
                : 0;
 }
 
-static int map_file(const darwin_mapping *mapping, uint8_t *address, const struct segment_command_64 *segment,
-                    bool is_code) {
+static int map_slice_data(const darwin_mapping *mapping, uint8_t *address, const uint8_t *source, size_t filesize,
+                          int initprot) {
+    size_t length = DARWIN_PAGE_ROUND(filesize);
+#ifdef DARWIN_WORKER
+    if (mapping->slot_base != 0) {
+        int error = arena_map_image_data(address, length, PROT_READ | PROT_WRITE, -1, 0);
+        if (error != 0) {
+            return error;
+        }
+    } else if (mmap(address, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        return errno;
+    }
+#else
+    (void)mapping;
+    if (mmap(address, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        return errno;
+    }
+#endif
+    memcpy(address, source, filesize);
+    return initprot != (PROT_READ | PROT_WRITE) && mprotect(address, length, initprot) != 0 ? errno : 0;
+}
+
+static int map_file(const darwin_image *image, const darwin_mapping *mapping, uint8_t *address,
+                    const struct segment_command_64 *segment, bool is_code) {
     if (segment->filesize == 0) {
         return 0;
     }
@@ -48,6 +71,9 @@ static int map_file(const darwin_mapping *mapping, uint8_t *address, const struc
         }
         return arena_map_code(address, segment->filesize, segment->initprot, mapping->fd, offset);
     }
+    if (darwin_vfd_is_virtual(mapping->source_fd)) {
+        return map_slice_data(mapping, address, image->slice + segment->fileoff, segment->filesize, segment->initprot);
+    }
     off_t offset = mapping->source_slice_offset + (off_t)segment->fileoff;
     if (mapping->slot_base != 0) {
         return arena_map_image_data(address, segment->filesize, segment->initprot, mapping->source_fd, offset);
@@ -58,6 +84,9 @@ static int map_file(const darwin_mapping *mapping, uint8_t *address, const struc
                : 0;
 #else
     (void)is_code;
+    if (darwin_vfd_is_virtual(mapping->fd)) {
+        return map_slice_data(mapping, address, image->slice + segment->fileoff, segment->filesize, segment->initprot);
+    }
     off_t offset = mapping->slice_offset + (off_t)segment->fileoff;
     return mmap(address, segment->filesize, segment->initprot, MAP_PRIVATE | MAP_FIXED, mapping->fd, offset) ==
                    MAP_FAILED
@@ -92,8 +121,9 @@ static int map_copy(const darwin_image *image, const darwin_mapping *mapping, ui
     return mprotect(address, size, segment->initprot) == 0 ? 0 : errno;
 }
 
-static int map_data(const darwin_mapping *mapping, uint8_t *address, const struct segment_command_64 *segment) {
-    int error = map_file(mapping, address, segment, false);
+static int map_data(const darwin_image *image, const darwin_mapping *mapping, uint8_t *address,
+                    const struct segment_command_64 *segment) {
+    int error = map_file(image, mapping, address, segment, false);
     if (error == 0) {
         error = protect_zero_pages(address, segment);
     }
@@ -141,7 +171,7 @@ static int map_segments(darwin_image *image, const darwin_mapping *mapping, bool
         char name[sizeof(segment->segname) + 1];
         strlcpy(name, segment->segname, sizeof(name));
         if ((segment->initprot & PROT_EXEC) == 0) {
-            int error = map_data(mapping, address, segment);
+            int error = map_data(image, mapping, address, segment);
             if (error != 0) {
 #ifdef DARWIN_WORKER
                 if (mapped_exec) {
@@ -158,7 +188,7 @@ static int map_segments(darwin_image *image, const darwin_mapping *mapping, bool
         }
 #endif
         if (from_file && segment->filesize != 0) {
-            int error = map_file(mapping, address, segment, true);
+            int error = map_file(image, mapping, address, segment, true);
             bool denied = error == 0 && !region_is_executable(address);
             if (denied) {
                 error = EPERM;
@@ -232,7 +262,8 @@ static int map_segments(darwin_image *image, const darwin_mapping *mapping, bool
     }
 #ifdef DARWIN_WORKER
     if (persistent_ok) {
-        int error = arena_commit_persistent_image(mapping->image_id, &mapping->source_key, mapping->fd);
+        int error =
+            arena_commit_persistent_image(mapping->image_id, &mapping->source_key, mapping->fd, mapping->slice_offset);
         if (error != 0) {
             worker_taint();
             return darwin_error(error_message, "record", "the code mapping", error);
@@ -259,8 +290,22 @@ int darwin_image_map(darwin_image *image, int fd, char **error_message) {
     };
     int error =
         darwin_mapping_prepare == nullptr ? ENOTSUP : darwin_mapping_prepare(image, fd, &mapping, error_message);
+    int backing_fd = -1;
+    off_t backing_offset = 0;
+    if ((error == ENOTSUP || (error == 0 && mapping.fd == fd)) &&
+        darwin_vfd_single_extent(fd, image->file_size, &backing_fd, &backing_offset)) {
+        mapping.fd = backing_fd;
+        mapping.slice_offset = backing_offset + (image->slice - image->file);
+#ifdef DARWIN_WORKER
+        if (mapping.source_fd == fd) {
+            mapping.source_fd = backing_fd;
+            mapping.source_slice_offset = mapping.slice_offset;
+        }
+#endif
+    }
     if (error == ENOTSUP) {
-        return map_segments(image, &mapping, darwin_signature_register(image, fd), error_message);
+        return map_segments(image, &mapping, darwin_signature_register(image, mapping.fd, mapping.slice_offset),
+                            error_message);
     }
     if (error != 0) {
         return darwin_error(error_message, "sign", "the file", error);
@@ -268,11 +313,11 @@ int darwin_image_map(darwin_image *image, int fd, char **error_message) {
     bool from_file = true;
 #ifdef DARWIN_WORKER
     if (!mapping.exec_cached && mapping.allow_anonymous) {
-        from_file = darwin_signature_register(image, mapping.fd);
+        from_file = darwin_signature_register(image, mapping.fd, mapping.slice_offset);
     }
 #endif
     error = map_segments(image, &mapping, from_file, error_message);
-    if (mapping.fd != fd) {
+    if (mapping.fd != fd && mapping.fd != backing_fd) {
         (close)(mapping.fd);
     }
     return error;

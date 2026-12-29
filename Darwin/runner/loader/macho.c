@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/vfd.h"
 #include "runner/loader/signature.h"
 #include "runner/shim.h"
 #include "runner/state.h"
@@ -133,16 +134,16 @@ static int shim_macho_for_each_slice_in_fd(int fd, slice_callback callback) {
         return EBADF;
     }
     struct stat info;
-    if (fstat(fd, &info) != 0) {
+    if (shim_fstat(fd, &info) != 0) {
         return errno;
     }
     size_t size = (size_t)info.st_size;
-    void *data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    void *data = darwin_fd_map(fd, size);
     if (data == MAP_FAILED) {
         return errno;
     }
     int error = visit_slices(data, size, callback);
-    munmap(data, size);
+    darwin_fd_unmap(data, size);
     return error;
 }
 DARWIN_SHIM(macho_for_each_slice_in_fd)
@@ -153,7 +154,7 @@ static int shim_macho_for_each_slice(const char *path, slice_callback callback) 
         return errno;
     }
     int error = shim_macho_for_each_slice_in_fd(fd, callback);
-    close(fd);
+    shim_close(fd);
     return error;
 }
 DARWIN_SHIM(macho_for_each_slice)
@@ -261,7 +262,7 @@ int darwin_check_executable(int fd, void *page, size_t length, size_t file_size,
         return error;
     }
     if (offset) {
-        ssize_t n = pread(fd, page, DARWIN_PAGE_SIZE, (off_t)offset);
+        ssize_t n = darwin_fd_pread(fd, page, DARWIN_PAGE_SIZE, (off_t)offset);
         if (n < 0) {
             return errno;
         }
@@ -291,7 +292,7 @@ int darwin_check_executable(int fd, void *page, size_t length, size_t file_size,
 
 int darwin_image_read(darwin_image *image, int fd) {
     struct stat st;
-    if (fstat(fd, &st) < 0) {
+    if (shim_fstat(fd, &st) < 0) {
         return errno;
     }
     if (st.st_size < (off_t)sizeof(*image->header)) {
@@ -302,7 +303,7 @@ int darwin_image_read(darwin_image *image, int fd) {
     image->mtime = st.st_mtimespec;
     image->ctime = st.st_ctimespec;
     image->file_size = (size_t)st.st_size;
-    image->file = mmap(nullptr, image->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    image->file = darwin_fd_map(fd, image->file_size);
     if (image->file == MAP_FAILED) {
         image->file = nullptr;
         return errno;

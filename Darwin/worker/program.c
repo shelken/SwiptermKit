@@ -794,6 +794,13 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
     if (error) {
         return error;
     }
+    if (prepared.fd >= 0) {
+        int lifted = darwin_fd_private(prepared.fd);
+        if (lifted < 0) {
+            return errno;
+        }
+        prepared.fd = lifted;
+    }
     int code_fd = prepared.fd >= 0 ? prepared.fd : source;
     off_t code_offset = prepared.fd >= 0 ? 0 : key.slice_offset;
     bool allow_anonymous = prepared.fd < 0;

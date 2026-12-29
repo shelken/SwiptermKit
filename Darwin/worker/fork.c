@@ -125,8 +125,10 @@ static void take_memory(snapshot *snapshot) {
         // The child gets it as data.
         bool jit = (region->protection & VM_PROT_EXECUTE) &&
                    (jit_is_prepared(region->address) || jit_contains(region->address, 1));
-        vm_prot_t protection = region->protection & VM_PROT_WRITE ? VM_PROT_DEFAULT : VM_PROT_READ;
-        bool upgradable = protection == VM_PROT_READ && !jit && (region->max_protection & VM_PROT_WRITE);
+        bool exec_copy = (region->protection & VM_PROT_EXECUTE) && !jit;
+        vm_prot_t protection =
+            (region->protection & VM_PROT_WRITE ? VM_PROT_DEFAULT : VM_PROT_READ) | (exec_copy ? VM_PROT_EXECUTE : 0);
+        bool upgradable = !(region->protection & VM_PROT_WRITE) && !jit && (region->max_protection & VM_PROT_WRITE);
         if (run.address + run.size != region->address || run.protection != protection || run.upgradable != upgradable ||
             run.executable != jit) {
             add_memory(snapshot, run);

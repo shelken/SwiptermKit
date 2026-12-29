@@ -273,7 +273,7 @@ int darwin_image_map(darwin_image *image, int fd, char **error_message) {
 #endif
     error = map_segments(image, &mapping, from_file, error_message);
     if (mapping.fd != fd) {
-        close(mapping.fd);
+        (close)(mapping.fd);
     }
     return error;
 }

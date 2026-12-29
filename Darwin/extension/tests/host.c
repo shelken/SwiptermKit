@@ -319,11 +319,10 @@ void host_open(host *host, const char *worker, const char *system, const char *d
         perror(worker);
         exit(1);
     }
-    char run_path[PATH_MAX];
-    snprintf(run_path, sizeof(run_path), "%s.run", data);
+    snprintf(host->run_path, sizeof(host->run_path), "%s.run", data);
     host_async *async = attach_async(host);
     swipterm_darwin_options options = {
-        .system_path = system, .data_path = data, .run_path = run_path, .hostname = "extension-test"};
+        .system_path = system, .data_path = data, .run_path = host->run_path, .hostname = "extension-test"};
     swipterm_darwin_workers workers = {
         .idle_workers = 4,
         .worker_launch = worker_launch,

@@ -245,7 +245,7 @@ DARWIN_SHIM(opendev)
 
 // MARK: - Streams
 
-static int stream_open(const char *path, const char *mode) {
+int darwin_stream_open(const char *path, const char *mode) {
     int flags;
     switch (*mode) {
     case 'r':
@@ -407,7 +407,7 @@ static FILE *stream_from_fd(int fd, const char *mode) {
 }
 
 FILE *shim_fopen(const char *path, const char *mode) {
-    return stream_from_fd(stream_open(path, mode), mode);
+    return stream_from_fd(darwin_stream_open(path, mode), mode);
 }
 DARWIN_SHIM(fopen)
 
@@ -417,7 +417,7 @@ FILE *shim_freopen(const char *path, const char *mode, FILE *stream) {
     }
     fflush(stream);
     int target = darwin_fileno(stream);
-    int fd = stream_open(path, mode);
+    int fd = darwin_stream_open(path, mode);
     if (fd < 0 || shim_dup2(fd, target) < 0 || (strchr(mode, 'e') && shim_fcntl(target, F_SETFD, FD_CLOEXEC) < 0)) {
         int saved = errno;
         if (fd >= 0) {

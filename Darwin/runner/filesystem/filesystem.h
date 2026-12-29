@@ -16,6 +16,8 @@ bool darwin_image_mount_point(dev_t device, char path[MNAMELEN]);
 // Replaces the paths that getattrlist found by what host code can use.
 void darwin_attributes_to_host(const void *list, uint32_t options, void *buffer, size_t size);
 void darwin_quarantine_created(int fd);
+// Opens the file of a stream and returns the descriptor.
+int darwin_stream_open(const char *path, const char *mode);
 FILE *darwin_fdopen(int fd, const char *mode);
 int darwin_fileno(FILE *stream);
 DIR *darwin_fdopendir(int fd);

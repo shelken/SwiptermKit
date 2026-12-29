@@ -1,5 +1,6 @@
 #include "runner/loader/objc.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/foundation.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/loader/classes.h"
 #include "runner/loader/image.h"
@@ -183,6 +184,7 @@ static NSURL *replacement_url(id self, SEL selector, NSURL *url, NSError *__auto
 static const void *file_manager_class(void) {
     Class manager = objc_lookUpClass("NSFileManager");
     if (manager != Nil) {
+        darwin_foundation_install();
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             Method method = class_getInstanceMethod(manager, sel_registerName("_URLForReplacingItemAtURL:error:"));

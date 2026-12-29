@@ -1,5 +1,6 @@
 #include "runner/loader/host.h"
 
+#include "runner/filesystem/foundation.h"
 #include "runner/filesystem/host_calls.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
@@ -194,6 +195,7 @@ void darwin_host_library_map(darwin_host_library *library, bool local) {
         TAILQ_INSERT_TAIL(&darwin_mapped_hosts, library, mapping);
         if (library->handle != darwin_libsystem_handle) {
             darwin_host_calls_install();
+            darwin_foundation_install();
         }
         // Either writes messages to the standard error by itself.
         if (strstr(library->path, "/CoreFoundation.framework/") != nullptr ||

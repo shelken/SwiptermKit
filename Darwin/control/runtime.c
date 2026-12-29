@@ -153,9 +153,14 @@ static int start(darwin_container *container, const swipterm_darwin_options *opt
         return darwin_error(error_message, "lock", options->run_path, errno);
     }
     if (mkdirat(container->run_lock, "proc", 0700) != 0 || mkdirat(container->run_lock, "stage", 0700) != 0 ||
-        mkdirat(container->run_lock, "files", 0700) != 0 || mkdirat(container->run_lock, "cwd", 0500) != 0) {
+        mkdirat(container->run_lock, "published", 0700) != 0 || mkdirat(container->run_lock, "cwd", 0500) != 0) {
         return darwin_error(error_message, "create a directory in", options->run_path, errno);
     }
+    int files_guard = openat(container->run_lock, "files", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0000);
+    if (files_guard < 0) {
+        return darwin_error(error_message, "create a guard in", options->run_path, errno);
+    }
+    close(files_guard);
     darwin_data_options data = {
         .run_path = container->run_path,
         .workers = container->backend != nullptr,

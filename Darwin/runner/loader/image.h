@@ -29,7 +29,7 @@ typedef struct {
 
 struct darwin_image {
     char *path;
-    // The path of the host, or `path` when the host has no such file.
+    // The path that host code has for it.
     char *host_path;
     // Where the file is in the container after symbolic links.
     char *real_path;

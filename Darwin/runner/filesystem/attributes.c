@@ -25,7 +25,14 @@
 
 // MARK: - Attribute lists
 
-typedef enum { COMMON_ATTRIBUTE, VOLUME_ATTRIBUTE } attribute_group;
+typedef enum {
+    COMMON_ATTRIBUTE,
+    VOLUME_ATTRIBUTE,
+    DIRECTORY_ATTRIBUTE,
+    FILE_ATTRIBUTE,
+    EXTENDED_ATTRIBUTE,
+    ATTRIBUTE_GROUPS,
+} attribute_group;
 
 // Where the buffer has the attribute, or 0.
 static size_t attribute_offset(const struct attrlist *request, uint32_t options, const void *buffer, size_t size,
@@ -81,13 +88,62 @@ static size_t attribute_offset(const struct attrlist *request, uint32_t options,
         sizeof(uint32_t),        // ATTR_VOL_MOUNTFLAGS
         sizeof(attrreference_t), // ATTR_VOL_MOUNTEDDEVICE
     };
+    static const uint8_t directory_sizes[] = {
+        sizeof(uint32_t), // ATTR_DIR_LINKCOUNT
+        sizeof(uint32_t), // ATTR_DIR_ENTRYCOUNT
+        sizeof(uint32_t), // ATTR_DIR_MOUNTSTATUS
+        sizeof(off_t),    // ATTR_DIR_ALLOCSIZE
+        sizeof(uint32_t), // ATTR_DIR_IOBLOCKSIZE
+        sizeof(off_t),    // ATTR_DIR_DATALENGTH
+    };
+    static const uint8_t file_sizes[] = {
+        sizeof(uint32_t),        // ATTR_FILE_LINKCOUNT
+        sizeof(off_t),           // ATTR_FILE_TOTALSIZE
+        sizeof(off_t),           // ATTR_FILE_ALLOCSIZE
+        sizeof(uint32_t),        // ATTR_FILE_IOBLOCKSIZE
+        sizeof(uint32_t),        // ATTR_FILE_CLUMPSIZE
+        sizeof(uint32_t),        // ATTR_FILE_DEVTYPE
+        sizeof(uint32_t),        // ATTR_FILE_FILETYPE
+        sizeof(uint32_t),        // ATTR_FILE_FORKCOUNT
+        sizeof(attrreference_t), // ATTR_FILE_FORKLIST
+        sizeof(off_t),           // ATTR_FILE_DATALENGTH
+        sizeof(off_t),           // ATTR_FILE_DATAALLOCSIZE
+        sizeof(extentrecord),    // ATTR_FILE_DATAEXTENTS
+        sizeof(off_t),           // ATTR_FILE_RSRCLENGTH
+        sizeof(off_t),           // ATTR_FILE_RSRCALLOCSIZE
+        sizeof(extentrecord),    // ATTR_FILE_RSRCEXTENTS
+    };
+    static const uint8_t extended_sizes[] = {
+        0,                       // Unused
+        0,                       // Unused
+        sizeof(attrreference_t), // ATTR_CMNEXT_RELPATH
+        sizeof(off_t),           // ATTR_CMNEXT_PRIVATESIZE
+        sizeof(uint64_t),        // ATTR_CMNEXT_LINKID
+        sizeof(attrreference_t), // ATTR_CMNEXT_NOFIRMLINKPATH
+    };
+
+    static const struct {
+        const uint8_t *sizes;
+        unsigned count;
+    } groups[ATTRIBUTE_GROUPS] = {
+        [COMMON_ATTRIBUTE] = {common_sizes, sizeof(common_sizes)},
+        [VOLUME_ATTRIBUTE] = {volume_sizes, sizeof(volume_sizes)},
+        [DIRECTORY_ATTRIBUTE] = {directory_sizes, sizeof(directory_sizes)},
+        [FILE_ATTRIBUTE] = {file_sizes, sizeof(file_sizes)},
+        [EXTENDED_ATTRIBUTE] = {extended_sizes, sizeof(extended_sizes)},
+    };
+
+    if (group == EXTENDED_ATTRIBUTE && (options & FSOPT_ATTR_CMN_EXTENDED) == 0) {
+        return 0;
+    }
     uint32_t total;
     if (size < sizeof(total)) {
         return 0;
     }
     memcpy(&total, buffer, sizeof(total));
     size_t offset = sizeof(total);
-    attribute_set_t present = {.commonattr = request->commonattr, .volattr = request->volattr};
+    attribute_set_t present = {request->commonattr, request->volattr, request->dirattr, request->fileattr,
+                               request->forkattr};
     if ((present.commonattr & ATTR_CMN_RETURNED_ATTRS) != 0) {
         if (offset + sizeof(present) > MIN(total, size)) {
             return 0;
@@ -95,22 +151,24 @@ static size_t attribute_offset(const struct attrlist *request, uint32_t options,
         memcpy(&present, (const char *)buffer + offset, sizeof(present));
         offset += sizeof(present);
     }
-    if (((group == COMMON_ATTRIBUTE ? present.commonattr : present.volattr) & attribute) == 0) {
+    const attrgroup_t returned[ATTRIBUTE_GROUPS] = {present.commonattr, present.volattr, present.dirattr,
+                                                    present.fileattr, present.forkattr};
+    if ((returned[group] & attribute) == 0) {
         return 0;
     }
-    for (unsigned bit = 0; bit < sizeof(common_sizes); ++bit) {
-        if (group == COMMON_ATTRIBUTE && 1u << bit == attribute) {
-            break;
-        }
-        if ((present.commonattr & 1u << bit) != 0) {
-            offset += bit == 20 && (options & FSOPT_ATTR_CMN_EXTENDED) != 0 ? sizeof(uint32_t) : common_sizes[bit];
+    for (attribute_group earlier = COMMON_ATTRIBUTE; earlier <= group; ++earlier) {
+        for (unsigned bit = 0; bit < groups[earlier].count; ++bit) {
+            if (earlier == group && 1u << bit == attribute) {
+                size_t length = groups[group].sizes[bit];
+                return offset + length > MIN(total, size) ? 0 : offset;
+            }
+            if ((returned[earlier] & 1u << bit) != 0) {
+                bool document_id = earlier == COMMON_ATTRIBUTE && bit == 20 && (options & FSOPT_ATTR_CMN_EXTENDED) != 0;
+                offset += document_id ? sizeof(uint32_t) : groups[earlier].sizes[bit];
+            }
         }
     }
-    for (unsigned bit = 0; group == VOLUME_ATTRIBUTE && 1u << bit != attribute; ++bit) {
-        offset += (present.volattr & 1u << bit) != 0 ? volume_sizes[bit] : 0;
-    }
-    size_t length = (group == COMMON_ATTRIBUTE ? common_sizes : volume_sizes)[__builtin_ctz(attribute)];
-    return offset + length > MIN(total, size) ? 0 : offset;
+    return 0;
 }
 
 // Replaces the string of the attribute at `offset`, unless that is 0.
@@ -193,6 +251,9 @@ static void attributes_strip_root(const struct attrlist *request, uint32_t optio
     darwin_root_strip(node->guest);
     replace_string(buffer, size, attribute_offset(request, options, buffer, size, COMMON_ATTRIBUTE, ATTR_CMN_FULLPATH),
                    guest_display(node->guest));
+    replace_string(buffer, size,
+                   attribute_offset(request, options, buffer, size, EXTENDED_ATTRIBUTE, ATTR_CMNEXT_NOFIRMLINKPATH),
+                   guest_display(node->guest));
 }
 
 static void path_to_host(void *buffer, size_t size, size_t offset) {
@@ -211,12 +272,16 @@ static void path_to_host(void *buffer, size_t size, size_t offset) {
 void darwin_attributes_to_host(const void *list, uint32_t options, void *buffer, size_t size) {
     path_to_host(buffer, size, attribute_offset(list, options, buffer, size, COMMON_ATTRIBUTE, ATTR_CMN_FULLPATH));
     path_to_host(buffer, size, attribute_offset(list, options, buffer, size, VOLUME_ATTRIBUTE, ATTR_VOL_MOUNTPOINT));
+    path_to_host(buffer, size,
+                 attribute_offset(list, options, buffer, size, EXTENDED_ATTRIBUTE, ATTR_CMNEXT_NOFIRMLINKPATH));
 }
 
 int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned int options) {
     DARWIN_NODE(node);
     const struct attrlist *request = list;
-    bool need_path = (request->commonattr & (ATTR_CMN_NAME | ATTR_CMN_FULLPATH)) != 0 || request->volattr != 0;
+    bool need_path =
+        (request->commonattr & (ATTR_CMN_NAME | ATTR_CMN_FULLPATH)) != 0 || request->volattr != 0 ||
+        ((options & FSOPT_ATTR_CMN_EXTENDED) != 0 && (request->forkattr & ATTR_CMNEXT_NOFIRMLINKPATH) != 0);
     if (!darwin_fd_find(fd, &node, need_path) ||
         darwin_node_ops(&node)->get_attributes(&node, fd, list, buffer, size, options) != 0) {
         return -1;
@@ -394,9 +459,8 @@ static int attr_change(const darwin_node *node, int fd, bool set_mode, mode_t mo
             attr.mode &= ~S_ISGID;
         }
     } else {
-        if (!root &&
-            ((uid != keep_id && uid != attr.uid) ||
-             (gid != (gid_t)keep_id && gid != attr.gid && !darwin_cred_member(cred, gid)))) {
+        if (!root && ((uid != keep_id && uid != attr.uid) ||
+                      (gid != (gid_t)keep_id && gid != attr.gid && !darwin_cred_member(cred, gid)))) {
             errno = EPERM;
             return -1;
         }

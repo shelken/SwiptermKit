@@ -1,6 +1,7 @@
 #include "runner/loader/load.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/loader/host.h"
 #include "runner/loader/macho.h"
 #include "runner/runtime.h"
@@ -17,11 +18,8 @@ static int image_map(darwin_library_file *file, darwin_image **out, char **error
     int error = file->candidate != nullptr ? 0 : darwin_library_read(file);
     darwin_image *image = file->candidate;
     char host[PATH_MAX];
-    if (error == 0) {
-        if (darwin_node_ops(&file->node)->host_path(&file->node, host) != 0) {
-            error = errno == ENOTSUP ? 0 : errno;
-            strlcpy(host, file->path, sizeof(host));
-        }
+    if (error == 0 && !darwin_node_translate(&file->node, "", host)) {
+        error = errno;
     }
     if (error == 0) {
         image->path = strdup(file->path);

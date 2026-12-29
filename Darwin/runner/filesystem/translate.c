@@ -22,11 +22,15 @@
 
 // Host code reaches the files of images below this directory of the run directory, through darwin_host_calls_install.
 static const char aliases[] = "/files";
+static const char published_prefix[] = "/published";
 
 const char *darwin_host_path_alias(const char *host) {
     // The standard form of a path leaves this out.
     static const char private[] = "/private";
     const char *root = darwin_runtime.run_path;
+    if (root[0] == '\0') {
+        return nullptr;
+    }
     if (path_within(root, private, sizeof(private) - 1) && !path_within(host, private, sizeof(private) - 1)) {
         root += sizeof(private) - 1;
     }
@@ -61,7 +65,8 @@ bool darwin_node_translate(const darwin_node *node, const char *rest, char host[
     }
     strlcpy(path, node->guest, sizeof(path));
     darwin_root_strip(path);
-    if (*rest != '\0' && strlcat(strcmp(path, "/") == 0 ? strcpy(path, "") : path, rest, sizeof(path)) >= sizeof(path)) {
+    if (*rest != '\0' &&
+        strlcat(strcmp(path, "/") == 0 ? strcpy(path, "") : path, rest, sizeof(path)) >= sizeof(path)) {
         errno = ENAMETOOLONG;
         return false;
     }
@@ -85,7 +90,8 @@ static bool lease_add(const lease *added) {
     bool found = false;
     os_unfair_lock_lock(&leases_lock);
     for (size_t i = 0; i < lease_count && !found; ++i) {
-        found = leases[i].device == added->device && leases[i].ino == added->ino && leases[i].writable == added->writable;
+        found =
+            leases[i].device == added->device && leases[i].ino == added->ino && leases[i].writable == added->writable;
     }
     if (!found) {
         leases = reallocf(leases, (lease_count + 1) * sizeof(*leases));
@@ -95,34 +101,40 @@ static bool lease_add(const lease *added) {
     return !found;
 }
 
-void darwin_host_path_publish(const char *host) {
+bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
     const char *guest = host == nullptr ? nullptr : darwin_host_path_alias(host);
     DARWIN_NODE(node);
     if (guest == nullptr || !darwin_node_resolve_at(AT_FDCWD, guest, true, &node) || !node.exists) {
-        return;
+        return false;
     }
     int saved = errno;
-    char path[PATH_MAX], content[PATH_MAX];
-    strlcpy(path, host, sizeof(path));
-    for (char *slash = path + (guest - host); (slash = strchr(slash + 1, '/')) != nullptr; *slash = '/') {
+    const char *tail = strcmp(guest, "/") == 0 ? "" : guest;
+    int prefix_len = snprintf(published, PATH_MAX, "%s%s", darwin_runtime.run_path, published_prefix);
+    if (prefix_len < 0 || prefix_len >= PATH_MAX || strlcat(published, tail, PATH_MAX) >= PATH_MAX) {
+        errno = saved;
+        return false;
+    }
+    char content[PATH_MAX];
+    for (char *slash = published + prefix_len; (slash = strchr(slash + 1, '/')) != nullptr; *slash = '/') {
         *slash = '\0';
-        (mkdir)(path, 0700);
+        (mkdir)(published, 0700);
     }
     lease used = {node.mount->options.image_device, node.ino, darwin_node_permits(&node, DARWIN_ACCESS_WRITE)};
+    bool ok = false;
     if (S_ISDIR(node.host.st_mode)) {
-        (mkdir)(path, 0700);
+        ok = (mkdir)(published, 0700) == 0 || errno == EEXIST;
     } else if (darwin_node_ops(&node)->host_path(&node, content) == 0) {
-        (unlink)(path);
-        (symlink)(content, path);
-    } else if (S_ISREG(node.host.st_mode) &&
-               darwin_node_ops(&node)->materialize(&node, used.writable, content) == 0) {
-        (unlink)(path);
-        (symlink)(content, path);
-        if (!lease_add(&used)) {
+        (unlink)(published);
+        ok = (symlink)(content, published) == 0;
+    } else if (S_ISREG(node.host.st_mode) && darwin_node_ops(&node)->materialize(&node, used.writable, content) == 0) {
+        (unlink)(published);
+        ok = (symlink)(content, published) == 0;
+        if (!ok || !lease_add(&used)) {
             fs_client_lease_release(fs_client_of(used.device), used.ino, used.writable);
         }
     }
     errno = saved;
+    return ok;
 }
 
 void darwin_host_paths_reset(void) {

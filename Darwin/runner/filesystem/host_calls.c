@@ -1,6 +1,6 @@
-// The kernel has no path for a file of an image, and nothing but /dev/null for its descriptor. Host libraries get a path
-// below `files` in the run directory, which darwin_path_to_host makes, and descriptors as they are. Their calls to the
-// kernel go to the functions of the program when they are about such a file, and to the kernel otherwise.
+// The kernel has no path for a file of an image, and nothing but /dev/null for its descriptor. Host libraries get a
+// path below `files` in the run directory, which darwin_path_to_host makes, and descriptors as they are. Their calls to
+// the kernel go to the functions of the program when they are about such a file, and to the kernel otherwise.
 #include "runner/filesystem/host_calls.h"
 
 #include "runner/filesystem/filesystem.h"
@@ -11,6 +11,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -23,6 +24,7 @@
 #include <sys/clonefile.h>
 #include <sys/kauth.h>
 #include <sys/mount.h>
+#include <sys/param.h>
 #include <unistd.h>
 
 int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned int options);
@@ -35,6 +37,7 @@ int shim_fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int fla
 int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flags);
 int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags);
 ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object);
+ssize_t shim___getdirentries64(int fd, char *buffer, size_t size, off_t *base);
 
 // From <sys/kauth.h>, up to the entries.
 typedef struct {
@@ -416,31 +419,158 @@ static int host_change_fdguard_np(int fd, const void *guard, unsigned int flags,
     return 0;
 }
 
+#if TARGET_OS_IOS
+// MARK: - Calls that the C library completes
+
+// The shared cache of a device has slots for only some functions. The C library and many others reach the rest of them
+// directly, so they need descriptors that the kernel knows.
+
+static int host_open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if ((flags & O_CREAT) != 0) {
+        va_list arguments;
+        va_start(arguments, flags);
+        mode = (mode_t)va_arg(arguments, int);
+        va_end(arguments);
+    }
+    int fd = shim_open(path, flags, mode);
+    struct stat info;
+    if (darwin_vfd_is_virtual(fd) && darwin_vfd_fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+        darwin_vfd_use_host(fd);
+    }
+    return fd;
+}
+
+static int host_openat(int dirfd, const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if ((flags & O_CREAT) != 0) {
+        va_list arguments;
+        va_start(arguments, flags);
+        mode = (mode_t)va_arg(arguments, int);
+        va_end(arguments);
+    }
+    int fd = darwin_open_at(dirfd, path, flags, mode);
+    struct stat info;
+    if (darwin_vfd_is_virtual(fd) && darwin_vfd_fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+        darwin_vfd_use_host(fd);
+    }
+    return fd;
+}
+
+static FILE *host_fopen(const char *path, const char *mode) {
+    int fd = darwin_stream_open(path, mode);
+    if (fd < 0) {
+        return nullptr;
+    }
+    darwin_vfd_use_host(fd);
+    FILE *stream = fdopen(fd, mode);
+    if (stream == nullptr) {
+        darwin_close_keep_errno(fd);
+    }
+    return stream;
+}
+
+static char *directory_entries(const char *path, size_t *size) {
+    enum : size_t { BLOCK = 32 << 10 };
+
+    int fd = darwin_open_at(AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return nullptr;
+    }
+    char *entries = nullptr;
+    ssize_t count = 1;
+    for (*size = 0; count > 0; *size += (size_t)MAX(count, 0)) {
+        entries = reallocf(entries, *size + BLOCK);
+        off_t base;
+        count = entries == nullptr ? -1 : shim___getdirentries64(fd, entries + *size, BLOCK, &base);
+    }
+    darwin_close_keep_errno(fd);
+    if (count < 0) {
+        free(entries);
+        return nullptr;
+    }
+    return entries;
+}
+
+static DIR *host_opendir(const char *path) {
+    size_t size;
+    char *entries = directory_entries(path, &size);
+    if (entries == nullptr) {
+        return nullptr;
+    }
+    // The C library closes the descriptor without a slot. Other direct calls have to fail instead of using the
+    // directory that this one stands in for.
+    DIR *directory = opendir(darwin_runtime.run_path);
+    if (directory == nullptr) {
+        free(entries);
+        return nullptr;
+    }
+    (close)(directory->__dd_fd);
+    directory->__dd_fd = (open)("/dev/null", O_RDONLY | O_CLOEXEC);
+    free(directory->__dd_buf);
+    directory->__dd_buf = entries;
+    directory->__dd_loc = 0;
+    directory->__dd_len = (int)size;
+    directory->__dd_size = size;
+    directory->__dd_flags |= __DTF_READALL;
+    return directory;
+}
+
+static char *host_getcwd(char *buffer, size_t size) {
+    darwin_vfd_file directory;
+    if (!darwin_vfd_get_cwd(&directory)) {
+        return getcwd(buffer, size);
+    }
+    char guest[DARWIN_PATH_MAX], host[PATH_MAX];
+    if (shim_getcwd(guest, sizeof(guest)) == nullptr || !darwin_guest_path_alias(guest, host)) {
+        return nullptr;
+    }
+    size_t length = strlen(host) + 1;
+    if (buffer != nullptr && size < length) {
+        errno = size == 0 ? EINVAL : ERANGE;
+        return nullptr;
+    }
+    return buffer == nullptr ? strdup(host) : memcpy(buffer, host, length);
+}
+#endif
+
 // MARK: - Extensions
 
 // A process that gets an extension opens the file by itself.
 static char *host_sandbox_extension_issue_file(const char *extension, const char *path, uint32_t flags) {
-    darwin_host_path_publish(path);
-    return sandbox_extension_issue_file(extension, path, flags);
+    char published[PATH_MAX];
+    const char *target = darwin_host_path_publish(path, published) ? published : path;
+    return sandbox_extension_issue_file(extension, target, flags);
 }
 
 static char *host_sandbox_extension_issue_file_to_process(const char *extension, const char *path, uint32_t flags,
                                                           const audit_token_t *process) {
-    darwin_host_path_publish(path);
-    return sandbox_extension_issue_file_to_process(extension, path, flags, process);
+    char published[PATH_MAX];
+    const char *target = darwin_host_path_publish(path, published) ? published : path;
+    return sandbox_extension_issue_file_to_process(extension, target, flags, process);
 }
 
 static char *host_sandbox_extension_issue_file_to_process_by_pid(const char *extension, const char *path,
                                                                  uint32_t flags, pid_t pid) {
-    darwin_host_path_publish(path);
-    return sandbox_extension_issue_file_to_process_by_pid(extension, path, flags, pid);
+    char published[PATH_MAX];
+    const char *target = darwin_host_path_publish(path, published) ? published : path;
+    return sandbox_extension_issue_file_to_process_by_pid(extension, target, flags, pid);
 }
 
 // MARK: - Table
 
 static const host_call calls[] = {
+#if TARGET_OS_IOS
+    {"open", ON_PATH, 0, host_open},
+    {"openat", ON_PATH_AT, 0, host_openat},
+    {"fopen", ON_PATH, 0, host_fopen},
+    {"fdopen", ON_HOST_FILE, 0, nullptr},
+    {"opendir", ON_PATH, 0, host_opendir},
+    {"getcwd", ALWAYS, 0, host_getcwd},
+#else
     {"open", ON_PATH, 0, nullptr},
     {"openat", ON_PATH_AT, 0, nullptr},
+#endif
     {"open_dprotected_np", ON_PATH, 0, nullptr},
     {"__open_extended", ON_PATH, 0, host_open_extended},
     {"guarded_open_np", ON_PATH, 0, host_guarded_open_np},
@@ -570,7 +700,9 @@ enum : size_t { CALL_COUNT = sizeof(calls) / sizeof(*calls) };
 
 // libsystem_kernel has several functions for some calls. A program does not see the difference.
 static const char *const variants[] = {"%s", "%s$NOCANCEL", "__%s", "__%s_nocancel", "%s$INODE64", "%s64"};
+
 enum : size_t { VARIANT_COUNT = sizeof(variants) / sizeof(*variants) };
+
 static_assert(CALL_COUNT * VARIANT_COUNT <= DARWIN_HOST_CALLS);
 
 static uintptr_t originals[CALL_COUNT][VARIANT_COUNT];

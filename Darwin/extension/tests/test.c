@@ -65,6 +65,15 @@ static void test_programs(host *host, const char *kind) {
             printf("     status %#x\n%s", status, text);
         }
     }
+    int output = open_output();
+    int status = host_wait(
+        host, host_spawn(host, (const char *const[]){"/opt/foundation", nullptr}, (int[]){-1, output, output}, false));
+    char text[1024], name[64];
+    snprintf(name, sizeof(name), "%s/foundation", kind);
+    report(name, succeeded(status));
+    if (read_output(output, text, sizeof(text)) || !succeeded(status)) {
+        printf("     status %#x\n%s", status, text);
+    }
 }
 
 static void test_file_mount(host *host) {
@@ -85,7 +94,8 @@ static void test_file_mount(host *host) {
                                             (int[]){-1, output, output}, false));
     char text[256];
     read_output(output, text, sizeof(text));
-    bool passed = succeeded(status) && strcmp(text, "mounted\nfile\nguest\nlibrary.dylib\nmounted\n1\n") == 0 &&
+    bool passed = succeeded(status) &&
+                  strcmp(text, "mounted\nfile\nfoundation\nguest\nlibrary.dylib\nmounted\n1\n") == 0 &&
                   swipterm_darwin_unmount(host->container, "/opt/file") == 0;
     report("file mount", passed);
     if (!passed) {
@@ -239,7 +249,33 @@ static void test_guest(host *host) {
     test_programs(host, "guest");
 }
 
+static bool host_persisted;
+
+static void test_files_guard(host *host) {
+    char escaped[PATH_MAX];
+    snprintf(escaped, sizeof(escaped), "%s/files/should-not-exist", host->run_path);
+    bool mkdir_blocked = mkdir(escaped, 0755) != 0 && (errno == ENOTDIR || errno == EACCES);
+    int fd = open(escaped, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    bool open_blocked = fd < 0 && (errno == ENOTDIR || errno == EACCES);
+    if (fd >= 0) {
+        close(fd);
+    }
+    bool symlink_blocked = symlink("x", escaped) != 0 && (errno == ENOTDIR || errno == EACCES);
+    report("files guard", mkdir_blocked && open_blocked && symlink_blocked);
+}
+
 static void test_host(host *host) {
+    test_files_guard(host);
+    int out = open_output();
+    int status = host_wait(
+        host, host_spawn(host, (const char *const[]){"/opt/foundation", "persist", "/var/tmp/fn-persist", nullptr},
+                         (int[]){-1, out, out}, false));
+    char text[512];
+    read_output(out, text, sizeof(text));
+    host_persisted = succeeded(status);
+    if (!host_persisted) {
+        printf("     persist status=%#x %s\n", status, text);
+    }
     test_file_mount(host);
     test_shell(host);
     test_kill(host);
@@ -314,6 +350,22 @@ int main(int argc, char **argv) {
             }
             parts[index].run(&host);
             host_close(&host);
+            if (strcmp(parts[index].name, "host") == 0) {
+                host_open(&host, argv[2], argv[3], data, false);
+                int out2 = open_output();
+                int st2 = host_wait(&host, host_spawn(&host,
+                                                      (const char *const[]){"/opt/foundation", "verify",
+                                                                            "/var/tmp/fn-persist", nullptr},
+                                                      (int[]){-1, out2, out2}, false));
+                char text2[512];
+                read_output(out2, text2, sizeof(text2));
+                bool persisted = host_persisted && succeeded(st2);
+                report("foundation persistence", persisted);
+                if (!persisted) {
+                    printf("     verify st=%#x %s\n", st2, text2);
+                }
+                host_close(&host);
+            }
         }
     }
     removefile(directory, nullptr, REMOVEFILE_RECURSIVE);

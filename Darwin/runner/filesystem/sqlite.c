@@ -11,6 +11,7 @@
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -117,7 +118,7 @@ typedef enum : uint8_t {
 } call;
 
 static sqlite3_syscall_ptr originals[CALL_COUNT];
-static _Thread_local int last_opened_fd = -1;
+DARWIN_THREAD_STATE(int, last_opened)
 #define ORIGINAL(call_, type, ...) ((type)originals[call_])(__VA_ARGS__)
 
 static int call_open(const char *path, int flags, int mode) {
@@ -129,7 +130,7 @@ static int call_open(const char *path, int flags, int mode) {
         fd = note_opened(ORIGINAL(CALL_OPEN, int (*)(const char *, int, int), path, flags, mode), false);
     }
     if (fd >= 0) {
-        last_opened_fd = fd;
+        *last_opened_state() = fd;
     }
     return fd;
 }
@@ -144,9 +145,8 @@ static int call_close(int fd) {
 
 static int call_access(const char *path, int mode) {
     char guest[DARWIN_PATH_MAX];
-    return darwin_sqlite_path_to_guest(path, guest)
-               ? shim_access(guest, mode)
-               : ORIGINAL(CALL_ACCESS, int (*)(const char *, int), path, mode);
+    return darwin_sqlite_path_to_guest(path, guest) ? shim_access(guest, mode)
+                                                    : ORIGINAL(CALL_ACCESS, int (*)(const char *, int), path, mode);
 }
 
 static int call_stat(const char *path, struct stat *info) {
@@ -182,22 +182,22 @@ static int call_fcntl(int fd, int command, ...) {
 
 static ssize_t call_read(int fd, void *buffer, size_t size) {
     return is_opened(fd) ? darwin_fd_read(fd, buffer, size)
-                         : ORIGINAL(CALL_READ, ssize_t(*)(int, void *, size_t), fd, buffer, size);
+                         : ORIGINAL(CALL_READ, ssize_t (*)(int, void *, size_t), fd, buffer, size);
 }
 
 static ssize_t call_pread(int fd, void *buffer, size_t size, off_t offset) {
     return is_opened(fd) ? darwin_fd_pread(fd, buffer, size, offset)
-                         : ORIGINAL(CALL_PREAD, ssize_t(*)(int, void *, size_t, off_t), fd, buffer, size, offset);
+                         : ORIGINAL(CALL_PREAD, ssize_t (*)(int, void *, size_t, off_t), fd, buffer, size, offset);
 }
 
 static ssize_t call_write(int fd, const void *buffer, size_t size) {
     return is_opened(fd) ? darwin_fd_write(fd, buffer, size)
-                         : ORIGINAL(CALL_WRITE, ssize_t(*)(int, const void *, size_t), fd, buffer, size);
+                         : ORIGINAL(CALL_WRITE, ssize_t (*)(int, const void *, size_t), fd, buffer, size);
 }
 
 static ssize_t call_pwrite(int fd, const void *buffer, size_t size, off_t offset) {
     if (!is_opened(fd)) {
-        return ORIGINAL(CALL_PWRITE, ssize_t(*)(int, const void *, size_t, off_t), fd, buffer, size, offset);
+        return ORIGINAL(CALL_PWRITE, ssize_t (*)(int, const void *, size_t, off_t), fd, buffer, size, offset);
     }
     return darwin_vfd_is_virtual(fd) ? darwin_vfd_pwrite(fd, buffer, size, offset) : pwrite(fd, buffer, size, offset);
 }
@@ -241,9 +241,8 @@ static int call_open_directory(const char *path, int *fd) {
 
 static int call_mkdir(const char *path, mode_t mode) {
     char guest[DARWIN_PATH_MAX];
-    return darwin_sqlite_path_to_guest(path, guest)
-               ? shim_mkdir(guest, mode)
-               : ORIGINAL(CALL_MKDIR, int (*)(const char *, mode_t), path, mode);
+    return darwin_sqlite_path_to_guest(path, guest) ? shim_mkdir(guest, mode)
+                                                    : ORIGINAL(CALL_MKDIR, int (*)(const char *, mode_t), path, mode);
 }
 
 static int call_rmdir(const char *path) {
@@ -256,7 +255,7 @@ static ssize_t call_readlink(const char *path, char *buffer, size_t size) {
     char guest[DARWIN_PATH_MAX];
     return darwin_sqlite_path_to_guest(path, guest)
                ? shim_readlink(guest, buffer, size)
-               : ORIGINAL(CALL_READLINK, ssize_t(*)(const char *, char *, size_t), path, buffer, size);
+               : ORIGINAL(CALL_READLINK, ssize_t (*)(const char *, char *, size_t), path, buffer, size);
 }
 
 static void *call_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
@@ -359,10 +358,10 @@ static int vfs_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int 
         file->pMethods = nullptr;
         return SQLITE_NOMEM;
     }
-    last_opened_fd = -1;
+    int *last_opened = last_opened_state();
+    *last_opened = -1;
     int result = volume->base->xOpen(volume->base, made != nullptr ? made : name, file, flags, flags_out);
-    int opened_fd = last_opened_fd;
-    last_opened_fd = -1;
+    int opened_fd = *last_opened;
     if (result != SQLITE_OK || file->pMethods == nullptr) {
         host.free_filename(made);
         return result;

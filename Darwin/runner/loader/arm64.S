@@ -99,6 +99,10 @@ Lroute_common:
     ldp q4, q5, [sp, #160]
     ldp q6, q7, [sp, #192]
     add sp, sp, #224
+#if defined(__arm64e__)
+    braaz x16
+#else
     br x16
+#endif
 
 .subsections_via_symbols

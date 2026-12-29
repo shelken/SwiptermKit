@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <langinfo.h>
 #include <locale.h>
 #include <pthread.h>
 #include <mach/mach.h>
@@ -28,6 +29,7 @@
 #include <unistd.h>
 #include <util.h>
 #include <wchar.h>
+#include <xlocale.h>
 
 extern char **environ;
 
@@ -396,6 +398,64 @@ static void test_library(void) {
     CHECK(strcmp(getenv("GUEST"), "parent") == 0 && random() == first);
     regfree(&expression);
     closedir(directory);
+
+    static const char *const categories[] = {"LC_COLLATE", "LC_CTYPE", "LC_MONETARY",
+                                             "LC_NUMERIC", "LC_TIME",  "LC_MESSAGES/LC_MESSAGES"};
+    CHECK(mkdir("/tmp/test_locales", 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir("/tmp/test_locales/SwiptermTest.UTF-8", 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir("/tmp/test_locales/SwiptermTest.UTF-8/LC_MESSAGES", 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir("/tmp/test_locales/SwiptermTest2.UTF-8", 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir("/tmp/test_locales/SwiptermTest2.UTF-8/LC_MESSAGES", 0755) == 0 || errno == EEXIST);
+    for (size_t i = 0; i < sizeof(categories) / sizeof(categories[0]); ++i) {
+        char src[PATH_MAX], dst[PATH_MAX];
+        snprintf(src, sizeof(src), "/usr/share/locale/en_US.UTF-8/%s", categories[i]);
+        snprintf(dst, sizeof(dst), "/tmp/test_locales/SwiptermTest.UTF-8/%s", categories[i]);
+        int in = open(src, O_RDONLY);
+        int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(in >= 0 && out >= 0);
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(in, buf, sizeof(buf))) > 0) {
+            CHECK(write(out, buf, (size_t)n) == n);
+        }
+        CHECK(n == 0);
+        close(in);
+        close(out);
+        char dst2[PATH_MAX], link_target[PATH_MAX];
+        snprintf(dst2, sizeof(dst2), "/tmp/test_locales/SwiptermTest2.UTF-8/%s", categories[i]);
+        snprintf(link_target, sizeof(link_target), "%s/SwiptermTest.UTF-8/%s",
+                 strchr(categories[i], '/') ? "../.." : "..", categories[i]);
+        unlink(dst2);
+        CHECK(symlink(link_target, dst2) == 0);
+    }
+    pid_t locale_child = fork();
+    if (locale_child == 0) {
+        CHECK(setenv("PATH_LOCALE", "/tmp/test_locales", 1) == 0);
+        CHECK(setenv("LANG", "SwiptermTest.UTF-8", 1) == 0);
+        execl(self, self, "locale-target", nullptr);
+        _exit(97);
+    }
+    expect_exit(locale_child, 0);
+}
+
+static int locale_target(void) {
+    CHECK(setlocale(LC_ALL, "") != nullptr);
+    CHECK(strcmp(setlocale(LC_CTYPE, nullptr), "SwiptermTest.UTF-8") == 0 && MB_CUR_MAX > 1);
+    CHECK(strcmp(nl_langinfo(CODESET), "UTF-8") == 0);
+    wchar_t wc = 0;
+    CHECK(mbrtowc(&wc, "\xe2\x9c\x94", 3, nullptr) == 3 && wc == 0x2714);
+    locale_t nl = newlocale(LC_ALL_MASK, "SwiptermTest2.UTF-8", nullptr);
+    CHECK(nl != nullptr);
+    CHECK(strcmp(nl_langinfo_l(CODESET, nl), "UTF-8") == 0);
+    freelocale(nl);
+    pid_t child = fork();
+    if (child == 0) {
+        CHECK(strcmp(setlocale(LC_CTYPE, nullptr), "SwiptermTest.UTF-8") == 0 && MB_CUR_MAX > 1);
+        CHECK(strcmp(nl_langinfo(CODESET), "UTF-8") == 0);
+        exit(0);
+    }
+    expect_exit(child, 0);
+    return 0;
 }
 
 static void test_random(void) {
@@ -905,6 +965,9 @@ int main(int argc, char **argv) {
     CHECK(argc > 1);
     if (strcmp(argv[1], "exec-target") == 0) {
         return exec_target(argv + 2);
+    }
+    if (strcmp(argv[1], "locale-target") == 0) {
+        return locale_target();
     }
     for (size_t index = 0; index < sizeof(tests) / sizeof(*tests); ++index) {
         if (strcmp(tests[index].name, argv[1]) == 0) {

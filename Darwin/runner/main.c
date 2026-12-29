@@ -10,17 +10,16 @@
 #include "runner/sandbox/sandbox.h"
 #include "runner/services/command.h"
 #include "runner/system/environment.h"
+#include "runner/system/locale.h"
 #include "runner/system/ports.h"
 #include "shared/directory.h"
 #include "shared/fs_client.h"
 #include "shared/log.h"
-#include "shared/volume.h"
 
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
-#include <paths.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,22 +106,6 @@ static int start(const char *run_path, unsigned index, char **error_message) {
     return code ?: darwin_fork_init();
 }
 
-extern char *_PathLocale;
-
-static void set_locale_path(void) {
-    const char *guest = darwin_cred_current()->sugid ? nullptr : getenv("PATH_LOCALE");
-    if (guest == nullptr || *guest == '\0') {
-        guest = _PATH_LOCALE;
-    }
-    DARWIN_NODE(node);
-    char host[PATH_MAX];
-    // Libc appends the names of the encoding and the category to it in a buffer of PATH_MAX.
-    if (darwin_node_resolve_at(AT_FDCWD, guest, true, &node) && node.exists &&
-        darwin_node_ops(&node)->host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host)) {
-        _PathLocale = strdup(host);
-    }
-}
-
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--self-test")) {
         return self_test() ? 0 : 1;
@@ -163,7 +146,7 @@ int main(int argc, char **argv) {
     darwin_host_temporary_init();
     *_NSGetEnviron() = darwin_guest.envp;
     darwin_environment();
-    set_locale_path();
+    darwin_locale_init();
     *_NSGetArgc() = count;
     *_NSGetArgv() = darwin_guest.argv;
     char *name = strrchr(darwin_guest.exec_path, '/');

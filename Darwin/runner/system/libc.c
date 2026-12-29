@@ -1,10 +1,12 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
+#include "runner/system/locale.h"
 
 #include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
+#include <locale.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <signal.h>
@@ -15,6 +17,7 @@
 #include <sys/time.h>
 #include <ttyent.h>
 #include <unistd.h>
+#include <xlocale.h>
 
 static void shim___clear_cache(void *begin, void *end) {
     if ((uintptr_t)end > (uintptr_t)begin) {
@@ -172,7 +175,8 @@ DARWIN_SHIM(psiginfo)
         if (function == (const char *)-1) {
             fprintf(stderr, "Assertion failed: %s, file %s, line %d.\n", expression, file, line);
         } else {
-            fprintf(stderr, "Assertion failed: (%s), function %s, file %s, line %d.\n", expression, function, file, line);
+            fprintf(stderr, "Assertion failed: (%s), function %s, file %s, line %d.\n", expression, function, file,
+                    line);
         }
         abort();
     }
@@ -180,3 +184,17 @@ DARWIN_SHIM(psiginfo)
 }
 DARWIN_SHIM(__assert_rtn)
 #endif
+
+#ifndef DARWIN_WORKER
+static char *shim_setlocale(int category, const char *locale) {
+    darwin_locale_prepare(locale);
+    return setlocale(category, locale);
+}
+DARWIN_SHIM(setlocale)
+#endif
+
+static locale_t shim_newlocale(int mask, const char *locale, locale_t base) {
+    darwin_locale_prepare(locale);
+    return newlocale(mask, locale, base);
+}
+DARWIN_SHIM(newlocale)

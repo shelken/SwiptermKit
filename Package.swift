@@ -15,7 +15,7 @@ let package = Package(
         .library(name: "SwiptermDarwinWorker", targets: ["LibSwiptermDarwinWorker"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122704"),
+        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122901"),
     ],
     targets: [
         .binaryTarget(

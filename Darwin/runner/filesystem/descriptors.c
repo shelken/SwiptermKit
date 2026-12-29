@@ -18,6 +18,7 @@
 #include <unistd.h>
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
+#include "worker/process.h"
 #include "worker/program.h"
 #include "worker/terminal.h"
 
@@ -508,6 +509,17 @@ int shim_fcntl(int fd, int command, ...) {
         darwin_path_to_guest(host, (char *)argument);
         return 0;
     }
+#ifdef DARWIN_WORKER
+    case F_GETLK:
+    case F_OFD_GETLK: {
+        struct flock *range = (struct flock *)argument;
+        int result = fcntl(fd, command, range);
+        if (result == 0 && range->l_type != F_UNLCK && range->l_pid > 0) {
+            darwin_client_process_of_worker(worker_process.broker, range->l_pid, &range->l_pid);
+        }
+        return result;
+    }
+#endif
     }
     return fcntl(fd, command, argument);
 }

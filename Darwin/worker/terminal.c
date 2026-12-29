@@ -134,6 +134,10 @@ static bool enter(int fd, darwin_pty_handle *handle) {
     ++users;
     terminal *found = atomic_load_explicit(&terminals[fd], memory_order_acquire);
     if (!found) {
+        if (program_host_file(fd) || program_guarded_fd(fd)) {
+            --users;
+            return false;
+        }
         int saved = errno;
         darwin_pty_handle identified;
         int error = darwin_client_pty_identify(worker_process.broker, fd, &identified);

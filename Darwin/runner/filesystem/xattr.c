@@ -150,6 +150,16 @@ acl_t shim_acl_get_link_np(const char *path, acl_type_t type) {
 }
 DARWIN_SHIM(acl_get_link_np)
 
+static acl_t shim_acl_get_fd_np(int fd, acl_type_t type) {
+    return darwin_fd_visible(fd) ? acl_get_fd_np(fd, type) : nullptr;
+}
+DARWIN_SHIM(acl_get_fd_np)
+
+static acl_t shim_acl_get_fd(int fd) {
+    return shim_acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+}
+DARWIN_SHIM(acl_get_fd)
+
 int shim_acl_set_fd_np(int fd, acl_t acl, acl_type_t type) {
     DARWIN_NODE(node);
     return darwin_fd_writable(fd, "file-write-xattr", &node) ? acl_set_fd_np(fd, acl, type) : -1;

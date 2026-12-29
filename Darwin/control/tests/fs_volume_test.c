@@ -4,6 +4,7 @@
 #include "control/fs_volume.h"
 #include "shared/fs_client.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -12,9 +13,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "control/data.h"
 
 #define CHECK(condition)                                                                                               \
     do {                                                                                                               \
@@ -314,12 +321,10 @@ static void test_advisory_locks(void) {
     CHECK(conflict.ino == 42 && conflict.owner.kind == FS_LOCK_PROCESS && conflict.owner.id == 10 &&
           conflict.start == 0 && conflict.end == 99 && conflict.exclusive);
 
-    fs_lock sh1 = {
-        .owner = {.kind = FS_LOCK_OPEN_FILE, .id = 1}, .ino = 77, .start = 0, .end = 50, .exclusive = false};
+    fs_lock sh1 = {.owner = {.kind = FS_LOCK_OPEN_FILE, .id = 1}, .ino = 77, .start = 0, .end = 50, .exclusive = false};
     fs_lock sh2 = {
         .owner = {.kind = FS_LOCK_OPEN_FILE, .id = 2}, .ino = 77, .start = 25, .end = 75, .exclusive = false};
-    fs_lock ex3 = {
-        .owner = {.kind = FS_LOCK_OPEN_FILE, .id = 3}, .ino = 77, .start = 0, .end = 75, .exclusive = true};
+    fs_lock ex3 = {.owner = {.kind = FS_LOCK_OPEN_FILE, .id = 3}, .ino = 77, .start = 0, .end = 75, .exclusive = true};
     CHECK(fs_locks_acquire(locks, &sh1, nullptr, nullptr) == 0);
     CHECK(fs_locks_acquire(locks, &sh2, nullptr, nullptr) == 0);
     CHECK(fs_locks_acquire(locks, &ex3, nullptr, nullptr) == -EAGAIN);
@@ -381,6 +386,7 @@ static bool buffer_is_uniform(const uint8_t *buf, size_t size, uint8_t byte) {
 
 static void test_suspend_resume_durability(void) {
     puts("suspend_resume_durability");
+
     enum : size_t { FILE_SIZE = 256u << 10 };
 
     char img[PATH_MAX], run_dir[PATH_MAX];
@@ -582,6 +588,250 @@ static void test_ro_base_system_mounts(void) {
     free(err);
 }
 
+typedef struct {
+    int calls;
+    double last;
+    bool cancel;
+} convert_progress_ctx;
+
+static bool convert_progress_cb(void *raw, double fraction) {
+    convert_progress_ctx *ctx = raw;
+    CHECK(fraction >= 0.0 && fraction < 1.0);
+    CHECK(fraction >= ctx->last);
+    ctx->last = fraction;
+    ctx->calls++;
+    return !ctx->cancel;
+}
+
+static void run_fsck_apfs(const char *image_path) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execl("/sbin/fsck_apfs", "fsck_apfs", "-n", "-W", "-s", image_path, nullptr);
+        _exit(127);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_convert_to_apfs(void) {
+    puts("convert_to_apfs");
+    char src[PATH_MAX], dst[PATH_MAX], cancel_dst[PATH_MAX], bad_dst[PATH_MAX];
+    make_path(src, "conv_src_fakefs");
+    make_path(dst, "conv_dst.apfs");
+    make_path(cancel_dst, "conv_cancel.apfs");
+    make_path(bad_dst, "conv_bad.apfs");
+
+    char *err = nullptr;
+    CHECK_OK(swipterm_darwin_data_create(src, SWIPTERM_DARWIN_DATA_FAKEFS, &err), err);
+
+    darwin_data *data = nullptr;
+    CHECK_OK(darwin_data_open(src, &(darwin_data_options){}, &data, &err), err);
+
+    const struct timespec dir_time = {.tv_sec = 1710000100, .tv_nsec = 123456000};
+    const struct timespec file_time = {.tv_sec = 1710000200, .tv_nsec = 654321000};
+    const struct timespec sym_time = {.tv_sec = 1710000300, .tv_nsec = 111222000};
+    const struct timespec fifo_time = {.tv_sec = 1710000400, .tv_nsec = 333444000};
+
+    DARWIN_NODE(dir_a);
+    CHECK(darwin_data_resolve(data, "/dir_a", &dir_a));
+    CHECK(darwin_node_ops(&dir_a)->make(&dir_a, &(darwin_attr){.uid = 501, .gid = 20, .mode = S_IFDIR | 0555}) == 0);
+    CHECK(darwin_node_ops(&dir_a)->setxattr(&dir_a, -1, "user.dirtag", "dirval", 6, 0, 0) == 0);
+
+    DARWIN_NODE(sticky);
+    CHECK(darwin_data_resolve(data, "/sticky", &sticky));
+    CHECK(darwin_node_ops(&sticky)->make(&sticky, &(darwin_attr){.uid = 0, .gid = 0, .mode = S_IFDIR | 01777}) == 0);
+
+    DARWIN_NODE(empty_file);
+    CHECK(darwin_data_resolve(data, "/dir_a/empty", &empty_file));
+    CHECK(darwin_node_ops(&empty_file)
+              ->make(&empty_file, &(darwin_attr){.uid = 501, .gid = 20, .mode = S_IFREG | 0444}) == 0);
+
+    DARWIN_NODE(suid);
+    CHECK(darwin_data_resolve(data, "/dir_a/suid.bin", &suid));
+    CHECK(darwin_node_ops(&suid)->make(&suid, &(darwin_attr){.uid = 0, .gid = 80, .mode = S_IFREG | 04755}) == 0);
+    static const char suid_payload[] = "setuid-binary-content";
+    CHECK(darwin_node_ops(&suid)->write_at(&suid, suid_payload, sizeof(suid_payload) - 1, 0) ==
+          (ssize_t)(sizeof(suid_payload) - 1));
+    CHECK(darwin_node_ops(&suid)->setxattr(&suid, -1, "user.small", "abc", 3, 0, 0) == 0);
+    char big_xattr[8192];
+    for (size_t i = 0; i < sizeof(big_xattr); ++i) {
+        big_xattr[i] = (char)('A' + (i % 26));
+    }
+    CHECK(darwin_node_ops(&suid)->setxattr(&suid, -1, "user.large", big_xattr, sizeof(big_xattr), 0, 0) == 0);
+    CHECK(darwin_node_ops(&suid)->set_times(&suid, -1, (struct timespec[2]){file_time, file_time}) == 0);
+
+    DARWIN_NODE(hl1);
+    CHECK(darwin_data_resolve(data, "/sticky/hardlink1", &hl1));
+    CHECK(darwin_node_ops(&suid)->link(&suid, &hl1) == 0);
+    DARWIN_NODE(hl2);
+    CHECK(darwin_data_resolve(data, "/hardlink2", &hl2));
+    CHECK(darwin_node_ops(&suid)->link(&suid, &hl2) == 0);
+
+    DARWIN_NODE(large);
+    CHECK(darwin_data_resolve(data, "/large_sparse.bin", &large));
+    CHECK(darwin_node_ops(&large)->make(&large, &(darwin_attr){.uid = 501, .gid = 20, .mode = S_IFREG | 0644}) == 0);
+    size_t chunk_sz = (1u << 20) + 12345;
+    uint8_t *chunk = malloc(chunk_sz);
+    CHECK(chunk != nullptr);
+    for (size_t i = 0; i < chunk_sz; ++i) {
+        chunk[i] = (uint8_t)((i * 37 + 13) & 0xff);
+    }
+    CHECK(darwin_node_ops(&large)->write_at(&large, chunk, chunk_sz, 0) == (ssize_t)chunk_sz);
+    CHECK(darwin_node_ops(&large)->truncate(&large, (off_t)(3u << 20)) == 0);
+
+    DARWIN_NODE(sym);
+    CHECK(darwin_data_resolve(data, "/sym", &sym));
+    CHECK(darwin_node_ops(&sym)->symlink(&sym, "dir_a/suid.bin",
+                                         &(darwin_attr){.uid = 501, .gid = 20, .mode = S_IFLNK | 0755}) == 0);
+    CHECK(darwin_node_ops(&sym)->setxattr(&sym, -1, "user.sym", "sval", 4, 0, 0) == 0);
+    CHECK(darwin_node_ops(&sym)->set_times(&sym, -1, (struct timespec[2]){sym_time, sym_time}) == 0);
+
+    DARWIN_NODE(pipe_node);
+    CHECK(darwin_data_resolve(data, "/myfifo", &pipe_node));
+    CHECK(
+        darwin_node_ops(&pipe_node)->make(&pipe_node, &(darwin_attr){.uid = 501, .gid = 20, .mode = S_IFIFO | 0640}) ==
+        0);
+    CHECK(darwin_node_ops(&pipe_node)->set_times(&pipe_node, -1, (struct timespec[2]){fifo_time, fifo_time}) == 0);
+
+    CHECK(darwin_node_ops(&dir_a)->set_times(&dir_a, -1, (struct timespec[2]){dir_time, dir_time}) == 0);
+    CHECK_OK(darwin_data_close(data, &err), err);
+
+    char sock_path[PATH_MAX];
+    snprintf(sock_path, sizeof(sock_path), "%s/skip.sock", src);
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(sfd >= 0);
+    struct sockaddr_un sun = {.sun_family = AF_UNIX};
+    CHECK(strlen(sock_path) < sizeof(sun.sun_path));
+    strlcpy(sun.sun_path, sock_path, sizeof(sun.sun_path));
+    CHECK(bind(sfd, (struct sockaddr *)&sun, sizeof(sun)) == 0);
+    close(sfd);
+
+    convert_progress_ctx cancel_ctx = {.cancel = true};
+    CHECK(swipterm_darwin_data_convert_to_apfs(src, cancel_dst, convert_progress_cb, &cancel_ctx, &err) == ECANCELED);
+    free(err);
+    err = nullptr;
+    CHECK(access(cancel_dst, F_OK) != 0 && errno == ENOENT);
+
+    convert_progress_ctx ok_ctx = {};
+    CHECK_OK(swipterm_darwin_data_convert_to_apfs(src, dst, convert_progress_cb, &ok_ctx, &err), err);
+    CHECK(ok_ctx.calls >= 1 && ok_ctx.last >= 0.90);
+
+    CHECK(swipterm_darwin_data_convert_to_apfs(dst, bad_dst, nullptr, nullptr, &err) == ENOTDIR);
+    free(err);
+    err = nullptr;
+    CHECK(access(bad_dst, F_OK) != 0 && errno == ENOENT);
+
+    run_fsck_apfs(dst);
+
+    int img_fd = open(dst, O_RDONLY | O_CLOEXEC);
+    CHECK(img_fd >= 0);
+    apfs_volume *vol = nullptr;
+    CHECK(apfs_open(img_fd, &(apfs_open_options){.read_only = true}, &vol) == 0);
+
+    apfs_ino_t dir_a_ino = 0, sticky_ino = 0, suid_ino = 0, hl1_ino = 0, hl2_ino = 0, empty_ino = 0, large_ino = 0,
+               sym_ino = 0, fifo_ino = 0, sock_ino = 0;
+    uint8_t dt = 0;
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "dir_a", 5, &dir_a_ino, &dt) == 0 && dt == DT_DIR);
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "sticky", 6, &sticky_ino, &dt) == 0 && dt == DT_DIR);
+    CHECK(apfs_lookup(vol, dir_a_ino, "suid.bin", 8, &suid_ino, &dt) == 0 && dt == DT_REG);
+    CHECK(apfs_lookup(vol, sticky_ino, "hardlink1", 9, &hl1_ino, &dt) == 0 && dt == DT_REG);
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "hardlink2", 9, &hl2_ino, &dt) == 0 && dt == DT_REG);
+    CHECK(suid_ino == hl1_ino && suid_ino == hl2_ino);
+    CHECK(apfs_lookup(vol, dir_a_ino, "empty", 5, &empty_ino, &dt) == 0 && dt == DT_REG);
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "large_sparse.bin", 16, &large_ino, &dt) == 0 && dt == DT_REG);
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "sym", 3, &sym_ino, &dt) == 0 && dt == DT_LNK);
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "myfifo", 6, &fifo_ino, &dt) == 0 && dt == DT_FIFO);
+    CHECK(apfs_lookup(vol, APFS_ROOT_INO, "skip.sock", 9, &sock_ino, &dt) == -ENOENT);
+
+    apfs_stat st = {};
+    CHECK(apfs_getattr(vol, dir_a_ino, &st) == 0);
+    CHECK(st.uid == 501 && st.gid == 20 && (st.mode & 07777) == 0555);
+    CHECK(st.mod_ns == (uint64_t)dir_time.tv_sec * NSEC_PER_SEC + (uint64_t)dir_time.tv_nsec);
+    char xbuf[64] = {};
+    CHECK(apfs_getxattr(vol, dir_a_ino, "user.dirtag", xbuf, sizeof(xbuf), 0) == 6 && memcmp(xbuf, "dirval", 6) == 0);
+    CHECK(apfs_getxattr(vol, dir_a_ino, "com.swipterm.metadata", xbuf, sizeof(xbuf), 0) == -ENOATTR);
+
+    CHECK(apfs_getattr(vol, sticky_ino, &st) == 0 && (st.mode & 07777) == 01777);
+    CHECK(apfs_getattr(vol, empty_ino, &st) == 0 && st.uid == 501 && st.gid == 20 && (st.mode & 07777) == 0444 &&
+          st.size == 0);
+
+    CHECK(apfs_getattr(vol, suid_ino, &st) == 0);
+    CHECK(st.uid == 0 && st.gid == 80 && (st.mode & 07777) == 04755 && st.nlink == 3);
+    CHECK(st.mod_ns == (uint64_t)file_time.tv_sec * NSEC_PER_SEC + (uint64_t)file_time.tv_nsec);
+    char content[64] = {};
+    CHECK(apfs_pread(vol, suid_ino, content, sizeof(content), 0) == (ssize_t)(sizeof(suid_payload) - 1) &&
+          strcmp(content, suid_payload) == 0);
+    CHECK(apfs_getxattr(vol, suid_ino, "user.small", xbuf, sizeof(xbuf), 0) == 3 && memcmp(xbuf, "abc", 3) == 0);
+    char big_got[8192] = {};
+    CHECK(apfs_getxattr(vol, suid_ino, "user.large", big_got, sizeof(big_got), 0) == (ssize_t)sizeof(big_xattr) &&
+          memcmp(big_got, big_xattr, sizeof(big_xattr)) == 0);
+    CHECK(apfs_getxattr(vol, suid_ino, "com.swipterm.metadata", xbuf, sizeof(xbuf), 0) == -ENOATTR);
+
+    CHECK(apfs_getattr(vol, large_ino, &st) == 0 && st.size == (3u << 20));
+    uint8_t *got_chunk = malloc(chunk_sz);
+    CHECK(got_chunk != nullptr);
+    CHECK(apfs_pread(vol, large_ino, got_chunk, chunk_sz, 0) == (ssize_t)chunk_sz &&
+          memcmp(got_chunk, chunk, chunk_sz) == 0);
+    uint8_t tail_check[4096];
+    CHECK(apfs_pread(vol, large_ino, tail_check, sizeof(tail_check), (3u << 20) - sizeof(tail_check)) ==
+          (ssize_t)sizeof(tail_check));
+    CHECK(buffer_is_uniform(tail_check, sizeof(tail_check), 0));
+    free(got_chunk);
+    free(chunk);
+
+    CHECK(apfs_getattr(vol, sym_ino, &st) == 0 && st.uid == 501 && st.gid == 20 && (st.mode & 07777) == 0755);
+    CHECK(st.mod_ns == (uint64_t)sym_time.tv_sec * NSEC_PER_SEC + (uint64_t)sym_time.tv_nsec);
+    char sym_target[64] = {};
+    CHECK(apfs_readlink(vol, sym_ino, sym_target, sizeof(sym_target)) == 14 &&
+          memcmp(sym_target, "dir_a/suid.bin", 14) == 0);
+    CHECK(apfs_getxattr(vol, sym_ino, "user.sym", xbuf, sizeof(xbuf), 0) == 4 && memcmp(xbuf, "sval", 4) == 0);
+
+    CHECK(apfs_getattr(vol, fifo_ino, &st) == 0 && st.uid == 501 && st.gid == 20 && (st.mode & 07777) == 0640);
+    CHECK(st.mod_ns == (uint64_t)fifo_time.tv_sec * NSEC_PER_SEC + (uint64_t)fifo_time.tv_nsec);
+
+    CHECK(apfs_close(vol) == 0);
+    close(img_fd);
+
+    char small_src[PATH_MAX], small_dst[PATH_MAX];
+    make_path(small_src, "conv_small_fakefs");
+    make_path(small_dst, "conv_small.apfs");
+    CHECK_OK(swipterm_darwin_data_create(small_src, SWIPTERM_DARWIN_DATA_FAKEFS, &err), err);
+    char sub[PATH_MAX], fpath[PATH_MAX], hl_orig[PATH_MAX], hl_dst[PATH_MAX];
+    snprintf(sub, sizeof(sub), "%s/files", small_src);
+    CHECK(mkdir(sub, 0755) == 0);
+    static const char tiny_data[100] = "small-file-for-progress-unit-test";
+    for (int i = 0; i < 500; ++i) {
+        snprintf(fpath, sizeof(fpath), "%s/f%03d", sub, i);
+        int fd = open(fpath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        CHECK(write(fd, tiny_data, sizeof(tiny_data)) == (ssize_t)sizeof(tiny_data));
+        close(fd);
+    }
+    snprintf(hl_orig, sizeof(hl_orig), "%s/shared.bin", small_src);
+    int hfd = open(hl_orig, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
+    CHECK(hfd >= 0);
+    uint8_t shared_buf[65536];
+    memset(shared_buf, 0x5A, sizeof(shared_buf));
+    CHECK(write(hfd, shared_buf, sizeof(shared_buf)) == (ssize_t)sizeof(shared_buf));
+    close(hfd);
+    for (int i = 0; i < 100; ++i) {
+        snprintf(hl_dst, sizeof(hl_dst), "%s/hl%03d", sub, i);
+        CHECK(link(hl_orig, hl_dst) == 0);
+    }
+    convert_progress_ctx small_ctx = {};
+    CHECK_OK(swipterm_darwin_data_convert_to_apfs(small_src, small_dst, convert_progress_cb, &small_ctx, &err), err);
+    CHECK(small_ctx.calls >= 2 && small_ctx.last >= 0.90);
+    run_fsck_apfs(small_dst);
+}
+
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char *base = getenv("TMPDIR");
@@ -596,6 +846,7 @@ int main(void) {
     test_advisory_locks();
     test_suspend_resume_durability();
     test_ro_base_system_mounts();
+    test_convert_to_apfs();
 
     removefile(test_dir, nullptr, REMOVEFILE_RECURSIVE);
     puts("ok");

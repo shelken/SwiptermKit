@@ -209,6 +209,28 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
     }
 }
 
+void darwin_meta_read(int fd, const char *path, uid_t owner, gid_t group, const struct stat *info, darwin_attr *attr) {
+    pthread_once(&host_once, host_ids_load);
+    *attr = (darwin_attr){
+        .uid = info->st_uid == host_uid ? owner : info->st_uid,
+        .gid = info->st_gid == host_gid ? group : info->st_gid,
+        .mode = info->st_mode,
+    };
+    if ((info->st_flags & METADATA_MARKER) == 0) {
+        return;
+    }
+    metadata_record record;
+    ssize_t length = fd >= 0 ? fgetxattr(fd, metadata_name, &record, sizeof(record), 0, 0)
+                             : getxattr(path, metadata_name, &record, sizeof(record), 0, XATTR_NOFOLLOW);
+    if (length == (ssize_t)sizeof(record)) {
+        *attr = (darwin_attr){
+            .uid = record.uid,
+            .gid = record.gid,
+            .mode = (info->st_mode & S_IFMT) | (record.mode & ~S_IFMT),
+        };
+    }
+}
+
 mode_t darwin_meta_host_mode(mode_t mode) {
     return (mode & ACCESSPERMS) | (S_ISDIR(mode) ? S_IRWXU : S_IRUSR | S_IWUSR);
 }

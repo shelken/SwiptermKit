@@ -1,16 +1,23 @@
 #include "LibSwiptermDarwin.h"
+#include "apfs/apfs.h"
 #include "control/data.h"
 #include "control/files.h"
+#include "shared/fs_protocol.h"
 #include "shared/log.h"
+#include "shared/metadata.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -138,7 +145,7 @@ static bool fsctl_unavailable(int error) {
     return error == EPERM || error == EACCES || error == ENOTSUP;
 }
 
-enum : fsobj_type_t { ENTRY_REGULAR = 1, ENTRY_DIRECTORY = 2, ENTRY_SYMLINK = 5 };
+enum : fsobj_type_t { ENTRY_REGULAR = 1, ENTRY_DIRECTORY = 2, ENTRY_SYMLINK = 5, ENTRY_FIFO = 7 };
 
 enum {
     SIZE_BUFFER = 32 * 1024,
@@ -166,6 +173,7 @@ typedef struct {
 typedef struct {
     CFMutableSetRef links;
     int64_t total;
+    int64_t entries;
     char **error_message;
 } size_scan;
 
@@ -216,17 +224,23 @@ static int size_directory(size_scan *scan, int parent, const char *name) {
             }
             const char *child = (const char *)entry + offsetof(size_entry, name) + entry->name.attr_dataoffset;
             if (entry->type == ENTRY_DIRECTORY) {
+                ++scan->entries;
                 if (!(entry->returned.dirattr & ATTR_DIR_ENTRYCOUNT) || entry->children) {
                     error = size_directory(scan, fd, child);
                 }
                 continue;
             }
             if (entry->returned.commonattr & ATTR_CMN_OBJTYPE) {
+                if (entry->type == ENTRY_FIFO) {
+                    ++scan->entries;
+                    continue;
+                }
                 if (entry->type != ENTRY_REGULAR && entry->type != ENTRY_SYMLINK) {
                     continue;
                 }
                 if ((entry->returned.commonattr & SIZE_IDENTITY) == SIZE_IDENTITY &&
                     entry->returned.fileattr == SIZE_FILE_ATTRS) {
+                    ++scan->entries;
                     error = size_file(scan, entry->device, entry->inode, entry->links, entry->size);
                     continue;
                 }
@@ -235,9 +249,13 @@ static int size_directory(size_scan *scan, int parent, const char *name) {
             if (fstatat(fd, child, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                 error = darwin_error(scan->error_message, "read", child, errno);
             } else if (S_ISDIR(st.st_mode)) {
+                ++scan->entries;
                 error = size_directory(scan, fd, child);
             } else if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+                ++scan->entries;
                 error = size_file(scan, st.st_dev, st.st_ino, st.st_nlink, st.st_size);
+            } else if (S_ISFIFO(st.st_mode)) {
+                ++scan->entries;
             }
         }
     }
@@ -246,7 +264,7 @@ static int size_directory(size_scan *scan, int parent, const char *name) {
     return darwin_error(scan->error_message, "read", name, error);
 }
 
-static int tree_size(const char *data_path, int64_t *size_out, char **error_message) {
+static int tree_measure(const char *data_path, int64_t *size_out, int64_t *entries_out, char **error_message) {
     size_scan scan = {
         .links = CFSetCreateMutable(nullptr, 0, &kCFTypeSetCallBacks),
         .error_message = error_message,
@@ -258,8 +276,15 @@ static int tree_size(const char *data_path, int64_t *size_out, char **error_mess
     CFRelease(scan.links);
     if (error == 0) {
         *size_out = scan.total;
+        if (entries_out != nullptr) {
+            *entries_out = scan.entries;
+        }
     }
     return error;
+}
+
+static int tree_size(const char *data_path, int64_t *size_out, char **error_message) {
+    return tree_measure(data_path, size_out, nullptr, error_message);
 }
 
 static int create_fakefs(const char *data_path, char **error_message) {
@@ -771,5 +796,614 @@ int swipterm_darwin_data_import(const char *archive_path, const char *data_path,
         }
     }
     close(fd);
+    return error;
+}
+
+// MARK: - Convert fakefs to APFS
+
+enum : uint64_t { CONVERT_PROGRESS_INTERVAL_NS = 150 * NSEC_PER_MSEC };
+
+enum : uint32_t { CONVERT_CACHE_SLOTS = 4096u };
+
+enum : int64_t { CONVERT_ENTRY_WEIGHT = 4096 };
+
+typedef struct {
+    uint64_t dev;
+    uint64_t ino;
+    apfs_ino_t dst_ino;
+    bool used;
+} hardlink_entry;
+
+typedef struct {
+    int src_fd;
+    char *source_path;
+    apfs_volume *vol;
+    swipterm_darwin_progress_handler handler;
+    void *context;
+    uint64_t next_report;
+    int64_t total;
+    int64_t done;
+    char **error_message;
+    uint8_t *buffer;
+    char *xattr_names;
+    size_t xattr_names_cap;
+    void *xattr_value;
+    size_t xattr_value_cap;
+    char *path;
+    size_t path_len;
+    size_t path_cap;
+    hardlink_entry *hardlinks;
+    size_t hardlink_count;
+    size_t hardlink_cap;
+} data_convert;
+
+static int convert_failed(const data_convert *state, const char *path, int code) {
+    darwin_set_error(state->error_message, "%s: %s", path, strerror(code));
+    return code;
+}
+
+static uint64_t hardlink_hash(uint64_t dev, uint64_t ino) {
+    uint64_t h = (dev * 0x9e3779b97f4a7c15ULL) ^ ino;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
+
+static bool hardlink_find(const data_convert *state, dev_t dev, ino_t ino, apfs_ino_t *dst_ino_out) {
+    if (state->hardlink_cap == 0) {
+        return false;
+    }
+    size_t mask = state->hardlink_cap - 1;
+    size_t idx = (size_t)hardlink_hash((uint64_t)dev, (uint64_t)ino) & mask;
+    while (state->hardlinks[idx].used) {
+        if (state->hardlinks[idx].dev == (uint64_t)dev && state->hardlinks[idx].ino == (uint64_t)ino) {
+            *dst_ino_out = state->hardlinks[idx].dst_ino;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+static int hardlink_insert(data_convert *state, dev_t dev, ino_t ino, apfs_ino_t dst_ino) {
+    if (state->hardlink_count * 10 >= state->hardlink_cap * 7) {
+        size_t new_cap = state->hardlink_cap == 0 ? 1024 : state->hardlink_cap * 2;
+        hardlink_entry *grown = calloc(new_cap, sizeof(*grown));
+        if (grown == nullptr) {
+            return ENOMEM;
+        }
+        size_t mask = new_cap - 1;
+        for (size_t i = 0; i < state->hardlink_cap; ++i) {
+            if (!state->hardlinks[i].used) {
+                continue;
+            }
+            size_t idx = (size_t)hardlink_hash(state->hardlinks[i].dev, state->hardlinks[i].ino) & mask;
+            while (grown[idx].used) {
+                idx = (idx + 1) & mask;
+            }
+            grown[idx] = state->hardlinks[i];
+        }
+        free(state->hardlinks);
+        state->hardlinks = grown;
+        state->hardlink_cap = new_cap;
+    }
+    size_t mask = state->hardlink_cap - 1;
+    size_t idx = (size_t)hardlink_hash((uint64_t)dev, (uint64_t)ino) & mask;
+    while (state->hardlinks[idx].used) {
+        if (state->hardlinks[idx].dev == (uint64_t)dev && state->hardlinks[idx].ino == (uint64_t)ino) {
+            state->hardlinks[idx].dst_ino = dst_ino;
+            return 0;
+        }
+        idx = (idx + 1) & mask;
+    }
+    state->hardlinks[idx] = (hardlink_entry){
+        .dev = (uint64_t)dev,
+        .ino = (uint64_t)ino,
+        .dst_ino = dst_ino,
+        .used = true,
+    };
+    state->hardlink_count++;
+    return 0;
+}
+
+static bool convert_path_push(data_convert *state, const char *name, size_t *saved_len) {
+    size_t len = state->path_len;
+    size_t nlen = strlen(name);
+    size_t needed = len + 1 + nlen + 1;
+    if (needed > state->path_cap) {
+        size_t cap = state->path_cap == 0 ? PATH_MAX : state->path_cap * 2;
+        while (cap < needed) {
+            cap *= 2;
+        }
+        char *grown = realloc(state->path, cap);
+        if (grown == nullptr) {
+            return false;
+        }
+        state->path = grown;
+        state->path_cap = cap;
+    }
+    *saved_len = len;
+    state->path[len] = '/';
+    memcpy(state->path + len + 1, name, nlen + 1);
+    state->path_len = len + 1 + nlen;
+    return true;
+}
+
+static void convert_path_pop(data_convert *state, size_t saved_len) {
+    state->path_len = saved_len;
+    state->path[saved_len] = '\0';
+}
+
+static int convert_report(data_convert *state, bool force) {
+    if (state->handler == nullptr) {
+        return 0;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!force && now < state->next_report) {
+        return 0;
+    }
+    double fraction = state->total > 0 ? (double)state->done / (double)state->total : 0;
+    if (fraction > 0.99) {
+        fraction = 0.99;
+    }
+    // iOS terminates apps (0xdead10cc) that hold BSD file locks inside an App Group container while suspended.
+    flock(state->src_fd, LOCK_UN);
+    bool keep_going = state->handler(state->context, fraction);
+    state->next_report = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + CONVERT_PROGRESS_INTERVAL_NS;
+    if (!keep_going) {
+        return convert_failed(state, state->source_path, ECANCELED);
+    }
+    if (flock(state->src_fd, LOCK_SH | LOCK_NB) != 0) {
+        return darwin_error(state->error_message, "lock", state->source_path, errno);
+    }
+    return 0;
+}
+
+static bool skip_host_xattr(const char *name) {
+    return darwin_meta_hidden(name) || fs_xattr_hidden(name) || strcmp(name, "com.apple.fs.symlink") == 0 ||
+           strcmp(name, "com.apple.decmpfs") == 0 || strlen(name) > APFS_XATTR_NAME_MAX;
+}
+
+static int convert_copy_xattrs(data_convert *state, int fd, const char *host_path, apfs_ino_t dst_ino) {
+    ssize_t list_len = fd >= 0 ? flistxattr(fd, state->xattr_names, state->xattr_names_cap, 0)
+                               : listxattr(host_path, state->xattr_names, state->xattr_names_cap, XATTR_NOFOLLOW);
+    if (list_len < 0 && errno == ERANGE) {
+        ssize_t needed = fd >= 0 ? flistxattr(fd, nullptr, 0, 0) : listxattr(host_path, nullptr, 0, XATTR_NOFOLLOW);
+        if (needed <= 0) {
+            list_len = needed;
+        } else {
+            char *grown = realloc(state->xattr_names, (size_t)needed);
+            if (grown == nullptr) {
+                return convert_failed(state, host_path, ENOMEM);
+            }
+            state->xattr_names = grown;
+            state->xattr_names_cap = (size_t)needed;
+            list_len = fd >= 0 ? flistxattr(fd, state->xattr_names, state->xattr_names_cap, 0)
+                               : listxattr(host_path, state->xattr_names, state->xattr_names_cap, XATTR_NOFOLLOW);
+        }
+    }
+    if (list_len <= 0) {
+        if (list_len == 0 || errno == ENOTSUP || errno == EPERM || errno == EACCES) {
+            return 0;
+        }
+        return convert_failed(state, host_path, errno);
+    }
+    for (ssize_t pos = 0; pos < list_len;) {
+        const char *name = state->xattr_names + pos;
+        size_t step = strlen(name) + 1;
+        pos += (ssize_t)step;
+        if (skip_host_xattr(name)) {
+            continue;
+        }
+        ssize_t val_len =
+            fd >= 0 ? fgetxattr(fd, name, state->xattr_value, state->xattr_value_cap, 0, 0)
+                    : getxattr(host_path, name, state->xattr_value, state->xattr_value_cap, 0, XATTR_NOFOLLOW);
+        if (val_len < 0 && errno == ERANGE) {
+            ssize_t needed = fd >= 0 ? fgetxattr(fd, name, nullptr, 0, 0, 0)
+                                     : getxattr(host_path, name, nullptr, 0, 0, XATTR_NOFOLLOW);
+            if (needed <= 0) {
+                val_len = needed;
+            } else {
+                void *grown = realloc(state->xattr_value, (size_t)needed);
+                if (grown == nullptr) {
+                    return convert_failed(state, host_path, ENOMEM);
+                }
+                state->xattr_value = grown;
+                state->xattr_value_cap = (size_t)needed;
+                val_len =
+                    fd >= 0 ? fgetxattr(fd, name, state->xattr_value, state->xattr_value_cap, 0, 0)
+                            : getxattr(host_path, name, state->xattr_value, state->xattr_value_cap, 0, XATTR_NOFOLLOW);
+            }
+        }
+        if (val_len < 0) {
+            if (errno == ENOATTR || errno == EPERM || errno == EACCES) {
+                continue;
+            }
+            return convert_failed(state, host_path, errno);
+        }
+        if (strcmp(name, XATTR_FINDERINFO_NAME) == 0 && val_len == 32) {
+            static const uint8_t zero_finder[32];
+            if (memcmp(state->xattr_value, zero_finder, sizeof(zero_finder)) == 0) {
+                continue;
+            }
+        }
+        int err = apfs_setxattr(state->vol, dst_ino, name, state->xattr_value, (size_t)val_len, 0, 0);
+        if (err < 0) {
+            return convert_failed(state, host_path, -err);
+        }
+    }
+    return 0;
+}
+
+static int convert_set_times(data_convert *state, apfs_ino_t dst_ino, const struct stat *st, const char *path) {
+    apfs_stat times = {
+        .access_ns = darwin_image_time(st->st_atimespec),
+        .mod_ns = darwin_image_time(st->st_mtimespec),
+        .create_ns = darwin_image_time(st->st_birthtimespec),
+    };
+    int err =
+        apfs_setattr(state->vol, dst_ino, APFS_SETATTR_ATIME | APFS_SETATTR_MTIME | APFS_SETATTR_BIRTHTIME, &times);
+    return err < 0 ? convert_failed(state, path, -err) : 0;
+}
+
+static int convert_copy_regular(data_convert *state, int fd, apfs_ino_t dst_ino, const struct stat *st,
+                                const char *path) {
+    if (st->st_size <= 0) {
+        return 0;
+    }
+    uint64_t offset = 0;
+    uint64_t written_end = 0;
+    for (;;) {
+        ssize_t n = read(fd, state->buffer, TRANSFER_BUFFER);
+        if (n == 0) {
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return convert_failed(state, path, errno);
+        }
+        bool zero = state->buffer[0] == 0 && (n == 1 || memcmp(state->buffer, state->buffer + 1, (size_t)n - 1) == 0);
+        if (!zero) {
+            ssize_t wrote = apfs_pwrite(state->vol, dst_ino, state->buffer, (size_t)n, offset, nullptr);
+            if (wrote != n) {
+                return convert_failed(state, path, wrote < 0 ? -(int)wrote : EIO);
+            }
+            written_end = offset + (uint64_t)n;
+        }
+        offset += (uint64_t)n;
+        state->done += n;
+        int error = convert_report(state, false);
+        if (error != 0) {
+            return error;
+        }
+    }
+    if (offset > written_end) {
+        int err = apfs_setattr(state->vol, dst_ino, APFS_SETATTR_SIZE, &(apfs_stat){.size = offset});
+        if (err < 0) {
+            return convert_failed(state, path, -err);
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    char *name;
+    apfs_ino_t dst_ino;
+    struct stat st;
+} convert_subdir;
+
+static int convert_directory(data_convert *state, apfs_ino_t dst_dir_ino) {
+    int dir_fd = open(state->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return convert_failed(state, state->path, errno);
+    }
+    DIR *dir = fdopendir(dir_fd);
+    if (dir == nullptr) {
+        int err = errno;
+        close(dir_fd);
+        return convert_failed(state, state->path, err);
+    }
+    convert_subdir *subdirs = nullptr;
+    size_t subdir_count = 0;
+    size_t subdir_cap = 0;
+    int error = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                error = convert_failed(state, state->path, errno);
+            }
+            break;
+        }
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            continue;
+        }
+        size_t name_len = strlen(name);
+        struct stat st;
+        if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            error = convert_failed(state, name, errno);
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int sub_fd = openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub_fd < 0) {
+                error = convert_failed(state, name, errno);
+                break;
+            }
+            darwin_attr attr;
+            darwin_meta_read(sub_fd, nullptr, DARWIN_DATA_OWNER, DARWIN_DATA_GROUP, &st, &attr);
+            apfs_stat dst_st = {};
+            int err =
+                apfs_mkdir(state->vol, dst_dir_ino, name, name_len, (uint16_t)attr.mode, attr.uid, attr.gid, &dst_st);
+            if (err < 0) {
+                close(sub_fd);
+                error = convert_failed(state, name, -err);
+                break;
+            }
+            error = convert_copy_xattrs(state, sub_fd, name, dst_st.ino);
+            close(sub_fd);
+            if (error != 0) {
+                break;
+            }
+            if (subdir_count == subdir_cap) {
+                size_t next = subdir_cap == 0 ? 32 : subdir_cap * 2;
+                convert_subdir *grown = realloc(subdirs, next * sizeof(*grown));
+                if (grown == nullptr) {
+                    error = convert_failed(state, name, ENOMEM);
+                    break;
+                }
+                subdirs = grown;
+                subdir_cap = next;
+            }
+            char *copy = strdup(name);
+            if (copy == nullptr) {
+                error = convert_failed(state, name, ENOMEM);
+                break;
+            }
+            subdirs[subdir_count++] = (convert_subdir){.name = copy, .dst_ino = dst_st.ino, .st = st};
+            state->done += CONVERT_ENTRY_WEIGHT;
+        } else if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode) || S_ISFIFO(st.st_mode)) {
+            apfs_ino_t existing = 0;
+            if (st.st_nlink > 1 && hardlink_find(state, st.st_dev, st.st_ino, &existing)) {
+                int err = apfs_link(state->vol, existing, dst_dir_ino, name, name_len);
+                if (err < 0) {
+                    error = convert_failed(state, name, -err);
+                    break;
+                }
+            } else if (S_ISREG(st.st_mode)) {
+                int fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) {
+                    error = convert_failed(state, name, errno);
+                    break;
+                }
+                darwin_attr attr;
+                darwin_meta_read(fd, nullptr, DARWIN_DATA_OWNER, DARWIN_DATA_GROUP, &st, &attr);
+                apfs_stat dst_st = {};
+                int err = apfs_create(state->vol, dst_dir_ino, name, name_len, (uint16_t)attr.mode, attr.uid, attr.gid,
+                                      &dst_st);
+                if (err < 0) {
+                    close(fd);
+                    error = convert_failed(state, name, -err);
+                    break;
+                }
+                error = convert_copy_regular(state, fd, dst_st.ino, &st, name);
+                if (error == 0) {
+                    error = convert_copy_xattrs(state, fd, name, dst_st.ino);
+                }
+                close(fd);
+                if (error == 0) {
+                    error = convert_set_times(state, dst_st.ino, &st, name);
+                }
+                if (error == 0 && st.st_nlink > 1) {
+                    int h_err = hardlink_insert(state, st.st_dev, st.st_ino, dst_st.ino);
+                    if (h_err != 0) {
+                        error = convert_failed(state, name, h_err);
+                    }
+                }
+                if (error != 0) {
+                    break;
+                }
+            } else {
+                size_t saved = 0;
+                if (!convert_path_push(state, name, &saved)) {
+                    error = convert_failed(state, name, ENOMEM);
+                    break;
+                }
+                darwin_attr attr;
+                darwin_meta_read(-1, state->path, DARWIN_DATA_OWNER, DARWIN_DATA_GROUP, &st, &attr);
+                apfs_stat dst_st = {};
+                int err = 0;
+                if (S_ISLNK(st.st_mode)) {
+                    char target[PATH_MAX];
+                    ssize_t tlen = readlinkat(dir_fd, name, target, sizeof(target) - 1);
+                    if (tlen < 0) {
+                        error = convert_failed(state, state->path, errno);
+                    } else {
+                        target[tlen] = '\0';
+                        err = apfs_symlink(state->vol, dst_dir_ino, name, name_len, target, (size_t)tlen,
+                                           (uint16_t)attr.mode, attr.uid, attr.gid, &dst_st);
+                        if (err < 0) {
+                            error = convert_failed(state, state->path, -err);
+                        } else {
+                            state->done += tlen;
+                        }
+                    }
+                } else {
+                    err = apfs_mknod(state->vol, dst_dir_ino, name, name_len, (uint16_t)attr.mode, attr.uid, attr.gid,
+                                     0, &dst_st);
+                    if (err < 0) {
+                        error = convert_failed(state, state->path, -err);
+                    }
+                }
+                if (error == 0) {
+                    error = convert_copy_xattrs(state, -1, state->path, dst_st.ino);
+                }
+                if (error == 0) {
+                    error = convert_set_times(state, dst_st.ino, &st, state->path);
+                }
+                if (error == 0 && st.st_nlink > 1) {
+                    int h_err = hardlink_insert(state, st.st_dev, st.st_ino, dst_st.ino);
+                    if (h_err != 0) {
+                        error = convert_failed(state, state->path, h_err);
+                    }
+                }
+                convert_path_pop(state, saved);
+                if (error != 0) {
+                    break;
+                }
+            }
+            state->done += CONVERT_ENTRY_WEIGHT;
+        }
+        error = convert_report(state, false);
+        if (error != 0) {
+            break;
+        }
+    }
+    closedir(dir);
+    for (size_t i = 0; error == 0 && i < subdir_count; ++i) {
+        size_t saved = 0;
+        if (!convert_path_push(state, subdirs[i].name, &saved)) {
+            error = convert_failed(state, subdirs[i].name, ENOMEM);
+            break;
+        }
+        error = convert_directory(state, subdirs[i].dst_ino);
+        if (error == 0) {
+            error = convert_set_times(state, subdirs[i].dst_ino, &subdirs[i].st, state->path);
+        }
+        convert_path_pop(state, saved);
+    }
+    for (size_t i = 0; i < subdir_count; ++i) {
+        free(subdirs[i].name);
+    }
+    free(subdirs);
+    return error;
+}
+
+int swipterm_darwin_data_convert_to_apfs(const char *source_path, const char *destination_path,
+                                         swipterm_darwin_progress_handler progress, void *context,
+                                         char **error_message) {
+    data_convert state = {
+        .src_fd = -1,
+        .handler = progress,
+        .context = context,
+        .error_message = error_message,
+    };
+    state.src_fd = open(source_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (state.src_fd < 0) {
+        return darwin_error(error_message, "open", source_path, errno);
+    }
+    if (flock(state.src_fd, LOCK_SH | LOCK_NB) != 0) {
+        int err = errno;
+        close(state.src_fd);
+        return darwin_error(error_message, "lock", source_path, err);
+    }
+    state.source_path = realpath(source_path, nullptr);
+    struct stat root_st;
+    if (state.source_path == nullptr || fstat(state.src_fd, &root_st) != 0) {
+        int err = errno;
+        free(state.source_path);
+        close(state.src_fd);
+        return darwin_error(error_message, "open", source_path, err);
+    }
+    int64_t total_bytes = 0, total_entries = 0;
+    flock(state.src_fd, LOCK_UN);
+    int error = tree_measure(state.source_path, &total_bytes, &total_entries, error_message);
+    if (error == 0 && flock(state.src_fd, LOCK_SH | LOCK_NB) != 0) {
+        error = darwin_error(error_message, "lock", source_path, errno);
+    }
+    state.total = total_bytes + total_entries * CONVERT_ENTRY_WEIGHT;
+    int dst_fd = -1;
+    bool dst_created = false;
+    if (error == 0) {
+        dst_fd = open(destination_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (dst_fd < 0) {
+            error = darwin_error(error_message, "create", destination_path, errno);
+        } else {
+            dst_created = true;
+            apfs_format_options format_opts = {.volume_name = "Data"};
+            int fmt_err = apfs_format(dst_fd, &format_opts);
+            if (fmt_err < 0) {
+                error = darwin_error(error_message, "format", destination_path, -fmt_err);
+            }
+        }
+    }
+    if (error == 0) {
+        struct statfs host_fs;
+        uint64_t max_size = fstatfs(dst_fd, &host_fs) == 0 ? (uint64_t)host_fs.f_blocks * (uint64_t)host_fs.f_bsize : 0;
+        apfs_open_options open_opts = {
+            .max_size_bytes = max_size,
+            .cache_slots = CONVERT_CACHE_SLOTS,
+        };
+        int open_err = apfs_open(dst_fd, &open_opts, &state.vol);
+        if (open_err < 0) {
+            error = darwin_error(error_message, "open", destination_path, -open_err);
+        }
+    }
+    if (error == 0) {
+        size_t root_len = strlen(state.source_path);
+        state.path_cap = root_len + PATH_MAX;
+        state.path = malloc(state.path_cap);
+        state.buffer = malloc(TRANSFER_BUFFER);
+        state.xattr_names_cap = 4096;
+        state.xattr_names = malloc(state.xattr_names_cap);
+        state.xattr_value_cap = 4096;
+        state.xattr_value = malloc(state.xattr_value_cap);
+        if (state.path == nullptr || state.buffer == nullptr || state.xattr_names == nullptr ||
+            state.xattr_value == nullptr) {
+            error = convert_failed(&state, destination_path, ENOMEM);
+        } else {
+            memcpy(state.path, state.source_path, root_len + 1);
+            state.path_len = root_len;
+        }
+    }
+    if (error == 0) {
+        darwin_attr root_attr;
+        darwin_meta_read(state.src_fd, state.source_path, DARWIN_DATA_OWNER, DARWIN_DATA_GROUP, &root_st, &root_attr);
+        apfs_stat attr_stat = {.mode = (uint16_t)root_attr.mode, .uid = root_attr.uid, .gid = root_attr.gid};
+        int err =
+            apfs_setattr(state.vol, APFS_ROOT_INO, APFS_SETATTR_MODE | APFS_SETATTR_UID | APFS_SETATTR_GID, &attr_stat);
+        if (err < 0) {
+            error = convert_failed(&state, state.source_path, -err);
+        }
+        if (error == 0) {
+            error = convert_copy_xattrs(&state, state.src_fd, state.source_path, APFS_ROOT_INO);
+        }
+        if (error == 0) {
+            error = convert_directory(&state, APFS_ROOT_INO);
+        }
+        if (error == 0) {
+            error = convert_set_times(&state, APFS_ROOT_INO, &root_st, state.source_path);
+        }
+        if (error == 0) {
+            error = convert_report(&state, true);
+        }
+    }
+    if (state.vol != nullptr) {
+        if (error == 0) {
+            int close_err = apfs_close(state.vol);
+            if (close_err < 0) {
+                error = darwin_error(error_message, "store the changes of", destination_path, -close_err);
+            }
+        } else {
+            apfs_abandon(state.vol);
+        }
+    }
+    if (dst_fd >= 0 && close(dst_fd) != 0 && error == 0) {
+        error = darwin_error(error_message, "store the changes of", destination_path, errno);
+    }
+    if (error != 0 && dst_created) {
+        unlink(destination_path);
+    }
+    close(state.src_fd);
+    free(state.hardlinks);
+    free(state.path);
+    free(state.xattr_value);
+    free(state.xattr_names);
+    free(state.buffer);
+    free(state.source_path);
     return error;
 }

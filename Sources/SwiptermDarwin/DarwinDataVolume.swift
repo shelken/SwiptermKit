@@ -75,6 +75,19 @@ public struct DarwinDataVolume: Sendable {
         }
     }
 
+    /// Converts this `fakefs` volume into a new APFS disk image at `destination`. Nothing remains at `destination` when
+    /// it fails or is cancelled.
+    public func convertToAPFS(
+        to destination: URL,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        await VolumeAccess.shared.begin()
+        defer { VolumeAccess.shared.end() }
+        try await withProgress(progress, checkpoint: VolumeAccess.shared.pause) { context, report, message in
+            swipterm_darwin_data_convert_to_apfs(url.path, destination.path, report, context, message) == 0
+        }
+    }
+
     /// The size of all files of the volume.
     public var size: Int64 {
         get throws(POSIXError) {

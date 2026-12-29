@@ -204,6 +204,11 @@ int swipterm_darwin_data_export(const char *data_path, const char *archive_path,
 int swipterm_darwin_data_import(const char *archive_path, const char *data_path, swipterm_darwin_data_format format,
                                 const char *const *excluded, swipterm_darwin_progress_handler progress, void *context,
                                 char **error_message);
+// Converts a fakefs data volume directory into a new APFS disk image at `destination_path`. Nothing remains at
+// `destination_path` when it fails.
+int swipterm_darwin_data_convert_to_apfs(const char *source_path, const char *destination_path,
+                                         swipterm_darwin_progress_handler progress, void *context,
+                                         char **error_message);
 // Installs what the data volume needs from the system at `system_path`, unless it has it already. What the container
 // changed remains. After a failure, another call continues.
 int swipterm_darwin_data_prepare(const char *system_path, const char *data_path,

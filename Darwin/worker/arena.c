@@ -13,6 +13,7 @@
 extern int fileport_makeport(int fd, mach_port_t *port);
 extern int fileport_makefd(mach_port_t port);
 
+uintptr_t arena_base;
 size_t arena_size;
 uintptr_t arena_data;
 uintptr_t arena_files;
@@ -59,9 +60,10 @@ static int map_state(uint64_t address, size_t size) {
                : 0;
 }
 
-int arena_init(size_t size, uintptr_t file_base) {
+int arena_init(uint64_t base, size_t size, uintptr_t file_base) {
+    arena_base = (uintptr_t)base;
     arena_size = size;
-    arena_data = (uintptr_t)arena_data_base(size);
+    arena_data = (uintptr_t)arena_data_base(base, size);
     arena_files = file_base;
     int error = map_state(ARENA_CONTROL, sizeof(worker_state)) ?: map_state(ARENA_STREAMS, sizeof(stdio_state));
     if (error) {
@@ -69,7 +71,7 @@ int arena_init(size_t size, uintptr_t file_base) {
     }
     worker_control->data = (arena_page_map){
         .base = arena_data,
-        .page_count = (ARENA_BASE + arena_size - arena_data) / DARWIN_PAGE_SIZE,
+        .page_count = (arena_base + arena_size - arena_data) / DARWIN_PAGE_SIZE,
         .pages = worker_control->pages,
     };
     if (arena_files) {

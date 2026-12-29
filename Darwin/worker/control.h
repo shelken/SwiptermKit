@@ -52,8 +52,8 @@ typedef struct {
 
 #define worker_control ((worker_state *)ARENA_CONTROL)
 
-static_assert(ARENA_CONTROL + sizeof(worker_state) <= ARENA_STREAMS);
-static_assert(ARENA_STREAMS + sizeof(stdio_state) <= ARENA_PROGRAM);
+static_assert(ARENA_CONTROL_OFFSET + sizeof(worker_state) <= ARENA_STREAMS_OFFSET);
+static_assert(ARENA_STREAMS_OFFSET + sizeof(stdio_state) <= ARENA_PROGRAM_OFFSET);
 
 // Set once the worker keeps state outside of the arena that belongs to a program. It cannot run another one then.
 extern _Atomic bool worker_tainted;

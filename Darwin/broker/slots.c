@@ -144,8 +144,9 @@ static void reclaim_unused(darwin_broker *broker) {
     }
 }
 
-static image_slot *allocate_slot(darwin_broker *broker, const image_key *key, uint64_t size, uint64_t limit) {
-    uint64_t cursor = ARENA_IMAGE;
+static image_slot *allocate_slot(darwin_broker *broker, const image_key *key, uint64_t image_base, uint64_t size,
+                                 uint64_t limit) {
+    uint64_t cursor = image_base;
     image_slot *after = nullptr;
     image_slot *item;
     TAILQ_FOREACH(item, &broker->image_slots, entry) {
@@ -278,10 +279,11 @@ void slots_acquire(darwin_broker *broker, worker *requester, const image_key *ke
     if (!size || aligned < size) {
         return;
     }
-    uint64_t limit = arena_data_base(requester->identity.arena_size);
+    uint64_t image_base = requester->identity.arena_base + ARENA_IMAGE_OFFSET;
+    uint64_t limit = arena_data_base(requester->identity.arena_base, requester->identity.arena_size);
     image_slot *existing = find_by_key(broker, key);
     if (existing) {
-        if (existing->size >= aligned && existing->base + existing->size <= limit) {
+        if (existing->size >= aligned && existing->base >= image_base && existing->base + existing->size <= limit) {
             worker_add_slot(requester, existing);
             *id_out = existing->id;
             *base_out = existing->base;
@@ -295,10 +297,10 @@ void slots_acquire(darwin_broker *broker, worker *requester, const image_key *ke
         TAILQ_REMOVE(&broker->image_slots, existing, entry);
         free(existing);
     }
-    image_slot *slot = allocate_slot(broker, key, aligned, limit);
+    image_slot *slot = allocate_slot(broker, key, image_base, aligned, limit);
     if (!slot) {
         reclaim_unused(broker);
-        slot = allocate_slot(broker, key, aligned, limit);
+        slot = allocate_slot(broker, key, image_base, aligned, limit);
     }
     while (!slot) {
         worker *victim = pick_idle_victim(broker, requester);
@@ -309,7 +311,7 @@ void slots_acquire(darwin_broker *broker, worker *requester, const image_key *ke
         slots_worker_drop(broker, victim);
         broker_wake(broker);
         reclaim_unused(broker);
-        slot = allocate_slot(broker, key, aligned, limit);
+        slot = allocate_slot(broker, key, image_base, aligned, limit);
     }
     if (!slot) {
         return;

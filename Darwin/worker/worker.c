@@ -114,14 +114,15 @@ static uintptr_t reserve_file_arena(void) {
     return result == KERN_SUCCESS ? address : 0;
 }
 
-static int start(size_t size, darwin_worker_identity *identity, char **error_message) {
+static int start(uint64_t base, size_t size, darwin_worker_identity *identity, char **error_message) {
+    arena_base = (uintptr_t)base;
     *identity = (darwin_worker_identity){
-        .pid = (getpid)(), .arena_base = ARENA_BASE, .arena_size = size, .file_base = reserve_file_arena()};
+        .pid = (getpid)(), .arena_base = base, .arena_size = size, .file_base = reserve_file_arena()};
     size_t cache_size;
     identity->cache_base = (uint64_t)_dyld_get_shared_cache_range(&cache_size);
     _dyld_get_shared_cache_uuid(identity->cache_uuid);
     module_init();
-    int error = darwin_error(error_message, "initialize", "the arena", arena_init(size, identity->file_base))
+    int error = darwin_error(error_message, "initialize", "the arena", arena_init(base, size, identity->file_base))
                     ?: darwin_error(error_message, "initialize", "threads", threads_init());
     if (error) {
         return error;
@@ -154,12 +155,12 @@ static int open_container(char *path, char **error_message) {
     return darwin_registry_map(&darwin_runtime, false, error_message) ?: program_init(error_message);
 }
 
-void worker_run(mach_port_t bootstrap, size_t size) {
+void worker_run(mach_port_t bootstrap, uint64_t base, size_t size) {
     static char run_path[PATH_MAX];
     darwin_worker_identity identity;
     mach_port_t control;
     char *message = nullptr;
-    int error = start(size, &identity, &message);
+    int error = start(base, size, &identity, &message);
     if (!error) {
         error = darwin_error(&message, "reach", "the broker",
                              darwin_client_hello(bootstrap, &identity, &control, run_path, sizeof(run_path)));

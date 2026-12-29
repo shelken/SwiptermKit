@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-[[noreturn]] void worker_run(mach_port_t bootstrap, size_t size);
+[[noreturn]] void worker_run(mach_port_t bootstrap, uint64_t base, size_t size);
 __attribute__((used, section("__DATA_CONST,__darwin_entry"))) static const darwin_worker_entry entry = worker_run;
 
 static darwin_shim *shims;

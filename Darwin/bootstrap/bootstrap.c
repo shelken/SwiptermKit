@@ -19,11 +19,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static uint64_t arena_base;
 static size_t arena_size;
 static kern_return_t arena_result;
 
-static bool reserve(size_t size) {
-    mach_vm_address_t address = ARENA_BASE;
+static bool reserve(uint64_t base, size_t size) {
+    mach_vm_address_t address = base;
     arena_result = mach_vm_allocate(mach_task_self(), &address, size, VM_FLAGS_FIXED);
     if (arena_result != KERN_SUCCESS) {
         return false;
@@ -33,18 +34,30 @@ static bool reserve(size_t size) {
         mach_vm_deallocate(mach_task_self(), address, size);
         return false;
     }
+    arena_base = base;
     arena_size = size;
     return true;
 }
 
-// Ahead of main(), before the heap can grow into the range.
+// Ahead of main(), before the heap can grow into the range. Every worker probes the same deterministic addresses in
+// order so parent and forked child always land on the same arena base (including on 64 GiB VA iOS 17 iPhones).
 __attribute__((constructor)) static void reserve_arena(void) {
 #if TARGET_OS_IPHONE
-    if (reserve(ARENA_SIZE_EXTENDED)) {
+    if (reserve(ARENA_BASE_DEFAULT, ARENA_SIZE_EXTENDED)) {
         return;
     }
 #endif
-    reserve(ARENA_SIZE);
+    static const uint64_t candidates[] = {
+        ARENA_BASE_DEFAULT,
+        0x0800000000ULL,
+        0x0a00000000ULL,
+        0x0400000000ULL,
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(*candidates); ++i) {
+        if (reserve(candidates[i], ARENA_SIZE)) {
+            return;
+        }
+    }
 }
 
 // The kernel may map code that it does not trust without the permission to execute it.
@@ -70,9 +83,9 @@ static int check_executable(vm_address_t address, const char *name, char **error
 static int map_segment(const struct segment_command_64 *segment, int fd, char **error_message) {
     char name[sizeof(segment->segname) + 1] = {};
     memcpy(name, segment->segname, sizeof(segment->segname));
-    uint8_t *address = (uint8_t *)ARENA_MODULE + segment->vmaddr;
+    uint8_t *address = (uint8_t *)arena_base + segment->vmaddr;
     size_t file_size = DARWIN_PAGE_ROUND(segment->filesize);
-    if (segment->vmaddr + segment->vmsize > ARENA_CONTROL - ARENA_MODULE) {
+    if (segment->vmaddr + segment->vmsize > ARENA_CONTROL_OFFSET - ARENA_MODULE_OFFSET) {
         return darwin_error(error_message, "place", name, ENOEXEC);
     }
     bool executable = segment->initprot & VM_PROT_EXECUTE;
@@ -93,7 +106,7 @@ static void apply_chain(uint64_t *pointer, void *const *imports) {
         memcpy(&bind, pointer, sizeof(bind));
         memcpy(&rebase, pointer, sizeof(rebase));
         *pointer = bind.bind ? (uint64_t)imports[bind.ordinal] + bind.addend
-                             : ARENA_MODULE + (rebase.target | (uint64_t)rebase.high8 << 56);
+                             : arena_base + (rebase.target | (uint64_t)rebase.high8 << 56);
         if (!rebase.next) {
             return;
         }
@@ -133,7 +146,7 @@ static int apply_fixups(const uint8_t *data, char **error_message) {
         }
         for (uint16_t page = 0; page < info->page_count; ++page) {
             if (info->page_start[page] != DYLD_CHAINED_PTR_START_NONE) {
-                apply_chain((uint64_t *)(ARENA_MODULE + info->segment_offset + (size_t)page * info->page_size +
+                apply_chain((uint64_t *)(arena_base + info->segment_offset + (size_t)page * info->page_size +
                                          info->page_start[page]),
                             imports);
             }
@@ -185,13 +198,13 @@ static int map_module(const uint8_t *file, int fd, const char *path, darwin_work
     const struct section_64 *sections = (const void *)(constants + 1);
     for (uint32_t index = 0; index < constants->nsects; ++index) {
         if (strncmp(sections[index].sectname, "__darwin_entry", sizeof(sections[index].sectname)) == 0) {
-            *entry = *(const darwin_worker_entry *)(ARENA_MODULE + sections[index].addr);
+            *entry = *(const darwin_worker_entry *)(arena_base + sections[index].addr);
         }
     }
     if (!*entry) {
         return darwin_error(error_message, "find the entry of", path, ENOEXEC);
     }
-    return mprotect((void *)(ARENA_MODULE + constants->vmaddr), constants->vmsize, PROT_READ) == 0
+    return mprotect((void *)(arena_base + constants->vmaddr), constants->vmsize, PROT_READ) == 0
                ? 0
                : darwin_error(error_message, "protect the constants of", path, errno);
 }
@@ -201,7 +214,7 @@ static int load_module(darwin_worker_entry *entry, char **error_message) {
     char path[PATH_MAX];
     uint32_t size = sizeof(path);
     if (!arena_size) {
-        darwin_set_error(error_message, "reserve the arena at %#llx: %s (%d)", ARENA_BASE,
+        darwin_set_error(error_message, "reserve the arena at %#llx: %s (%d)", ARENA_BASE_DEFAULT,
                          mach_error_string(arena_result), arena_result);
         return ENOMEM;
     }
@@ -235,6 +248,6 @@ void darwin_worker_run(mach_port_t bootstrap) {
         darwin_log("darwin worker: %s\n", message);
         _exit(darwin_client_start_failed(bootstrap, error, message) ? 1 : 0);
     }
-    entry(bootstrap, arena_size);
+    entry(bootstrap, arena_base, arena_size);
     __builtin_unreachable();
 }

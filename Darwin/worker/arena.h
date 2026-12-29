@@ -5,9 +5,17 @@
 #include <mach/mach.h>
 #include <sys/mman.h>
 
+extern uintptr_t arena_base;
 extern size_t arena_size;
 extern uintptr_t arena_data;
 extern uintptr_t arena_files;
+
+#define ARENA_MODULE (arena_base + ARENA_MODULE_OFFSET)
+#define ARENA_VARIABLES (arena_base + ARENA_VARIABLES_OFFSET)
+#define ARENA_CONTROL (arena_base + ARENA_CONTROL_OFFSET)
+#define ARENA_STREAMS (arena_base + ARENA_STREAMS_OFFSET)
+#define ARENA_PROGRAM (arena_base + ARENA_PROGRAM_OFFSET)
+#define ARENA_IMAGE (arena_base + ARENA_IMAGE_OFFSET)
 
 enum : size_t {
     ARENA_ACTIVE_IMAGES = 256,
@@ -15,7 +23,7 @@ enum : size_t {
 };
 
 static inline bool arena_contains(const void *address) {
-    return (uintptr_t)address - ARENA_BASE < arena_size;
+    return (uintptr_t)address - arena_base < arena_size;
 }
 
 static inline bool arena_file_range(uintptr_t address, size_t size) {
@@ -27,7 +35,7 @@ static inline bool arena_image_range(uintptr_t address, size_t size) {
 }
 
 static inline bool arena_data_range(uintptr_t address, size_t size) {
-    uintptr_t end = ARENA_BASE + arena_size;
+    uintptr_t end = arena_base + arena_size;
     return address >= arena_data && address < end && size <= end - address;
 }
 
@@ -43,14 +51,14 @@ static inline bool arena_data_overlaps(uintptr_t address, size_t size) {
     if (!size) {
         return false;
     }
-    uintptr_t limit = ARENA_BASE + arena_size;
+    uintptr_t limit = arena_base + arena_size;
     uintptr_t end = size > UINTPTR_MAX - address ? UINTPTR_MAX : address + size;
     return (address < limit && end > arena_data) ||
            (arena_files && address < arena_files + ARENA_FILE_SIZE && end > arena_files);
 }
 
 // Maps the permanent state within the arena that the process reserved. Returns an errno value.
-int arena_init(size_t size, uintptr_t file_base);
+int arena_init(uint64_t base, size_t size, uintptr_t file_base);
 // Unmaps everything that belongs to the program.
 void arena_reset(void);
 

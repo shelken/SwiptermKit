@@ -78,11 +78,11 @@ static unsigned size_class(size_t size) {
 }
 
 static heap_chunk *chunk_at(size_t index) {
-    return (heap_chunk *)(ARENA_BASE + index * HEAP_CHUNK_SIZE);
+    return (heap_chunk *)(arena_base + index * HEAP_CHUNK_SIZE);
 }
 
 static heap_chunk *chunk_of(const void *pointer) {
-    size_t index = ((uintptr_t)pointer - ARENA_BASE) / HEAP_CHUNK_SIZE;
+    size_t index = ((uintptr_t)pointer - arena_base) / HEAP_CHUNK_SIZE;
     return state()->chunks[index] ? chunk_at(index) : nullptr;
 }
 
@@ -129,7 +129,7 @@ static heap_chunk *add_chunk(void) {
     }
     chunk->fresh = HEADER_SPANS;
     mark_spans(chunk, 0, HEADER_SPANS, true);
-    size_t index = ((uintptr_t)chunk - ARENA_BASE) / HEAP_CHUNK_SIZE;
+    size_t index = ((uintptr_t)chunk - arena_base) / HEAP_CHUNK_SIZE;
     state()->chunks[index] = true;
     state()->chunk_count = (uint32_t)MAX(state()->chunk_count, index + 1);
     return chunk;

@@ -101,23 +101,19 @@ char *darwin_notify_name(darwin_container *container, const char *name) {
     return prefixed;
 }
 
-static bool slot_belongs(const darwin_slot *slot, pid_t pid, bool zombie) {
-    if (darwin_registry_virtual) {
+static bool slot_belongs(const darwin_slot *slot, pid_t pid, bool is_virtual, bool zombie) {
+    if (is_virtual) {
         return pid > 0;
     }
     uint64_t id = unique_id(pid, zombie);
     return id != 0 && id == slot->unique_id;
 }
 
-static bool slot_alive(const darwin_slot *slot, pid_t pid) {
-    return slot_belongs(slot, pid, false);
-}
-
 bool darwin_member_next(const darwin_registry *registry, const darwin_slot **slot, pid_t *pid) {
     const darwin_slot *next = *slot ? *slot + 1 : registry->slots;
     for (; next < registry->slots + DARWIN_SLOT_COUNT; ++next) {
         pid_t candidate = next->pid;
-        if (candidate > 0 && slot_alive(next, candidate)) {
+        if (candidate > 0 && slot_belongs(next, candidate, registry->virtual_processes, false)) {
             *slot = next;
             *pid = candidate;
             return true;
@@ -130,7 +126,7 @@ static darwin_slot *find_slot(darwin_registry *registry, pid_t pid, bool zombie)
     if (pid > 0) {
         for (size_t i = 0; i < DARWIN_SLOT_COUNT; ++i) {
             darwin_slot *slot = &registry->slots[i];
-            if (slot->pid == pid && slot_belongs(slot, pid, zombie)) {
+            if (slot->pid == pid && slot_belongs(slot, pid, registry->virtual_processes, zombie)) {
                 return slot;
             }
         }
@@ -157,7 +153,7 @@ bool darwin_slot_read(const darwin_slot *slot, pid_t pid, darwin_cred *cred) {
     while (slot->pid == pid) {
         uint32_t sequence = atomic_load_explicit(&slot->sequence, memory_order_acquire);
         if (sequence & 1) {
-            if (!slot_alive(slot, pid)) {
+            if (!slot_belongs(slot, pid, darwin_registry_virtual, false)) {
                 return false;
             }
             continue;
@@ -196,7 +192,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         if (pid < 0 && (kill(-pid, 0) == 0 || errno != ESRCH)) {
             continue;
         }
-        if (pid > 0 && slot_belongs(slot, pid, true)) {
+        if (pid > 0 && slot_belongs(slot, pid, darwin_registry_virtual, true)) {
             continue;
         }
         if (!atomic_compare_exchange_strong(&slot->pid, &pid, owner)) {

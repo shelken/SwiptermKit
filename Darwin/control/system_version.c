@@ -19,8 +19,15 @@ int darwin_system_digest(const darwin_container *container, char digest[static D
     ssize_t length = read(fd, digest, DARWIN_SYSTEM_DIGEST_SIZE - 1);
     int code = length < 0 ? errno : 0;
     close(fd);
-    digest[code == 0 ? length : 0] = '\0';
-    return code;
+    if (length < 0) {
+        digest[0] = '\0';
+        return code;
+    }
+    while (length > 0 && (digest[length - 1] == '\n' || digest[length - 1] == '\r')) {
+        --length;
+    }
+    digest[length] = '\0';
+    return length > 0 ? 0 : EINVAL;
 }
 
 static void system_build_id(const char *digest, uuid_string_t text) {

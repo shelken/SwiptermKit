@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 
 typedef enum : uint32_t {
     DARWIN_VNODE_NONE = 0,
@@ -22,6 +23,9 @@ typedef struct {
     darwin_vnode_types types;
     // Whether the process holds the extension com.apple.sandbox.pty for the file.
     bool pty;
+    // The ends of a network operation, which can be null, and its IPPROTO.
+    const struct sockaddr *local, *remote;
+    int protocol;
 } darwin_profile_target;
 
 typedef struct darwin_profile {

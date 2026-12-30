@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/profile.h"
 #include "runner/shim.h"
@@ -9,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -112,18 +114,43 @@ bool darwin_sandbox_permits(const char *operation, const darwin_node *node, mode
     return false;
 }
 
-// The profiles of sandbox_init(3)'s SANDBOX_NAMED, as far as they restrict writes.
+bool darwin_sandbox_permits_network(const char *operation, int fd, const struct sockaddr *local,
+                                    const struct sockaddr *remote, const char *path) {
+    const darwin_profile *sandbox = atomic_load_explicit(&active, memory_order_acquire);
+    if (sandbox == nullptr) {
+        return true;
+    }
+    int saved = errno;
+    struct sockaddr_storage bound = {};
+    socklen_t length = sizeof(bound);
+    if (local == nullptr && getsockname(fd, (struct sockaddr *)&bound, &length) == 0) {
+        local = (const struct sockaddr *)&bound;
+    }
+    int type = 0;
+    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &(socklen_t){sizeof(type)});
+    darwin_profile_target target = {
+        .path = path,
+        .local = local,
+        .remote = remote,
+        .protocol = type == SOCK_STREAM ? IPPROTO_TCP : type == SOCK_DGRAM ? IPPROTO_UDP : 0,
+    };
+    errno = saved;
+    return darwin_profile_allows(sandbox, operation, &target) || shim_fail(EPERM) == 0;
+}
+
+// The profiles of sandbox_init(3)'s SANDBOX_NAMED, as far as they restrict writes and the network.
 static const struct {
     const char *name;
     const char *profile;
 } named_profiles[] = {
-    {"no-internet", "(version 1) (allow default)"},
-    {"no-network", "(version 1) (allow default)"},
+    {"no-internet", "(version 1) (allow default) (deny network*) "
+                    "(allow network* (local unix-socket) (remote unix-socket))"},
+    {"no-network", "(version 1) (allow default) (deny network*)"},
     {"no-write", "(version 1) (allow default) (deny file-write*)"},
     {"no-write-except-temporary", "(version 1) (allow default) (deny file-write*) "
                                   "(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/tmp\") "
                                   "(regex #\"^/private/var/folders/[^/]+/[^/]+/(C|T)/\"))"},
-    {"pure-computation", "(version 1) (allow default) (deny file-write*)"},
+    {"pure-computation", "(version 1) (deny default)"},
 };
 
 enum : uint64_t {
@@ -193,7 +220,7 @@ static const char *lookup_named_profile(const char *profile, char **allocated) {
             }
         }
     }
-    return "(version 1) (allow default)";
+    return nullptr;
 }
 
 int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[],
@@ -221,6 +248,11 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
         }
     } else if (kind != 0) {
         error_set(errorbuf, "unsupported profile source");
+        errno = EINVAL;
+        return -1;
+    }
+    if (source == nullptr) {
+        error_set(errorbuf, "profile not found");
         errno = EINVAL;
         return -1;
     }
@@ -348,8 +380,8 @@ void shim_sandbox_free_error(char *errorbuf) {
 }
 DARWIN_SHIM(sandbox_free_error)
 
-// sandbox_check(3): 1 when `pid`'s sandbox denies `operation`, or with no operation when `pid` has a sandbox.
-int shim_sandbox_check(pid_t pid, const char *operation, int type, ...) {
+// 1 when `pid`'s sandbox denies `operation`, or with no operation when `pid` has a sandbox.
+static int check(pid_t pid, const char *operation, int type, va_list arguments) {
     darwin_profile *sandbox = atomic_load(&active);
     if (pid != getpid()) {
         darwin_slot *slot = darwin_member(darwin_runtime.registry, pid);
@@ -366,19 +398,41 @@ int shim_sandbox_check(pid_t pid, const char *operation, int type, ...) {
         result = 1;
     } else if (sandbox != nullptr && strncmp(operation, "file-write", strlen("file-write")) == 0 &&
                (type & SANDBOX_FILTER_TYPE_MASK) == SANDBOX_FILTER_PATH) {
-        va_list arguments;
-        va_start(arguments, type);
         const char *path = va_arg(arguments, const char *);
-        va_end(arguments);
         DARWIN_NODE(node);
         bool resolved = darwin_node_resolve_at(AT_FDCWD, path, true, &node);
         const char *target = !resolved || node.guest[0] == '\0' ? path : node.guest;
         darwin_vnode_types types = resolved && node.exists ? vnode_types(&node, node.host.st_mode) : DARWIN_VNODE_NONE;
         result = profile_permits(sandbox, operation, target, &node, types) ? 0 : 1;
+    } else if (sandbox != nullptr && strncmp(operation, "network", strlen("network")) == 0) {
+        const char *path =
+            (type & SANDBOX_FILTER_TYPE_MASK) == SANDBOX_FILTER_PATH ? va_arg(arguments, const char *) : nullptr;
+        result = darwin_profile_allows(sandbox, operation, &(darwin_profile_target){.path = path}) ? 0 : 1;
     }
     if (pid != getpid()) {
         darwin_profile_free(sandbox);
     }
     return result;
 }
+
+int shim_sandbox_check(pid_t pid, const char *operation, int type, ...) {
+    va_list arguments;
+    va_start(arguments, type);
+    int result = check(pid, operation, type, arguments);
+    va_end(arguments);
+    return result;
+}
 DARWIN_SHIM(sandbox_check)
+
+static int shim_sandbox_check_by_audit_token(audit_token_t token, const char *operation, int type, ...) {
+    pid_t pid = darwin_token_member(&token);
+    if (!pid) {
+        return shim_fail(ESRCH);
+    }
+    va_list arguments;
+    va_start(arguments, type);
+    int result = check(pid, operation, type, arguments);
+    va_end(arguments);
+    return result;
+}
+DARWIN_SHIM(sandbox_check_by_audit_token)

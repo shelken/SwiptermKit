@@ -4,7 +4,9 @@
 #include "worker/shim.h"
 #endif
 
+#include <arpa/inet.h>
 #include <ctype.h>
+#include <netinet/in.h>
 #include <regex.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -22,14 +24,28 @@ typedef enum {
     FILTER_NOT,
     FILTER_VNODE_TYPE,
     FILTER_PTY,
+    FILTER_LOCAL,
+    FILTER_REMOTE,
     FILTER_OTHER,
 } filter_kind;
+
+typedef enum : uint32_t {
+    ENDPOINT_IPV4 = 1 << 0,
+    ENDPOINT_IPV6 = 1 << 1,
+    ENDPOINT_TCP = 1 << 2,
+    ENDPOINT_UDP = 1 << 3,
+    ENDPOINT_UNIX = 1 << 4,
+    ENDPOINT_LOCALHOST = 1 << 5,
+} endpoint_traits;
 
 typedef struct filter {
     filter_kind kind;
     char *path;
     regex_t regex;
     darwin_vnode_types types;
+    // Of an endpoint, whose port is 0 for all of them. Its children are what the path of a socket has to match.
+    endpoint_traits traits;
+    uint16_t port;
     struct filter **children;
     size_t count;
 } filter;
@@ -420,13 +436,79 @@ static filter *parse_extension(parser *parser, const node *expression) {
     return filter_create(kind);
 }
 
+// (remote ip "localhost:*") and the like. The host is either localhost or *.
+static filter *parse_endpoint(parser *parser, const node *expression, filter_kind kind) {
+    static const struct {
+        const char *name;
+        endpoint_traits traits;
+    } names[] = {
+        {"ip", ENDPOINT_IPV4 | ENDPOINT_IPV6},
+        {"ip4", ENDPOINT_IPV4},
+        {"ip6", ENDPOINT_IPV6},
+        {"tcp", ENDPOINT_IPV4 | ENDPOINT_IPV6 | ENDPOINT_TCP},
+        {"tcp4", ENDPOINT_IPV4 | ENDPOINT_TCP},
+        {"tcp6", ENDPOINT_IPV6 | ENDPOINT_TCP},
+        {"udp", ENDPOINT_IPV4 | ENDPOINT_IPV6 | ENDPOINT_UDP},
+        {"udp4", ENDPOINT_IPV4 | ENDPOINT_UDP},
+        {"udp6", ENDPOINT_IPV6 | ENDPOINT_UDP},
+        {"unix", ENDPOINT_UNIX},
+        {"unix-socket", ENDPOINT_UNIX},
+    };
+
+    endpoint_traits traits = 0;
+    for (size_t index = 0; expression->count > 1 && index < sizeof(names) / sizeof(*names); ++index) {
+        if (node_is(expression->items[1], names[index].name)) {
+            traits = names[index].traits;
+        }
+    }
+    if (traits == 0) {
+        return filter_create(FILTER_OTHER);
+    }
+    if (traits & ENDPOINT_UNIX) {
+        filter *created = parse_filters(parser, expression, 2, kind);
+        if (created != nullptr) {
+            created->traits = traits;
+        }
+        return created;
+    }
+    unsigned long port = 0;
+    if (expression->count > 2) {
+        char *address = evaluate_string(parser, expression->items[2]);
+        if (address == nullptr) {
+            return nullptr;
+        }
+        char *separator = strrchr(address, ':'), *end = nullptr;
+        bool valid = separator != nullptr;
+        if (valid) {
+            *separator++ = '\0';
+            bool any = strcmp(separator, "*") == 0;
+            port = any ? 0 : strtoul(separator, &end, 10);
+            valid = any || (port > 0 && port <= UINT16_MAX && *end == '\0');
+        }
+        if (valid && strcmp(address, "localhost") == 0) {
+            traits |= ENDPOINT_LOCALHOST;
+        } else if (strcmp(address, "*") != 0) {
+            valid = false;
+        }
+        free(address);
+        if (!valid) {
+            parse_fail(parser, "host must be * or localhost in network address");
+            return nullptr;
+        }
+    }
+    filter *created = filter_create(kind);
+    created->traits = traits;
+    created->port = (uint16_t)port;
+    return created;
+}
+
 static filter *parse_filter(parser *parser, const node *expression) {
     if (expression->kind != NODE_LIST || expression->count == 0 || expression->items[0]->kind != NODE_SYMBOL) {
         parse_fail(parser, "expected a filter");
         return nullptr;
     }
     const char *name = expression->items[0]->text;
-    if (strcmp(name, "literal") == 0 || strcmp(name, "path") == 0) {
+    if (strcmp(name, "literal") == 0 || strcmp(name, "path") == 0 || strcmp(name, "path-literal") == 0) {
         return parse_path_filter(parser, expression, FILTER_LITERAL);
     }
     if (strcmp(name, "subpath") == 0) {
@@ -457,6 +539,12 @@ static filter *parse_filter(parser *parser, const node *expression) {
     if (strcmp(name, "extension") == 0) {
         return parse_extension(parser, expression);
     }
+    if (strcmp(name, "local") == 0 || strcmp(name, "from") == 0) {
+        return parse_endpoint(parser, expression, FILTER_LOCAL);
+    }
+    if (strcmp(name, "remote") == 0 || strcmp(name, "to") == 0) {
+        return parse_endpoint(parser, expression, FILTER_REMOTE);
+    }
     return filter_create(FILTER_OTHER);
 }
 
@@ -467,12 +555,13 @@ static void rule_add(darwin_profile *profile, bool allow, const char *operation,
 
 static bool operation_relevant(const char *rule_operation) {
     if (strcmp(rule_operation, "default") == 0 || strcmp(rule_operation, "pseudo-tty") == 0 ||
-        strncmp(rule_operation, "file-write", 10) == 0) {
+        strncmp(rule_operation, "file-write", 10) == 0 || strncmp(rule_operation, "network", 7) == 0) {
         return true;
     }
     size_t length = strlen(rule_operation);
-    return length > 0 && rule_operation[length - 1] == '*' && length - 1 <= 10 &&
-           strncmp("file-write", rule_operation, length - 1) == 0;
+    return length > 0 && rule_operation[length - 1] == '*' &&
+           (strncmp("file-write", rule_operation, length - 1) == 0 ||
+            strncmp("network", rule_operation, length - 1) == 0);
 }
 
 // (allow|deny operation... filter... (with modifier...)): several filters match a path that matches any of them.
@@ -518,9 +607,10 @@ static void parse_rule(parser *parser, darwin_profile *profile, const node *form
 
 static void parse_forms(parser *parser, darwin_profile *profile);
 
-// The writes that the system.sb of macOS allows. Profiles that deny everything else import it.
+// The writes and connections that the system.sb of macOS allows. Profiles that deny everything else import it.
 static const char system_profile[] =
-    "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (subpath \"/dev/fd\"))";
+    "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (subpath \"/dev/fd\"))"
+    "(allow network-outbound (literal \"/private/var/run/syslog\"))";
 
 static void parse_import(darwin_profile *profile, const node *form) {
     if (form->count == 2 && form->items[1]->kind == NODE_STRING && strcmp(form->items[1]->text, "system.sb") == 0) {
@@ -563,6 +653,39 @@ darwin_profile *darwin_profile_compile(const char *source, const char *const *pa
 
 // MARK: - Evaluation
 
+static bool filter_matches(const filter *filter, const darwin_profile_target *target);
+
+static bool endpoint_matches(const filter *filter, const darwin_profile_target *target,
+                             const struct sockaddr *address) {
+    if (address == nullptr) {
+        return false;
+    }
+    if (filter->traits & ENDPOINT_UNIX) {
+        bool matches = filter->count == 0;
+        for (size_t index = 0; index < filter->count && !matches; ++index) {
+            matches = filter_matches(filter->children[index], target);
+        }
+        return address->sa_family == AF_UNIX && matches;
+    }
+    uint16_t port;
+    bool localhost;
+    if (address->sa_family == AF_INET && (filter->traits & ENDPOINT_IPV4)) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)address;
+        port = ntohs(in->sin_port);
+        localhost = ntohl(in->sin_addr.s_addr) >> IN_CLASSA_NSHIFT == IN_LOOPBACKNET;
+    } else if (address->sa_family == AF_INET6 && (filter->traits & ENDPOINT_IPV6)) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)address;
+        port = ntohs(in6->sin6_port);
+        localhost = IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) ||
+                    (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr) && in6->sin6_addr.s6_addr[12] == IN_LOOPBACKNET);
+    } else {
+        return false;
+    }
+    return (!(filter->traits & ENDPOINT_TCP) || target->protocol == IPPROTO_TCP) &&
+           (!(filter->traits & ENDPOINT_UDP) || target->protocol == IPPROTO_UDP) &&
+           (!(filter->traits & ENDPOINT_LOCALHOST) || localhost) && (filter->port == 0 || filter->port == port);
+}
+
 static bool filter_matches(const filter *filter, const darwin_profile_target *target) {
     const char *path = target->path;
     if (filter->path != nullptr && path == nullptr) {
@@ -600,6 +723,10 @@ static bool filter_matches(const filter *filter, const darwin_profile_target *ta
         return (filter->types & target->types) != 0;
     case FILTER_PTY:
         return target->pty;
+    case FILTER_LOCAL:
+        return endpoint_matches(filter, target, target->local);
+    case FILTER_REMOTE:
+        return endpoint_matches(filter, target, target->remote);
     case FILTER_OTHER:
         return false;
     }

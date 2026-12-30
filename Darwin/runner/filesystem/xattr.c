@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "shared/fs_client.h"
 #include "shared/volume.h"
@@ -23,7 +24,8 @@ static bool xattr_resolve(const char *path, int options, bool changing, darwin_n
         errno = ENOENT;
         return false;
     }
-    return changing || darwin_node_access(node, R_OK, true) == 0;
+    return changing || (darwin_sandbox_permits("file-read-xattr", node, node->host.st_mode) &&
+                        darwin_node_access(node, R_OK, true) == 0);
 }
 
 ssize_t shim_getxattr(const char *path, const char *name, void *value, size_t size, uint32_t position, int options) {

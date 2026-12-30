@@ -5,6 +5,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
+#include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
 #include "shared/ports.h"
@@ -66,6 +67,24 @@ static int address_in(const struct sockaddr *address, socklen_t length, darwin_s
     return darwin_socket_address_set(darwin_runtime.registry->socket_dir, host, out);
 }
 
+static bool permitted(const char *operation, int fd, const struct sockaddr *address, socklen_t length) {
+    if (darwin_sandbox_profile() == nullptr) {
+        return true;
+    }
+    struct sockaddr_storage copy = {};
+    memcpy(&copy, address, MIN(length, sizeof(copy)));
+    const struct sockaddr *end = (const struct sockaddr *)&copy;
+    bool binds = strcmp(operation, "network-bind") == 0;
+    char path[sizeof(((struct sockaddr_un *)nullptr)->sun_path) + 1];
+    DARWIN_NODE(node);
+    bool named = address_path(end, length, path) != nullptr;
+    if (named && !darwin_node_resolve_at(AT_FDCWD, path, true, &node)) {
+        return false;
+    }
+    return darwin_sandbox_permits_network(operation, fd, binds ? end : nullptr, binds ? nullptr : end,
+                                          named ? node.guest : nullptr);
+}
+
 static void address_out(int fd, const struct sockaddr_storage *host, socklen_t host_length, bool local,
                         struct sockaddr *address, socklen_t *length) {
     if (address == nullptr || length == nullptr) {
@@ -124,6 +143,9 @@ static void copy_address_out(const struct sockaddr_storage *host, socklen_t host
 }
 
 static int shim_bind(int fd, const struct sockaddr *address, socklen_t length) {
+    if (!permitted("network-bind", fd, address, length)) {
+        return -1;
+    }
     char path[sizeof(((struct sockaddr_un *)nullptr)->sun_path) + 1];
     if (address_path(address, length, path) == nullptr) {
         struct sockaddr_storage host = {};
@@ -179,7 +201,7 @@ static int shim_connect(int fd, const struct sockaddr *address, socklen_t length
     if (error != 0) {
         return shim_fail(error);
     }
-    if (!darwin_socket_address_enter(&target)) {
+    if (!permitted("network-outbound", fd, address, length) || !darwin_socket_address_enter(&target)) {
         return -1;
     }
     struct sockaddr *host = (struct sockaddr *)&target.storage;
@@ -198,6 +220,9 @@ static int shim_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t 
     sa_endpoints_t copy = *endpoints;
     struct sockaddr_storage target;
     if (copy.sae_dstaddr != nullptr && copy.sae_dstaddrlen <= sizeof(target)) {
+        if (!permitted("network-outbound", fd, copy.sae_dstaddr, copy.sae_dstaddrlen)) {
+            return -1;
+        }
         memcpy(&target, copy.sae_dstaddr, copy.sae_dstaddrlen);
         socklen_t target_len = copy.sae_dstaddrlen;
         redirect(fd, &target, &target_len);
@@ -209,6 +234,9 @@ static int shim_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t 
 DARWIN_SHIM(connectx)
 
 static int shim_listen(int fd, int backlog) {
+    if (!darwin_sandbox_permits_network("network-inbound", fd, nullptr, nullptr, nullptr)) {
+        return -1;
+    }
     return report_listener(fd, darwin_port_listen(&darwin_runtime, fd, backlog));
 }
 DARWIN_SHIM(listen)

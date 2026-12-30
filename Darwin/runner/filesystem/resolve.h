@@ -24,6 +24,15 @@ bool darwin_endpoint_find(const darwin_mounts *mounts, const char *host, struct 
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
 bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow);
 
+static inline const char *darwin_volume_relative_path(const darwin_node *node) {
+    const darwin_mount *volume = node->mount->volume;
+    const char *path = node->guest;
+    if (path_within(path, volume->guest, volume->guest_length)) {
+        path += volume->guest_length;
+    }
+    return path + (path[0] == '/');
+}
+
 // Gives host code a path for `rest` below the node, which is empty for the node itself.
 bool darwin_node_translate(const darwin_node *node, const char *rest, char host[PATH_MAX]);
 // Where the path in the container starts in a path that host code has for a file of an image, or null.

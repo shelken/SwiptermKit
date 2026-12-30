@@ -207,6 +207,9 @@ static void replace_string(void *buffer, size_t size, size_t offset, const char 
     size_t old_padded = (ref.attr_length + 3u) & ~3u;
     size_t new_padded = (length + 3u) & ~3u;
     size_t aligned_total = (total + 3u) & ~3u;
+    if (target < size && ref.attr_length != length) {
+        memset((char *)buffer + target, 0, MIN(ref.attr_length, size - target));
+    }
     if (length <= ref.attr_length || target + old_padded == aligned_total) {
         if (target + old_padded == aligned_total && new_padded > old_padded) {
             total = (uint32_t)(target + length);
@@ -319,25 +322,23 @@ static void attributes_strip_root(const struct attrlist *request, uint32_t optio
         }
     }
     if (node->mount->ops->host_files) {
+        bool mounted = strcmp(guest_display(node->guest), guest_display(node->mount->guest)) == 0;
+        if ((request->commonattr & ATTR_CMN_NAME) != 0 && (request->volattr != 0 || mounted)) {
+            const char *path = request->volattr != 0 ? node->mount->volume->guest : node->guest;
+            const char *slash = strrchr(path, '/');
+            size_t offset = attribute_offset(request, options, buffer, size, COMMON_ATTRIBUTE, ATTR_CMN_NAME);
+            replace_string(buffer, size, offset, slash == nullptr || slash[1] == '\0' ? "/" : slash + 1);
+        }
         if ((request->dirattr & ATTR_DIR_MOUNTSTATUS) != 0 && S_ISDIR(node->host.st_mode)) {
-            size_t offset =
-                attribute_offset(request, options, buffer, size, DIRECTORY_ATTRIBUTE, ATTR_DIR_MOUNTSTATUS);
+            size_t offset = attribute_offset(request, options, buffer, size, DIRECTORY_ATTRIBUTE, ATTR_DIR_MOUNTSTATUS);
             if (offset != 0) {
-                uint32_t status =
-                    strcmp(guest_display(node->guest), guest_display(node->mount->guest)) == 0 ? DIR_MNTSTATUS_MNTPOINT
-                                                                                               : 0;
+                uint32_t status = mounted ? DIR_MNTSTATUS_MNTPOINT : 0;
                 memcpy((char *)buffer + offset, &status, sizeof(status));
             }
         }
         if ((options & FSOPT_ATTR_CMN_EXTENDED) != 0 && (request->forkattr & ATTR_CMNEXT_RELPATH) != 0) {
             size_t offset = attribute_offset(request, options, buffer, size, EXTENDED_ATTRIBUTE, ATTR_CMNEXT_RELPATH);
-            if (offset != 0) {
-                size_t prefix = node->mount->volume->guest_length;
-                const char *relative = strncmp(node->guest, node->mount->volume->guest, prefix) == 0
-                                           ? node->guest + prefix
-                                           : node->guest;
-                replace_string(buffer, size, offset, relative + (relative[0] == '/'));
-            }
+            replace_string(buffer, size, offset, darwin_volume_relative_path(node));
         }
     }
     darwin_root_strip(node->guest);
@@ -421,26 +422,56 @@ DARWIN_SHIM(getattrlist)
 
 // Replaces what the kernel knows about the entries with what the process sees.
 static void entries_translate(int fd, const struct attrlist *list, char *buffer, int count, uint64_t options) {
+    int saved = errno;
     struct attrlist request = *list;
     request.commonattr &= ~(attrgroup_t)ATTR_CMN_ERROR;
-    for (char *target = buffer; count > 0; --count) {
-        uint32_t length;
+    uint32_t length;
+    for (char *target = buffer; count > 0; --count, target += length) {
         memcpy(&length, target, sizeof(length));
-        size_t offset = attribute_offset(list, (uint32_t)options, target, length, COMMON_ATTRIBUTE, ATTR_CMN_NAME);
+        attribute_set_t present;
+        memcpy(&present, target + sizeof(length), sizeof(present));
+        if ((present.commonattr & ATTR_CMN_NAME) == 0) {
+            continue;
+        }
+        size_t header = sizeof(length) + sizeof(present);
+        attrgroup_t packed = (options & FSOPT_PACK_INVAL_ATTRS) != 0 ? list->commonattr : present.commonattr;
+        size_t error_size = (packed & ATTR_CMN_ERROR) != 0 ? sizeof(uint32_t) : 0;
+        size_t offset = header + error_size;
         attrreference_t name;
         memcpy(&name, target + offset, sizeof(name));
-        char *entry = offset != 0 ? malloc(length) : nullptr;
+        size_t start = offset + (size_t)name.attr_dataoffset;
+        size_t capacity = length - error_size;
+        char *entry = malloc(capacity);
         uint32_t total = 0;
-        if (entry != nullptr && shim_getattrlistat(fd, target + offset + name.attr_dataoffset, &request, entry, length,
-                                                   options | FSOPT_NOFOLLOW) == 0) {
+        if (entry != nullptr && shim_getattrlistat(fd, target + start, &request, entry, capacity,
+                                                   options | FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE) == 0) {
             memcpy(&total, entry, sizeof(total));
         }
-        if (total != 0 && total <= length) {
-            memcpy(target + sizeof(length), entry + sizeof(length), total - sizeof(length));
+        if (total >= header && total <= capacity) {
+            attribute_set_t returned;
+            memcpy(&returned, entry + sizeof(length), sizeof(returned));
+            if (error_size != 0) {
+                returned.commonattr |= ATTR_CMN_ERROR;
+                memset(target + header, 0, error_size);
+            }
+            memcpy(target + sizeof(length), &returned, sizeof(returned));
+            memcpy(target + offset, entry + header, total - header);
+            memset(target + total + error_size, 0, capacity - total);
+        } else if ((present.commonattr & ATTR_CMN_FULLPATH) != 0 ||
+                   (present.forkattr & (ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_NOFIRMLINKPATH)) != 0) {
+            attribute_set_t kept = {.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME};
+            if (error_size != 0) {
+                uint32_t error = total != 0 ? ERANGE : errno;
+                kept.commonattr |= ATTR_CMN_ERROR;
+                memcpy(target + header, &error, sizeof(error));
+            }
+            memcpy(target + sizeof(length), &kept, sizeof(kept));
+            memset(target + offset + sizeof(name), 0, start - offset - sizeof(name));
+            memset(target + start + name.attr_length, 0, length - start - name.attr_length);
         }
         free(entry);
-        target += length;
     }
+    errno = saved;
 }
 
 static int entries_read(int fd, const struct attrlist *list, char *buffer, size_t size, uint64_t options) {

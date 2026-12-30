@@ -589,7 +589,13 @@ int shim_fcntl(int fd, int command, ...) {
         if (fcntl(fd, command, host) != 0) {
             return -1;
         }
-        darwin_path_to_guest(host, (char *)argument);
+        char guest[DARWIN_PATH_MAX];
+        bool mapped = darwin_path_to_guest(host, guest);
+        if (!mapped && command == F_GETPATH_NOFIRMLINK) {
+            char logical[PATH_MAX];
+            mapped = fcntl(fd, F_GETPATH, logical) == 0 && darwin_path_to_guest(logical, guest);
+        }
+        strlcpy((char *)argument, mapped ? guest : host, PATH_MAX);
         return 0;
     }
 #ifdef DARWIN_WORKER

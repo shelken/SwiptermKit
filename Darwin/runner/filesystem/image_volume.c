@@ -554,8 +554,7 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
         write_string(&writer, path, guest_display(node->guest));
     }
     if (relative_path != 0) {
-        const char *relative = node->guest + strlen(node->mount->volume->guest);
-        write_string(&writer, relative_path, relative + (relative[0] == '/'));
+        write_string(&writer, relative_path, darwin_volume_relative_path(node));
     }
     if (real_path != 0) {
         write_string(&writer, real_path, guest_display(node->guest));

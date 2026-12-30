@@ -6,6 +6,7 @@
 #include "shared/log.h"
 
 #import <objc/runtime.h>
+#include <ptrauth.h>
 #include <stdlib.h>
 
 enum : size_t { ROUTE_STUB_SIZE = 8 };
@@ -56,3 +57,20 @@ static IMP objc_route(Class cls, SEL selector, IMP guest) {
     return original;
 }
 DARWIN_SHIM_AS(swipterm_objc_route, objc_route)
+
+static IMP objc_original(Class cls, SEL selector) {
+    Method method = class_getInstanceMethod(cls, selector);
+    if (method == nullptr) {
+        return nullptr;
+    }
+    IMP implementation = method_getImplementation(method);
+    for (;;) {
+        uintptr_t address = (uintptr_t)ptrauth_strip(implementation, ptrauth_key_function_pointer);
+        uintptr_t offset = address - (uintptr_t)darwin_route_stubs;
+        if (offset >= DARWIN_ROUTES * ROUTE_STUB_SIZE) {
+            return implementation;
+        }
+        implementation = routes[offset / ROUTE_STUB_SIZE].original;
+    }
+}
+DARWIN_SHIM_AS(swipterm_objc_original, objc_original)

@@ -59,6 +59,8 @@ DARWIN_SHIM(unmount)
 
 static void statfs_place(const darwin_mount *mount, struct statfs *info) {
     mount = mount->volume;
+    memset(info->f_mntonname, 0, sizeof(info->f_mntonname));
+    memset(info->f_mntfromname, 0, sizeof(info->f_mntfromname));
     strlcpy(info->f_mntonname, guest_display(mount->guest), sizeof(info->f_mntonname));
     snprintf(info->f_mntfromname, sizeof(info->f_mntfromname), "/dev/disk%u", (unsigned)mount->device);
     info->f_fsid = (fsid_t){.val = {(int32_t)mount->device, 0}};

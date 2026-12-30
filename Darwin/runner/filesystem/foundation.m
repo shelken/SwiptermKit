@@ -3303,49 +3303,48 @@ static bool resolve_relative_guest(const char *base_dir, const char *rel, char o
     return true;
 }
 
-static const char *relative_guest_dir(NSURL *url, char buf[PATH_MAX], char dir[DARWIN_PATH_MAX]) {
-    const char *base = alias_from_url(url, buf);
-    if (base == nullptr) {
-        if (!vfs_ready() || url == nil || !url.isFileURL || ![url getFileSystemRepresentation:buf maxLength:PATH_MAX] ||
-            buf[0] != '/') {
-            return nullptr;
-        }
-        struct stat st;
-        if (shim_lstat(buf, &st) != 0) {
-            return nullptr;
-        }
-        base = buf;
+static bool bookmark_guest_path(NSURL *url, char guest[DARWIN_PATH_MAX]) {
+    char host[PATH_MAX];
+    if (!vfs_ready() || !url.isFileURL || ![url getFileSystemRepresentation:host maxLength:sizeof(host)] ||
+        host[0] != '/') {
+        guest[0] = '\0';
+        return false;
     }
-    struct stat st;
-    if (shim_stat(base, &st) == 0 && !S_ISDIR(st.st_mode)) {
-        return parent_path(base, dir) ? dir : nullptr;
-    }
-    return strlcpy(dir, base, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? dir : nullptr;
+    return darwin_path_to_guest(host, guest);
 }
 
-static NSData *create_synthetic_bookmark(NSURL *url, const char *guest, const struct stat *lst, NSArray *keys,
-                                         NSURL *relativeURL, NSError *__autoreleasing *error, NSString *display_path) {
-    char clean_guest[DARWIN_PATH_MAX];
-    if (strlcpy(clean_guest, guest, sizeof(clean_guest)) >= sizeof(clean_guest)) {
-        set_error(error, ENAMETOOLONG, false, display_path);
-        return nil;
+static bool relative_guest_dir(NSURL *url, char dir[DARWIN_PATH_MAX]) {
+    char base[DARWIN_PATH_MAX];
+    struct stat st;
+    if (!bookmark_guest_path(url, base) && (base[0] != '/' || shim_lstat(base, &st) != 0)) {
+        return false;
     }
-    strip_trailing_slashes(clean_guest);
+    if (shim_stat(base, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        return parent_path(base, dir);
+    }
+    return strlcpy(dir, base, DARWIN_PATH_MAX) < DARWIN_PATH_MAX;
+}
 
-    char rel_buf[PATH_MAX], base_dir[DARWIN_PATH_MAX], rel_guest[DARWIN_PATH_MAX] = "";
-    bool has_rel = false;
-    if (relativeURL != nil) {
-        const char *base = relative_guest_dir(relativeURL, rel_buf, base_dir);
-        if (base != nullptr && compute_relative_guest(base, clean_guest, rel_guest)) {
-            has_rel = true;
-        }
-    }
+static NSData *create_synthetic_bookmark(NSURL *url, char guest[DARWIN_PATH_MAX], const struct stat *lst, NSArray *keys,
+                                         NSURL *relativeURL) {
+    strip_trailing_slashes(guest);
+    char base_dir[DARWIN_PATH_MAX], rel_guest[DARWIN_PATH_MAX];
+    bool has_rel = relativeURL != nil && relative_guest_dir(relativeURL, base_dir) &&
+                   compute_relative_guest(base_dir, guest, rel_guest);
 
     NSData *props_data = nil;
     if (keys != nil && keys.count > 0 && fc.NSPropertyListSerialization != Nil) {
         NSMutableDictionary *props = [fc.NSMutableDictionary dictionary];
         for (NSString *key in keys) {
-            id val = resource_value_for_key(clean_guest, lst, key);
+            if (key_equals(key, fc.NSURLPathKey)) {
+                continue;
+            }
+            if (key_equals(key, fc.NSURLCanonicalPathKey)) {
+                char canonical[DARWIN_PATH_MAX];
+                props[key] = ns_string(resolve_symlinks_guest(guest, canonical) ? canonical : guest);
+                continue;
+            }
+            id val = resource_value_for_key(guest, lst, key);
             if (val != nil && [fc.NSPropertyListSerialization propertyList:val
                                                           isValidForFormat:NSPropertyListBinaryFormat_v1_0]) {
                 props[key] = val;
@@ -3365,7 +3364,7 @@ static NSData *create_synthetic_bookmark(NSURL *url, const char *guest, const st
         .flags = (is_dir ? BOOKMARK_FLAG_IS_DIR : 0) | (has_rel ? BOOKMARK_FLAG_HAS_RELATIVE : 0),
         .dev = (uint32_t)lst->st_dev,
         .ino = (uint64_t)lst->st_ino,
-        .path_len = (uint32_t)strlen(clean_guest),
+        .path_len = (uint32_t)strlen(guest),
         .rel_len = has_rel ? (uint32_t)strlen(rel_guest) : 0,
         .props_len = (uint32_t)props_data.length,
     };
@@ -3373,7 +3372,7 @@ static NSData *create_synthetic_bookmark(NSURL *url, const char *guest, const st
 
     NSMutableData *out = [fc.NSMutableData dataWithCapacity:sizeof(hdr) + hdr.path_len + hdr.rel_len + hdr.props_len];
     [out appendBytes:&hdr length:sizeof(hdr)];
-    [out appendBytes:clean_guest length:hdr.path_len];
+    [out appendBytes:guest length:hdr.path_len];
     if (hdr.rel_len > 0) {
         [out appendBytes:rel_guest length:hdr.rel_len];
     }
@@ -3387,32 +3386,30 @@ static IMP orig_url_bookmark_data;
 
 static NSData *url_bookmark_data(NSURL *self, SEL _cmd, NSURLBookmarkCreationOptions options, NSArray *keys,
                                  NSURL *relativeURL, NSError *__autoreleasing *error) {
-    char buf[PATH_MAX];
-    const char *guest = alias_from_url(self, buf);
-    if (guest == nullptr) {
+    char guest[DARWIN_PATH_MAX];
+    struct stat lst;
+    if (bookmark_guest_path(self, guest)) {
+        if (shim_lstat(guest, &lst) != 0) {
+            set_error(error, errno, false, self.path);
+            return nil;
+        }
+    } else {
         NSError *orig_err = nil;
-        NSData *data = ((NSData * (*)(id, SEL, NSURLBookmarkCreationOptions, NSArray *, NSURL *,
-                                      NSError * __autoreleasing *)) orig_url_bookmark_data)(
-            self, _cmd, options, keys, relativeURL, error != nullptr ? &orig_err : nullptr);
+        NSData *data =
+            ((NSData * (*)(id, SEL, NSURLBookmarkCreationOptions, NSArray *, NSURL *, NSError * __autoreleasing *))
+                 orig_url_bookmark_data)(self, _cmd, options, keys, relativeURL,
+                                         error != nullptr ? &orig_err : nullptr);
         if (data != nil) {
             return data;
         }
-        struct stat lst;
-        if (vfs_ready() && self.isFileURL && [self getFileSystemRepresentation:buf maxLength:sizeof(buf)] &&
-            buf[0] == '/' && shim_lstat(buf, &lst) == 0) {
-            return create_synthetic_bookmark(self, buf, &lst, keys, relativeURL, error, ns_string(buf));
+        if (guest[0] != '/' || shim_lstat(guest, &lst) != 0) {
+            if (error != nullptr) {
+                *error = orig_err;
+            }
+            return nil;
         }
-        if (error != nullptr) {
-            *error = orig_err;
-        }
-        return nil;
     }
-    struct stat lst;
-    if (shim_lstat(guest, &lst) != 0) {
-        set_error(error, errno, false, ns_string(buf));
-        return nil;
-    }
-    return create_synthetic_bookmark(self, guest, &lst, keys, relativeURL, error, ns_string(buf));
+    return create_synthetic_bookmark(self, guest, &lst, keys, relativeURL);
 }
 
 typedef id __attribute__((ns_returns_retained)) (*url_init_bookmark_imp)(
@@ -3443,9 +3440,9 @@ static id __attribute__((ns_returns_retained)) url_init_resolving_bookmark(
     bool stale = false;
 
     if ((hdr.flags & BOOKMARK_FLAG_HAS_RELATIVE) != 0 && relativeURL != nil && stored_rel[0] != '\0') {
-        char rel_buf[PATH_MAX], base_dir[DARWIN_PATH_MAX], candidate[DARWIN_PATH_MAX];
-        const char *base = relative_guest_dir(relativeURL, rel_buf, base_dir);
-        if (base != nullptr && resolve_relative_guest(base, stored_rel, candidate) && shim_lstat(candidate, &st) == 0) {
+        char base_dir[DARWIN_PATH_MAX], candidate[DARWIN_PATH_MAX];
+        if (relative_guest_dir(relativeURL, base_dir) && resolve_relative_guest(base_dir, stored_rel, candidate) &&
+            shim_lstat(candidate, &st) == 0) {
             strlcpy(resolved_guest, candidate, sizeof(resolved_guest));
             found = true;
         }
@@ -3526,10 +3523,12 @@ static NSDictionary *url_values_from_bookmark(Class self, SEL _cmd, NSArray *key
     bool is_dir = (hdr.flags & BOOKMARK_FLAG_IS_DIR) != 0;
     for (NSString *key in keys) {
         id val = saved != nil ? saved[key] : nil;
-        if (val == nil) {
-            if (key_equals(key, fc.NSURLPathKey)) {
-                val = alias_string_for_guest(stored_guest);
-            } else if (key_equals(key, fc.NSURLNameKey) || key_equals(key, fc.NSURLLocalizedNameKey)) {
+        if (key_equals(key, fc.NSURLPathKey)) {
+            val = alias_string_for_guest(stored_guest);
+        } else if (key_equals(key, fc.NSURLCanonicalPathKey) && [val isKindOfClass:fc.NSString]) {
+            val = alias_string_for_guest([val UTF8String]);
+        } else if (val == nil) {
+            if (key_equals(key, fc.NSURLNameKey) || key_equals(key, fc.NSURLLocalizedNameKey)) {
                 val = ns_string(base_name(stored_guest, scratch));
             } else if (key_equals(key, fc.NSURLIsDirectoryKey)) {
                 val = [fc.NSNumber numberWithBool:is_dir ? YES : NO];

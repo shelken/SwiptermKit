@@ -31,8 +31,13 @@ typedef struct {
 enum {
     RUNNING_INITIALIZERS = 0x40,
     PROGRAM_RUNNING = 0x50,
+    EVENT_IMAGES = 0,
     EVENT_MAIN = 1,
+    EVENT_BEFORE_INITIALIZERS = 2,
 };
+
+// What `dyld_info` of a slot is while the list changes.
+enum : uintptr_t { LIST_CHANGES = 1 };
 
 typedef struct {
     uuid_t uuid;
@@ -97,11 +102,14 @@ static kern_return_t read_directory(task_read_t task, const darwin_slot *slot, u
     if (!address) {
         return KERN_NOT_SUPPORTED;
     }
+    if (address == LIST_CHANGES) {
+        return KERN_ABORTED;
+    }
     process_state state;
     vm_size_t copied;
     kern_return_t error = vm_read_overwrite(task, address, sizeof(state), (vm_address_t)&state, &copied);
     if (error != KERN_SUCCESS) {
-        return error;
+        return address == slot->dyld_info ? error : KERN_ABORTED;
     }
     if (copied != sizeof(state) || !state.timestamp || address != slot->dyld_info) {
         return KERN_ABORTED;
@@ -125,7 +133,7 @@ static kern_return_t read_directory(task_read_t task, const darwin_slot *slot, u
         }
     }
     free(copy);
-    return error == KERN_SUCCESS ? KERN_ABORTED : error;
+    return error == KERN_SUCCESS || address != slot->dyld_info ? KERN_ABORTED : error;
 }
 
 static image_list *shim__dyld_process_info_create(task_read_t task, uint64_t timestamp, kern_return_t *kr) {
@@ -557,31 +565,196 @@ typedef struct subscription {
     dispatch_queue_t queue;
     legacy_notification legacy;
     image_notification image;
-    dispatch_block_t main;
+    dispatch_block_t ended;
+    uint32_t event;
+    dispatch_block_t notify;
+    // Of another process, which sends its events to the port.
+    task_read_t task;
+    mach_port_t port;
+    dispatch_source_t source;
+    // The images of events until then are known already.
+    uint64_t seen;
 } subscription;
 
 static subscription *subscriptions;
 static uint32_t next_handle;
 
+enum {
+    EVENT_MESSAGE = 0x53574459,
+    // DYLD_MAX_PROCESS_INFO_NOTIFY_COUNT of XNU.
+    OBSERVER_COUNT = 8,
+};
+
+typedef struct {
+    mach_msg_header_t header;
+    uint32_t event;
+    uint32_t load;
+    uint64_t timestamp;
+    image_info image;
+} event_message;
+
+// Has every process that registered with the kernel for this one handle the event before this one continues, as dyld
+// does.
+static void broadcast(event_message *message, const image_info *images, size_t count) {
+    mach_port_name_t observers[OBSERVER_COUNT] = {};
+    natural_t observer_count = OBSERVER_COUNT;
+    if (task_dyld_process_info_notify_get(observers, &observer_count) != KERN_SUCCESS || !observer_count) {
+        return;
+    }
+    mach_port_t reply = MACH_PORT_NULL;
+    mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &reply);
+    for (size_t index = 0; reply && index < count; ++index) {
+        if (images) {
+            message->image = images[index];
+        }
+        for (natural_t i = 0; i < observer_count; ++i) {
+            if (!MACH_PORT_VALID(observers[i])) {
+                continue;
+            }
+            message->header = (mach_msg_header_t){
+                .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
+                .msgh_size = sizeof(*message),
+                .msgh_remote_port = observers[i],
+                .msgh_local_port = reply,
+                .msgh_id = EVENT_MESSAGE,
+            };
+            if (mach_msg(&message->header, MACH_SEND_MSG, sizeof(*message), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) !=
+                MACH_MSG_SUCCESS) {
+                mach_port_deallocate(mach_task_self(), observers[i]);
+                observers[i] = MACH_PORT_NULL;
+                continue;
+            }
+
+            // The kernel answers once the observer drops the message, or ends.
+            struct {
+                mach_msg_header_t header;
+                mach_msg_max_trailer_t trailer;
+            } answer;
+            mach_msg(&answer.header, MACH_RCV_MSG, 0, sizeof(answer), reply, 0, MACH_PORT_NULL);
+        }
+    }
+    for (natural_t i = 0; i < observer_count; ++i) {
+        if (MACH_PORT_VALID(observers[i])) {
+            mach_port_deallocate(mach_task_self(), observers[i]);
+        }
+    }
+    if (reply) {
+        mach_port_mod_refs(mach_task_self(), reply, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
+}
+
+static void broadcast_images(const image_info *images, size_t count, bool load, uint64_t timestamp) {
+    broadcast(&(event_message){.event = EVENT_IMAGES, .load = load, .timestamp = timestamp}, images, count);
+}
+
+static kern_return_t watch(subscription *sub, task_read_t task) {
+    mach_port_t port, previous = MACH_PORT_NULL;
+    kern_return_t error = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
+    if (error != KERN_SUCCESS) {
+        return error;
+    }
+    // The kernel drops its send right when the process ends.
+    error = mach_port_request_notification(mach_task_self(), port, MACH_NOTIFY_NO_SENDERS, 1, port,
+                                           MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous);
+    if (error == KERN_SUCCESS) {
+        error = task_dyld_process_info_notify_register(task, port);
+    }
+    if (error != KERN_SUCCESS) {
+        mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+        return error;
+    }
+    mach_port_mod_refs(mach_task_self(), task, MACH_PORT_RIGHT_SEND, 1);
+    sub->task = task;
+    sub->port = port;
+    return KERN_SUCCESS;
+}
+
+static void subscription_free(subscription *sub) {
+    if (sub->port) {
+        task_dyld_process_info_notify_deregister(sub->task, sub->port);
+        mach_port_mod_refs(mach_task_self(), sub->port, MACH_PORT_RIGHT_RECEIVE, -1);
+        mach_port_deallocate(mach_task_self(), sub->task);
+    }
+    dispatch_release(sub->queue);
+    Block_release(sub->legacy);
+    Block_release(sub->image);
+    Block_release(sub->ended);
+    Block_release(sub->notify);
+    free(sub);
+}
+
+// Handles the next event of another process. Returns false once that has ended.
+static bool deliver(subscription *sub) {
+    struct {
+        event_message message;
+        mach_msg_max_trailer_t trailer;
+    } buffer;
+    event_message *message = &buffer.message;
+    mach_msg_header_t *header = &message->header;
+    if (mach_msg(header, MACH_RCV_MSG, 0, sizeof(buffer), sub->port, 0, MACH_PORT_NULL) != MACH_MSG_SUCCESS) {
+        return true;
+    }
+    bool ended = header->msgh_id == MACH_NOTIFY_NO_SENDERS;
+    if (header->msgh_id == EVENT_MESSAGE && header->msgh_size == sizeof(*message) &&
+        !(header->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+        if (message->event != EVENT_IMAGES) {
+            darwin_loader_lock();
+            dispatch_block_t notify = message->event == sub->event ? Block_copy(sub->notify) : nullptr;
+            darwin_loader_unlock();
+            if (notify) {
+                notify();
+                Block_release(notify);
+            }
+        } else if (message->timestamp > sub->seen) {
+            message->image.path[sizeof(message->image.path) - 1] = '\0';
+            if (sub->legacy) {
+                sub->legacy(!message->load, message->timestamp, message->image.base, message->image.uuid,
+                            message->image.path);
+            } else if (sub->image) {
+                image_view *image = image_create(&message->image);
+                sub->image(guest_handle(image), message->load);
+                image_release(image);
+            }
+        }
+    }
+    mach_msg_destroy(header);
+    return !ended;
+}
+
+static void listen_events(subscription *sub) {
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, sub->port, 0, sub->queue);
+    sub->source = source;
+    dispatch_source_set_event_handler(source, ^{
+        if (!deliver(sub) && sub->ended) {
+            sub->ended();
+        }
+    });
+    dispatch_source_set_cancel_handler(source, ^{
+        subscription_free(sub);
+        dispatch_release(source);
+    });
+    dispatch_activate(source);
+}
+
 static subscription *subscribe(process *owner, task_read_t task, dispatch_queue_t queue, kern_return_t *kr) {
     darwin_slot *slot;
     kern_return_t error = task_slot(task, &slot);
-    if (error == KERN_SUCCESS && slot != darwin_self) {
-        error = KERN_NOT_SUPPORTED;
-    }
     subscription *sub = nullptr;
     if (error == KERN_SUCCESS) {
         sub = calloc(1, sizeof(*sub));
-        if (sub) {
+        error = !sub ? KERN_RESOURCE_SHORTAGE : slot == darwin_self ? KERN_SUCCESS : watch(sub, task);
+        if (error == KERN_SUCCESS) {
             dispatch_retain(queue);
             sub->queue = queue;
             sub->owner = owner;
             sub->references = 1;
+            sub->event = EVENT_MAIN;
             sub->handle = ++next_handle;
             sub->next = subscriptions;
             subscriptions = sub;
         } else {
-            error = KERN_RESOURCE_SHORTAGE;
+            free(sub);
+            sub = nullptr;
         }
     }
     if (kr) {
@@ -596,11 +769,11 @@ static void unsubscribe(process *owner, uint32_t handle) {
         subscription *sub = *link;
         if (sub->owner == owner && (!handle || sub->handle == handle)) {
             *link = sub->next;
-            dispatch_release(sub->queue);
-            Block_release(sub->legacy);
-            Block_release(sub->image);
-            Block_release(sub->main);
-            free(sub);
+            if (sub->source) {
+                dispatch_source_cancel(sub->source);
+            } else {
+                subscription_free(sub);
+            }
         } else {
             link = &sub->next;
         }
@@ -617,11 +790,16 @@ static void shim_dyld_process_dispose(process *p) {
 DARWIN_SHIM(dyld_process_dispose)
 
 static subscription *shim__dyld_process_info_notify(task_read_t task, dispatch_queue_t queue,
-                                                    legacy_notification notify, dispatch_block_t, kern_return_t *kr) {
+                                                    legacy_notification notify, dispatch_block_t ended,
+                                                    kern_return_t *kr) {
     darwin_loader_lock();
     subscription *sub = subscribe(nullptr, task, queue, kr);
     if (sub) {
         sub->legacy = Block_copy(notify);
+        sub->ended = ended ? Block_copy(ended) : nullptr;
+        if (sub->port) {
+            listen_events(sub);
+        }
     }
     darwin_loader_unlock();
     return sub;
@@ -630,8 +808,8 @@ DARWIN_SHIM(_dyld_process_info_notify)
 
 static void shim__dyld_process_info_notify_main(subscription *sub, dispatch_block_t callback) {
     darwin_loader_lock();
-    Block_release(sub->main);
-    sub->main = Block_copy(callback);
+    Block_release(sub->notify);
+    sub->notify = Block_copy(callback);
     darwin_loader_unlock();
 }
 DARWIN_SHIM(_dyld_process_info_notify_main)
@@ -652,6 +830,36 @@ static void shim__dyld_process_info_notify_release(subscription *sub) {
 }
 DARWIN_SHIM(_dyld_process_info_notify_release)
 
+// ProcessAtlas replays the initial snapshot synchronously during registration.
+static kern_return_t replay(subscription *sub, image_notification notify) {
+    image_list *snapshot = nullptr;
+    kern_return_t error;
+    if (sub->port) {
+        darwin_slot *slot;
+        error = task_slot(sub->task, &slot);
+        if (error == KERN_SUCCESS) {
+            // An event follows each change of the list, and tells of nothing that the next snapshot lacks.
+            sub->seen = UINT64_MAX;
+            while ((error = read_directory(sub->task, slot, 0, &snapshot)) == KERN_ABORTED && deliver(sub)) {}
+            sub->seen = snapshot ? snapshot->state.timestamp : 0;
+        }
+        if (error == KERN_NOT_SUPPORTED) {
+            // It did not load the program yet.
+            return KERN_SUCCESS;
+        }
+        if (snapshot) {
+            snapshot->references = 1;
+        }
+    } else {
+        snapshot = shim__dyld_process_info_create(mach_task_self(), 0, &error);
+    }
+    if (snapshot) {
+        shim_dyld_process_snapshot_for_each_image(guest_handle(snapshot), ^(void *image) { notify(image, true); });
+        shim__dyld_process_info_release(snapshot);
+    }
+    return error;
+}
+
 static uint32_t shim_dyld_process_register_for_image_notifications(process *p, kern_return_t *kr,
                                                                    dispatch_queue_t queue, image_notification notify) {
     darwin_loader_lock();
@@ -660,14 +868,22 @@ static uint32_t shim_dyld_process_register_for_image_notifications(process *p, k
     if (sub) {
         sub->image = Block_copy(notify);
         handle = sub->handle;
-        // ProcessAtlas replays the initial snapshot synchronously during registration.
-        image_list *snapshot = shim__dyld_process_info_create(p->task, 0, kr);
-        if (snapshot) {
-            shim_dyld_process_snapshot_for_each_image(guest_handle(snapshot), ^(void *image) { notify(image, true); });
-            shim__dyld_process_info_release(snapshot);
-        } else {
+        bool other = sub->port != MACH_PORT_NULL;
+        if (other) {
+            darwin_loader_unlock();
+        }
+        kern_return_t error = replay(sub, notify);
+        if (other) {
+            darwin_loader_lock();
+        }
+        if (error != KERN_SUCCESS) {
             unsubscribe(p, handle);
             handle = 0;
+        } else if (other) {
+            listen_events(sub);
+        }
+        if (kr) {
+            *kr = error;
         }
     }
     darwin_loader_unlock();
@@ -677,18 +893,17 @@ DARWIN_SHIM(dyld_process_register_for_image_notifications)
 
 static uint32_t shim_dyld_process_register_for_event_notification(process *p, kern_return_t *kr, uint32_t event,
                                                                   dispatch_queue_t queue, dispatch_block_t notify) {
-    if (event != EVENT_MAIN) {
-        if (kr) {
-            *kr = KERN_NOT_SUPPORTED;
-        }
-        return 0;
-    }
     darwin_loader_lock();
     subscription *sub = subscribe(p, p->task, queue, kr);
+    uint32_t handle = 0;
     if (sub) {
-        sub->main = Block_copy(notify);
+        sub->event = event;
+        sub->notify = Block_copy(notify);
+        handle = sub->handle;
+        if (sub->port) {
+            listen_events(sub);
+        }
     }
-    uint32_t handle = sub ? sub->handle : 0;
     darwin_loader_unlock();
     return handle;
 }
@@ -705,7 +920,7 @@ static void notify_image(const image_info *record, bool load, uint64_t timestamp
     for (subscription *sub = subscriptions; sub; sub = sub->next) {
         legacy_notification legacy = sub->legacy;
         image_notification notify = sub->image;
-        if (legacy || notify) {
+        if (!sub->port && (legacy || notify)) {
             image_view *image = image_create(record);
             dispatch_async(sub->queue, ^{
                 if (legacy) {
@@ -723,7 +938,7 @@ void darwin_dyld_added(darwin_image *const *images, size_t count, bool initial) 
     if (!count) {
         return;
     }
-    darwin_self->dyld_info = 0;
+    darwin_self->dyld_info = LIST_CHANGES;
     size_t start = published ? published->state.count : 0;
     if (start + count > capacity) {
         capacity = MAX(capacity * 2, start + count);
@@ -743,19 +958,24 @@ void darwin_dyld_added(darwin_image *const *images, size_t count, bool initial) 
     published->state.count = (uint32_t)(start + count);
     published->state.timestamp = timestamp;
     darwin_self->dyld_info = (uintptr_t)published;
+    broadcast_images(&published->images[start], count, true, timestamp);
 }
 
 void darwin_dyld_removed(darwin_image *const *images, size_t count) {
     if (!count) {
         return;
     }
-    darwin_self->dyld_info = 0;
+    darwin_self->dyld_info = LIST_CHANGES;
     uint64_t timestamp = mach_absolute_time();
+    image_info *gone = malloc(count * sizeof(*gone));
     size_t removed = 0;
     for (size_t i = 0; i < published->state.count; ++i) {
         image_info *record = &published->images[i];
         if (removed < count && record->base == images[removed]->base) {
             notify_image(record, false, timestamp);
+            if (gone) {
+                gone[removed] = *record;
+            }
             ++removed;
         } else if (removed) {
             published->images[i - removed] = *record;
@@ -764,15 +984,30 @@ void darwin_dyld_removed(darwin_image *const *images, size_t count) {
     published->state.count -= (uint32_t)removed;
     published->state.timestamp = timestamp;
     darwin_self->dyld_info = (uintptr_t)published;
+    if (gone) {
+        broadcast_images(gone, removed, false, timestamp);
+        free(gone);
+    }
+}
+
+static void notify_event(uint32_t event) {
+    for (subscription *sub = subscriptions; sub; sub = sub->next) {
+        if (!sub->port && sub->notify && sub->event == event) {
+            dispatch_async(sub->queue, sub->notify);
+        }
+    }
+    broadcast(&(event_message){.event = event, .timestamp = published->state.timestamp}, nullptr, 1);
+}
+
+void darwin_dyld_initializing(void) {
+    darwin_loader_lock();
+    notify_event(EVENT_BEFORE_INITIALIZERS);
+    darwin_loader_unlock();
 }
 
 void darwin_dyld_main(void) {
     darwin_loader_lock();
     published->state.phase = PROGRAM_RUNNING;
-    for (subscription *sub = subscriptions; sub; sub = sub->next) {
-        if (sub->main) {
-            dispatch_async(sub->queue, sub->main);
-        }
-    }
+    notify_event(EVENT_MAIN);
     darwin_loader_unlock();
 }

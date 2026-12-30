@@ -235,6 +235,7 @@ void darwin_initialize(darwin_image *image) {
 }
 
 void darwin_initialize_program(void) {
+    darwin_dyld_initializing();
     for (size_t index = 0; index < darwin_inserted_images.count; ++index) {
         darwin_initialize(darwin_inserted_images.items[index]);
     }

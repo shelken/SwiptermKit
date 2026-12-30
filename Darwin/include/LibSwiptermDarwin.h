@@ -183,6 +183,9 @@ int swipterm_darwin_usb_attach(swipterm_darwin_container *container, int fd, uin
 // Returns ENOENT when the device is gone already.
 int swipterm_darwin_usb_detach(swipterm_darwin_container *container, uint32_t attachment);
 
+int swipterm_darwin_device_listen(swipterm_darwin_container *container);
+int swipterm_darwin_usbmux_connect(swipterm_darwin_container *container);
+
 // Returns false to stop the operation, which then fails with ECANCELED. The operation holds no lock during the call,
 // which may last as long as the app is suspended, and calls it several times a second so that a suspension doesn't have
 // to wait.

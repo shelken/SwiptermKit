@@ -66,6 +66,8 @@ ssize_t darwin_vfd_pwritev(int fd, const struct iovec *vectors, int count, off_t
 off_t darwin_vfd_lseek(int fd, off_t offset, int whence);
 int darwin_vfd_ftruncate(int fd, off_t length);
 int darwin_vfd_fsync(int fd, bool full_sync);
+// For the whole volume that the file is on.
+int darwin_vfd_sync_volume(int fd, bool full_sync);
 // How far the offset is from the end, which is negative behind it.
 int darwin_vfd_remaining(int fd, int64_t *count_out);
 int darwin_vfd_flock(int fd, int operation);

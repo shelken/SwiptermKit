@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/acl.h>
 #include <sys/clonefile.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -297,7 +298,8 @@ static void test_hardlinks_xattrs_sparse_clone(void) {
     apfs_statfs_info sfs_before, sfs_after;
     CHECK_EQ(apfs_statfs(vol, &sfs_before), 0);
     apfs_stat fclone;
-    CHECK_EQ(apfs_clonefile(vol, fbig.ino, APFS_ROOT_INO, "big_clone.bin", 13, 501, 20, &fclone), 0);
+    CHECK_EQ(apfs_clone(vol, fbig.ino, APFS_ROOT_INO, "big_clone.bin", 13,
+                        &(apfs_clone_options){.uid = 501, .gid = 20, .mode = 0644}, &fclone), 0);
     CHECK_EQ(apfs_statfs(vol, &sfs_after), 0);
     // Cloning 128 KiB must NOT allocate 32 data blocks!
     CHECK(sfs_after.used_blocks <= sfs_before.used_blocks + 2);
@@ -648,13 +650,35 @@ static void test_macos_bidirectional_interop(void) {
     CHECK_EQ(apfs_format(fd, &fopts), 0);
     apfs_volume *vol = nullptr;
     CHECK_EQ(apfs_open(fd, &k_default_open, &vol), 0);
-    apfs_stat f1, d1;
+    apfs_stat f1, d1, fcl;
     CHECK_EQ(apfs_create(vol, APFS_ROOT_INO, "hello.txt", 9, 0644, getuid(), getgid(), &f1), 0);
     CHECK_EQ(apfs_pwrite(vol, f1.ino, "from-swipterm-apfs", 18, 0, nullptr), 18);
     CHECK_EQ(apfs_link(vol, f1.ino, APFS_ROOT_INO, "hello_hard.txt", 14), 0);
     CHECK_EQ(apfs_symlink(vol, APFS_ROOT_INO, "hello_sym.txt", 13, "hello.txt", 9, S_IFLNK | 0755, getuid(), getgid(), nullptr), 0);
     CHECK_EQ(apfs_setxattr(vol, f1.ino, "user.tag", "ok42", 4, 0, 0), 0);
-    CHECK_EQ(apfs_clonefile(vol, f1.ino, APFS_ROOT_INO, "hello_clone.txt", 15, getuid(), getgid(), nullptr), 0);
+    {
+        static const uint8_t everyone_guid[16] = {
+            0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00, 0x0C,
+        };
+        acl_t acl = acl_init(1);
+        CHECK(acl != nullptr);
+        acl_entry_t entry = nullptr;
+        CHECK_EQ(acl_create_entry(&acl, &entry), 0);
+        CHECK_EQ(acl_set_tag_type(entry, ACL_EXTENDED_ALLOW), 0);
+        CHECK_EQ(acl_set_qualifier(entry, everyone_guid), 0);
+        acl_permset_t perms = nullptr;
+        CHECK_EQ(acl_get_permset(entry, &perms), 0);
+        CHECK_EQ(acl_add_perm(perms, ACL_READ_DATA), 0);
+        CHECK_EQ(acl_set_permset(entry, perms), 0);
+        uint8_t secbuf[256];
+        ssize_t seclen = acl_copy_ext(secbuf, acl, sizeof(secbuf));
+        CHECK(seclen > 0);
+        CHECK_EQ(apfs_setxattr(vol, f1.ino, "com.apple.system.Security", secbuf, (size_t)seclen, 0, 0), 0);
+        acl_free(acl);
+    }
+    CHECK_EQ(apfs_clone(vol, f1.ino, APFS_ROOT_INO, "hello_clone.txt", 15,
+                        &(apfs_clone_options){.uid = getuid(), .gid = getgid(), .mode = 0644}, &fcl), 0);
+    CHECK_EQ(apfs_getxattr(vol, fcl.ino, "com.apple.system.Security", nullptr, 0, 0), -ENOATTR);
     CHECK_EQ(apfs_mkdir(vol, APFS_ROOT_INO, "caf\xc3\xa9", 5, 0755, getuid(), getgid(), &d1), 0);
     CHECK_EQ(apfs_close(vol), 0);
     close(fd);
@@ -670,9 +694,12 @@ static void test_macos_bidirectional_interop(void) {
              "test \"$(cat '%s/hello_clone.txt')\" = 'from-swipterm-apfs' && "
              "test \"$(readlink '%s/hello_sym.txt')\" = 'hello.txt' && "
              "test \"$(xattr -p user.tag '%s/hello.txt')\" = 'ok42' && "
+             "test \"$(xattr -p user.tag '%s/hello_clone.txt')\" = 'ok42' && "
+             "ls -lde '%s/hello.txt' | grep -q 'everyone allow read' && "
+             "test -z \"$(ls -lde '%s/hello_clone.txt' | sed 1d)\" && "
              "test -d '%s/CAFE\xcc\x81' && "
              "umount '%s' && diskutil eject \"$RAW\" >/dev/null 2>&1",
-             img_a, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt);
+             img_a, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt);
     CHECK_EQ(system(cmd), 0);
     run_fsck(img_a);
 
@@ -687,9 +714,10 @@ static void test_macos_bidirectional_interop(void) {
              "ln '%s/origin.txt' '%s/origin_hl.txt' && "
              "ln -s origin.txt '%s/origin_sym.txt' && "
              "xattr -w user.apple yes '%s/origin.txt' && "
+             "chmod +a 'everyone allow read' '%s/origin.txt' && "
              "cp -c '%s/origin.txt' '%s/origin_clone.txt' && "
              "umount '%s' && diskutil eject \"$RAW\" >/dev/null 2>&1",
-             img_b, img_b, img_b, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt);
+             img_b, img_b, img_b, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt, mnt);
     CHECK_EQ(system(cmd), 0);
 
     fd = open_img(img_b, false);
@@ -712,6 +740,22 @@ static void test_macos_bidirectional_interop(void) {
     CHECK_EQ(memcmp(buf, "apple-origin", 12), 0);
     CHECK_EQ(apfs_getxattr(vol, oino, "user.apple", buf, sizeof(buf), 0), 3);
     CHECK_EQ(memcmp(buf, "yes", 3), 0);
+    {
+        uint8_t secbuf[256];
+        ssize_t seclen = apfs_getxattr(vol, oino, "com.apple.system.Security", secbuf, sizeof(secbuf), 0);
+        CHECK(seclen > 0);
+        acl_t acl = acl_copy_int(secbuf);
+        CHECK(acl != nullptr);
+        acl_entry_t entry = nullptr;
+        CHECK_EQ(acl_get_entry(acl, ACL_FIRST_ENTRY, &entry), 0);
+        acl_tag_t tag = ACL_UNDEFINED_TAG;
+        CHECK_EQ(acl_get_tag_type(entry, &tag), 0);
+        CHECK_EQ(tag, ACL_EXTENDED_ALLOW);
+        acl_permset_t perms = nullptr;
+        CHECK_EQ(acl_get_permset(entry, &perms), 0);
+        CHECK_EQ(acl_get_perm_np(perms, ACL_READ_DATA), 1);
+        acl_free(acl);
+    }
     CHECK_EQ(apfs_readlink(vol, symino, buf, sizeof(buf)), 10);
     CHECK_EQ(memcmp(buf, "origin.txt", 10), 0);
 
@@ -720,6 +764,14 @@ static void test_macos_bidirectional_interop(void) {
     apfs_stat nf;
     CHECK_EQ(apfs_create(vol, APFS_ROOT_INO, "added.txt", 9, 0644, getuid(), getgid(), &nf), 0);
     CHECK_EQ(apfs_pwrite(vol, nf.ino, "added-content", 13, 0, nullptr), 13);
+    {
+        uint8_t secbuf[256];
+        ssize_t seclen = apfs_getxattr(vol, oino, "com.apple.system.Security", secbuf, sizeof(secbuf), 0);
+        CHECK(seclen > 0);
+        CHECK_EQ(apfs_setxattr(vol, nf.ino, "com.apple.system.Security", secbuf, (size_t)seclen, 0, 0), 0);
+        CHECK_EQ(apfs_removexattr(vol, nf.ino, "com.apple.system.Security"), 0);
+        CHECK_EQ(apfs_getxattr(vol, nf.ino, "com.apple.system.Security", nullptr, 0, 0), -ENOATTR);
+    }
     CHECK_EQ(apfs_close(vol), 0);
     close(fd);
     run_fsck(img_b);
@@ -1217,7 +1269,8 @@ static void test_read_only_and_concurrent_reads(void) {
     CHECK_EQ(apfs_rename(vol, st_dir.ino, "small.txt", 9, st_dir.ino, "x", 1, 0), -EROFS);
     CHECK_EQ(apfs_setattr(vol, st_small.ino, APFS_SETATTR_MODE, &(apfs_stat){.mode = 0600}), -EROFS);
     CHECK_EQ(apfs_pwrite(vol, st_small.ino, "x", 1, 0, nullptr), -EROFS);
-    CHECK_EQ(apfs_clonefile(vol, st_small.ino, APFS_ROOT_INO, "x", 1, 0, 0, nullptr), -EROFS);
+    CHECK_EQ(apfs_clone(vol, st_small.ino, APFS_ROOT_INO, "x", 1,
+                        &(apfs_clone_options){.uid = 0, .gid = 0, .mode = 0644}, nullptr), -EROFS);
     CHECK_EQ(apfs_setxattr(vol, st_small.ino, "user.k", "v", 1, 0, 0), -EROFS);
     CHECK_EQ(apfs_removexattr(vol, st_small.ino, "user.stream"), -EROFS);
     CHECK_EQ(apfs_reap_orphan(vol, st_small.ino), -EROFS);

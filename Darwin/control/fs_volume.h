@@ -96,8 +96,9 @@ int darwin_fs_mknod(darwin_fs_volume *volume, apfs_ino_t dir, const char *name, 
 int darwin_fs_symlink(darwin_fs_volume *volume, apfs_ino_t dir, const char *name, size_t length, const char *target,
                       size_t target_length, mode_t mode, uid_t uid, gid_t gid, apfs_stat *stat);
 int darwin_fs_link(darwin_fs_volume *volume, apfs_ino_t ino, apfs_ino_t dir, const char *name, size_t length);
+// Clones a directory with all that is below it. The options are for `ino`, below which the files keep their modes.
 int darwin_fs_clone(darwin_fs_volume *volume, apfs_ino_t ino, apfs_ino_t dir, const char *name, size_t length,
-                    uid_t uid, gid_t gid, apfs_stat *stat);
+                    const apfs_clone_options *options, apfs_stat *stat);
 int darwin_fs_unlink(darwin_fs_volume *volume, apfs_ino_t dir, const char *name, size_t length);
 int darwin_fs_rmdir(darwin_fs_volume *volume, apfs_ino_t dir, const char *name, size_t length);
 int darwin_fs_rename(darwin_fs_volume *volume, apfs_ino_t from_dir, const char *from, size_t from_length,
@@ -107,6 +108,8 @@ ssize_t darwin_fs_read(darwin_fs_volume *volume, apfs_ino_t ino, void *buffer, s
 ssize_t darwin_fs_write(darwin_fs_volume *volume, apfs_ino_t ino, const void *buffer, size_t size, uint64_t offset,
                         uint64_t *file_size);
 int darwin_fs_truncate(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t size);
+// Both ends have to be multiples of the block size.
+int darwin_fs_punch_hole(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t start, uint64_t end);
 int darwin_fs_seek(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t offset, bool hole, uint64_t *found);
 
 ssize_t darwin_fs_getxattr(darwin_fs_volume *volume, apfs_ino_t ino, const char *name, void *value, size_t size,

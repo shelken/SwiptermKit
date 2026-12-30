@@ -592,6 +592,46 @@ int apfs_stream_shrink(apfs_volume *vol, apfs_stream *stream, uint64_t size, uin
     return 0;
 }
 
+int apfs_stream_punch(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end, uint64_t *out_end) {
+    apfs_extent exts[EXTENT_BATCH];
+    size_t len = 0;
+    end = end < stream->info.alloced_size ? end : stream->info.alloced_size;
+    *out_end = end;
+    int err = apfs_stream_get_extents(vol, stream->id, start, end, false, exts, EXTENT_BATCH, &len);
+    if (err != 0 || len == 0) {
+        return err;
+    }
+    if (extent_end(&exts[len - 1u]) < end) {
+        end = extent_end(&exts[len - 1u]);
+        *out_end = end;
+    }
+    err = remove_range(vol, stream, start, end);
+    if (err != 0) {
+        return err;
+    }
+    stream->sparse_bytes += end - start;
+    if (start > 0) {
+        apfs_extent last;
+        err = find_extent_le(vol, stream->id, start - 1u, &last);
+        if (err != 0) {
+            return err == -ENOENT ? -EIO : err;
+        }
+        start = last.phys_block == 0 ? last.logical_offset : start;
+    }
+    if (end < stream->info.alloced_size) {
+        apfs_extent next;
+        err = find_extent_le(vol, stream->id, end, &next);
+        if (err != 0) {
+            return err == -ENOENT ? -EIO : err;
+        }
+        if (next.phys_block == 0) {
+            err = delete_extent(vol, stream->id, next.logical_offset);
+            end = extent_end(&next);
+        }
+    }
+    return err != 0 ? err : put_extent(vol, stream->id, start, end - start, 0);
+}
+
 int apfs_stream_copy(apfs_volume *vol, apfs_stream *stream, uint64_t size) {
     const uint64_t end = round_up(size);
     const uint64_t id = vol->vsb.apfs_next_obj_id++;

@@ -180,6 +180,16 @@ typedef struct {
     void *hooks_ctx;
 } apfs_open_options;
 
+typedef struct {
+    // Of the clone, unless it keeps those of the original.
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t mode;
+    bool keep_owner;
+    // Whether the clone gets the access control list as well.
+    bool security;
+} apfs_clone_options;
+
 int apfs_format(int fd, const apfs_format_options *opts);
 int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out);
 int apfs_close(apfs_volume *vol);
@@ -223,8 +233,11 @@ int apfs_setattr(apfs_volume *vol, apfs_ino_t ino, uint32_t mask, const apfs_sta
 int apfs_get_name(apfs_volume *vol, apfs_ino_t ino, char *buf, size_t buf_size, apfs_ino_t *out_parent);
 ssize_t apfs_pread(apfs_volume *vol, apfs_ino_t ino, void *buf, size_t count, uint64_t offset);
 ssize_t apfs_pwrite(apfs_volume *vol, apfs_ino_t ino, const void *buf, size_t count, uint64_t offset, apfs_stat *out);
-int apfs_clonefile(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
-                   uint32_t uid, uint32_t gid, apfs_stat *out);
+// Both ends have to be multiples of the block size. The size of the file stays.
+int apfs_punch_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t start, uint64_t end);
+// Clones a directory without what it contains.
+int apfs_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
+               const apfs_clone_options *opts, apfs_stat *out);
 int apfs_get_extents(apfs_volume *vol, apfs_ino_t ino, uint64_t start_offset, apfs_extent *out, size_t max_extents,
                      size_t *out_count);
 int apfs_seek_data_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t offset, bool find_hole, uint64_t *out_offset);

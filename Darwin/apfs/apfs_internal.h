@@ -375,6 +375,9 @@ int apfs_stream_write(apfs_volume *vol, apfs_stream *stream, const void *buf, si
 int apfs_stream_extend(apfs_volume *vol, apfs_stream *stream, uint64_t size);
 // Removes up to `max_extents` extents from the end, and leaves a size in between when there are more.
 int apfs_stream_shrink(apfs_volume *vol, apfs_stream *stream, uint64_t size, uint32_t max_extents, bool *out_done);
+// Makes a hole of the whole blocks from `start` on, and returns where it stopped, which is before `end` when there are
+// many extents.
+int apfs_stream_punch(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end, uint64_t *out_end);
 // Changes `stream` to a new one that shares the blocks of the old one, up to `size`.
 int apfs_stream_copy(apfs_volume *vol, apfs_stream *stream, uint64_t size);
 // Does so if the stream has several owners.

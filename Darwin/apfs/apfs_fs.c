@@ -10,6 +10,7 @@
 
 static const char k_symlink_xattr[] = "com.apple.fs.symlink";
 static const char k_resource_fork_xattr[] = "com.apple.ResourceFork";
+static const char k_security_xattr[] = "com.apple.system.Security";
 
 enum {
     MAX_WRITE_SIZE = 1048576u,
@@ -1773,10 +1774,57 @@ ssize_t apfs_pwrite(apfs_volume *vol, apfs_ino_t ino, const void *buf, size_t co
     return (ssize_t)done;
 }
 
-static int clone_xattrs(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_ino) {
+static int punch_part(apfs_volume *vol, apfs_ino_t ino, uint64_t *start, uint64_t end) {
+    parsed_inode in;
+    int err = load_inode(vol, ino, &in);
+    if (err == 0) {
+        err = check_has_contents(&in);
+    }
+    if (err != 0) {
+        return err;
+    }
+    if (!in.has_stream || *start >= in.stream.info.alloced_size) {
+        *start = end;
+        return 0;
+    }
+    err = prepare_stream(vol, &in, in.stream.info.size);
+    if (err == 0) {
+        err = apfs_stream_punch(vol, &in.stream, *start, end, start);
+    }
+    if (err != 0) {
+        return err;
+    }
+    const uint64_t now = apfs_now_ns();
+    in.base.mod_time = now;
+    in.base.change_time = now;
+    in.base.write_generation_counter++;
+    vol->op.moved_ino = ino;
+    return store_inode(vol, ino, &in);
+}
+
+int apfs_punch_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t start, uint64_t end) {
+    int err = 0;
+    while (err == 0 && start < end) {
+        uint64_t next = start;
+        do {
+            next = start;
+            err = apfs_op_begin(vol, true);
+            if (err == 0) {
+                err = punch_part(vol, ino, &next, end);
+            }
+        } while (apfs_op_end(vol, &err));
+        start = next == start ? end : next;
+    }
+    return err;
+}
+
+static int clone_xattrs(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_ino, bool security) {
     xattr_names_ctx xattrs;
     int err = get_xattr_names(vol, src_ino, &xattrs);
     for (size_t i = 0; err == 0 && i < xattrs.count; i++) {
+        if (!security && strcmp(xattrs.names[i], k_security_xattr) == 0) {
+            continue;
+        }
         xattr_value val;
         err = load_xattr(vol, src_ino, xattrs.names[i], &val);
         if (err == 0 && val.is_stream) {
@@ -1791,14 +1839,11 @@ static int clone_xattrs(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_ino
 }
 
 static int add_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dir_ino, const char *name, size_t len,
-                     uint32_t uid, uint32_t gid, apfs_stat *out) {
+                     const apfs_clone_options *opts, apfs_stat *out) {
     parsed_inode in;
     int err = load_inode(vol, src_ino, &in);
     if (err != 0) {
         return err;
-    }
-    if (!S_ISREG(in.base.mode) && !S_ISLNK(in.base.mode)) {
-        return -ENOTSUP;
     }
     parsed_inode dir;
     err = prepare_name(vol, dir_ino, name, len, &dir);
@@ -1808,9 +1853,16 @@ static int add_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dir_ino, c
     const uint64_t now = apfs_now_ns();
     const apfs_ino_t ino = new_object_id(vol);
     in.base.parent_id = dir_ino;
-    in.base.nlink = 1;
-    in.base.owner = uid;
-    in.base.group = gid;
+    if (!opts->security) {
+        in.base.internal_flags &= ~(uint64_t)APFS_INODE_HAS_SECURITY_EA;
+    }
+    // For a directory this is the number of children.
+    in.base.nlink = S_ISDIR(in.base.mode) ? 0 : 1;
+    if (!opts->keep_owner) {
+        in.base.owner = opts->uid;
+        in.base.group = opts->gid;
+        in.base.mode = (uint16_t)((in.base.mode & S_IFMT) | (opts->mode & 07777u));
+    }
     in.base.change_time = now;
     set_name(&in, name, len);
     if (in.has_stream) {
@@ -1826,7 +1878,7 @@ static int add_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dir_ino, c
         err = store_inode(vol, ino, &in);
     }
     if (err == 0) {
-        err = clone_xattrs(vol, src_ino, ino);
+        err = clone_xattrs(vol, src_ino, ino, opts->security);
     }
     if (err == 0) {
         err = put_entry(vol, dir_ino, name, len, ino, now, mode_to_dtype(in.base.mode), 0);
@@ -1841,13 +1893,13 @@ static int add_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dir_ino, c
     return out ? fill_stat(vol, ino, &in, out) : 0;
 }
 
-int apfs_clonefile(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
-                   uint32_t uid, uint32_t gid, apfs_stat *out) {
+int apfs_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
+               const apfs_clone_options *opts, apfs_stat *out) {
     int err = 0;
     do {
         err = apfs_op_begin(vol, false);
         if (err == 0) {
-            err = add_clone(vol, src_ino, dst_dir, dst_name, dst_len, uid, gid, out);
+            err = add_clone(vol, src_ino, dst_dir, dst_name, dst_len, opts, out);
         }
     } while (apfs_op_end(vol, &err));
     return err;
@@ -1965,6 +2017,11 @@ static int store_changed_xattr(apfs_volume *vol, apfs_ino_t ino, parsed_inode *i
     if (strcmp(name, k_resource_fork_xattr) == 0) {
         in->base.internal_flags &= ~(uint64_t)(APFS_INODE_HAS_RSRC_FORK | APFS_INODE_NO_RSRC_FORK);
         in->base.internal_flags |= exists ? APFS_INODE_HAS_RSRC_FORK : APFS_INODE_NO_RSRC_FORK;
+    } else if (strcmp(name, k_security_xattr) == 0) {
+        in->base.internal_flags &= ~(uint64_t)APFS_INODE_HAS_SECURITY_EA;
+        if (exists) {
+            in->base.internal_flags |= APFS_INODE_HAS_SECURITY_EA;
+        }
     }
     in->base.change_time = apfs_now_ns();
     return store_inode(vol, ino, in);

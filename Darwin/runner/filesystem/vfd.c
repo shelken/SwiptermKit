@@ -1321,7 +1321,95 @@ int darwin_vfd_ftruncate(int fd, off_t length) {
     if (ofd == nullptr) {
         return -1;
     }
-    int err = fs_client_truncate(ofd->client, ofd->ino, (uint64_t)length);
+    apfs_stat stat;
+    int err = fs_client_getattr(ofd->client, ofd->ino, &stat);
+    if (err == 0 && (stat.bsd_flags & (UF_APPEND | SF_APPEND)) != 0) {
+        err = -EPERM;
+    }
+    err = err ?: fs_client_truncate(ofd->client, ofd->ino, (uint64_t)length);
+    io_release_ofd(ofd, local_idx);
+    if (err != 0) {
+        errno = -err;
+        return -1;
+    }
+    return 0;
+}
+
+static int punch_hole(int fd, const fpunchhole_t *hole) {
+    if (hole->fp_flags != 0 || hole->reserved != 0 || hole->fp_offset < 0 || hole->fp_length < 0 ||
+        hole->fp_offset > INT64_MAX - hole->fp_length || hole->fp_offset % APFS_BLOCK_SIZE != 0 ||
+        hole->fp_length % APFS_BLOCK_SIZE != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint16_t local_idx = 0;
+    vfd_local_ofd *ofd = io_acquire_ofd(fd, false, true, &local_idx);
+    if (ofd == nullptr) {
+        // Unlike for a write.
+        errno = darwin_vfd_is_virtual(fd) ? EPERM : EBADF;
+        return -1;
+    }
+    int err = hole->fp_length == 0 ? 0
+                                   : fs_client_punch_hole(ofd->client, ofd->ino, (uint64_t)hole->fp_offset,
+                                                          (uint64_t)(hole->fp_offset + hole->fp_length));
+    io_release_ofd(ofd, local_idx);
+    if (err != 0) {
+        errno = -err;
+        return -1;
+    }
+    return 0;
+}
+
+// The image allocates blocks as they are written, so this only answers for the space that there is.
+static int preallocate(int fd, fstore_t *store) {
+    uint16_t local_idx = 0;
+    vfd_local_ofd *ofd = io_acquire_ofd(fd, false, true, &local_idx);
+    if (ofd == nullptr) {
+        return -1;
+    }
+    fs_client *client = ofd->client;
+    io_release_ofd(ofd, local_idx);
+    store->fst_bytesalloc = 0;
+    if ((store->fst_posmode != F_PEOFPOSMODE && store->fst_posmode != F_VOLPOSMODE) || store->fst_offset != 0 ||
+        store->fst_length < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    apfs_statfs_info info = {};
+    int err = fs_client_statfs(client, &info);
+    if (err == 0 && (uint64_t)store->fst_length > info.free_blocks * info.block_size) {
+        err = -ENOSPC;
+    }
+    if (err != 0) {
+        errno = -err;
+        return -1;
+    }
+    store->fst_bytesalloc = store->fst_length;
+    return 0;
+}
+
+// As APFS does, which does not tell where the blocks are.
+static int device_offset(int fd, struct log2phys *place, bool extended) {
+    struct stat info;
+    if (darwin_vfd_fstat(fd, &info) != 0) {
+        return -1;
+    }
+    if (extended && place->l2p_devoffset >= info.st_size) {
+        errno = ERANGE;
+        return -1;
+    }
+    place->l2p_flags = 0;
+    place->l2p_devoffset = -1;
+    return 0;
+}
+
+int darwin_vfd_sync_volume(int fd, bool full_sync) {
+    uint16_t local_idx = 0;
+    vfd_local_ofd *ofd = io_acquire_ofd(fd, false, false, &local_idx);
+    if (ofd == nullptr) {
+        return -1;
+    }
+    int err = fs_client_sync(ofd->client, full_sync);
     io_release_ofd(ofd, local_idx);
     if (err != 0) {
         errno = -err;
@@ -1568,12 +1656,47 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
         return darwin_vfd_fsync(fd, true);
     case F_BARRIERFSYNC:
         return darwin_vfd_fsync(fd, false);
+    // Advice about caches and disks that the image does not have, and signals that a file never sends.
     case F_NOCACHE:
+    case F_NOCACHE_EXT:
+    case F_NODIRECT:
     case F_RDAHEAD:
     case F_GLOBAL_NOCACHE:
+    case F_FLUSH_DATA:
+    case F_SINGLE_WRITER:
+    case F_SPECULATIVE_READ:
+    case F_RDADVISEV:
+    case F_SETNOSIGPIPE:
+    case F_GETNOSIGPIPE:
+        return 0;
+    case F_RDADVISE: {
+        const struct radvisory *advice = (const struct radvisory *)argument;
+        if (advice->ra_offset < 0 || advice->ra_count < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        return 0;
+    }
     case F_PREALLOCATE:
+        return preallocate(fd, (fstore_t *)argument);
+    case F_PUNCHHOLE:
+        return punch_hole(fd, (const fpunchhole_t *)argument);
+    case F_LOG2PHYS:
+    case F_LOG2PHYS_EXT:
+        return device_offset(fd, (struct log2phys *)argument, command == F_LOG2PHYS_EXT);
+    case F_GETPROTECTIONCLASS: {
+        // See ATTR_CMN_DATA_PROTECT_FLAGS.
+        struct stat info;
+        return darwin_vfd_fstat(fd, &info) != 0 ? -1 : S_ISREG(info.st_mode) ? 3 : 0;
+    }
+    case F_SETPROTECTIONCLASS:
+        // The host protects the image as a whole.
         return 0;
     case F_SETSIZE:
+        if (darwin_cred_current()->uid != 0) {
+            errno = EACCES;
+            return -1;
+        }
         return darwin_vfd_ftruncate(fd, *(const off_t *)argument);
     case F_GETLK:
     case F_SETLK:
@@ -1595,8 +1718,13 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
         }
         return vfd_fcntl_lock(fd, command, &request->fl, timeout);
     }
-    default:
+    case F_TRANSFEREXTENTS:
+    case F_GETCODEDIR:
+    case F_FINDSIGS:
         errno = ENOTSUP;
+        return -1;
+    default:
+        errno = command < 0 ? EINVAL : ENOTTY;
         return -1;
     }
 }

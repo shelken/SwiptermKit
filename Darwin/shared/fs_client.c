@@ -1467,6 +1467,32 @@ int fs_client_truncate(fs_client *client, apfs_ino_t ino, uint64_t new_size) {
     return err;
 }
 
+int fs_client_punch_hole(fs_client *client, apfs_ino_t ino, uint64_t start, uint64_t end) {
+    uint32_t idx;
+    int err = acquire_slot(client, &idx);
+    if (err < 0) {
+        return err;
+    }
+    client->link.ring->slots[idx] =
+        (fs_ring_slot_hdr){.op = FS_OP_PUNCH_HOLE, .arg0 = ino, .arg1 = start, .arg2 = end};
+    err = submit_slot(client, idx);
+    release_slot(client, idx);
+    return err;
+}
+
+int fs_client_sync(fs_client *client, bool full_sync) {
+    fs_client_drain_async(client);
+    uint32_t idx;
+    int err = acquire_slot(client, &idx);
+    if (err < 0) {
+        return err;
+    }
+    client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_SYNC, .flags = full_sync ? 1u : 0u};
+    err = submit_slot(client, idx);
+    release_slot(client, idx);
+    return err;
+}
+
 int fs_client_fsync(fs_client *client, apfs_ino_t ino, bool full_sync) {
     fs_client_drain_async(client);
     uint32_t idx;
@@ -1789,7 +1815,7 @@ int fs_client_rename(fs_client *client, apfs_ino_t old_dir, const char *old_name
 }
 
 int fs_client_clonefile(fs_client *client, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
-                        uint32_t uid, uint32_t gid, apfs_stat *out) {
+                        const apfs_clone_options *options, bool directory, apfs_stat *out) {
     if (dst_len > APFS_NAME_MAX) {
         return -ENAMETOOLONG;
     }
@@ -1801,10 +1827,13 @@ int fs_client_clonefile(fs_client *client, apfs_ino_t src_ino, apfs_ino_t dst_di
     fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
     *slot = (fs_ring_slot_hdr){
         .op = FS_OP_CLONEFILE,
-        .uid = uid,
-        .gid = gid,
+        .flags = (options->keep_owner ? FS_CLONE_KEEP_OWNER : 0) | (options->security ? FS_CLONE_SECURITY : 0),
+        .uid = options->uid,
+        .gid = options->gid,
+        .mode = options->mode,
         .arg0 = src_ino,
         .arg1 = dst_dir,
+        .arg2 = directory,
         .in_len = (uint32_t)dst_len,
     };
     memcpy(fs_ring_slot_data(client->link.ring, idx), dst_name, dst_len);

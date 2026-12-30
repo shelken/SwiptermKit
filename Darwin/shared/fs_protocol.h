@@ -160,7 +160,16 @@ typedef enum : uint32_t {
     FS_OP_VNODE_EVENTS,
     FS_OP_SET_DIR_COOKIE,
     FS_OP_SCM_ABORT,
+    FS_OP_PUNCH_HOLE,
+    // Stores everything on the volume.
+    FS_OP_SYNC,
 } fs_op;
+
+// The flags of FS_OP_CLONEFILE.
+enum : uint32_t {
+    FS_CLONE_KEEP_OWNER = 1u << 0,
+    FS_CLONE_SECURITY = 1u << 1,
+};
 
 typedef struct {
     _Atomic uint32_t state;

@@ -996,6 +996,11 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
     case FS_OP_OPEN: {
         apfs_ino_t ino = slot->arg0;
         err = darwin_fs_getattr(v, ino, &slot->stat_buf);
+        if (err == 0 && ((slot->flags & O_ACCMODE) != O_RDONLY || (slot->flags & O_TRUNC) != 0)) {
+            bool appending = (slot->flags & (O_APPEND | O_TRUNC)) == O_APPEND;
+            uint32_t fixed = UF_IMMUTABLE | SF_IMMUTABLE | (appending ? 0 : UF_APPEND | SF_APPEND);
+            err = (slot->stat_buf.bsd_flags & fixed) != 0 ? -EPERM : 0;
+        }
         if (err == 0 && (slot->flags & O_TRUNC) != 0 && S_ISREG(slot->stat_buf.mode)) {
             err = darwin_fs_truncate(v, ino, 0) ?: darwin_fs_getattr(v, ino, &slot->stat_buf);
         }
@@ -1236,6 +1241,15 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         err = darwin_fs_truncate(v, slot->arg0, slot->arg1);
         break;
 
+    case FS_OP_PUNCH_HOLE:
+        err = darwin_fs_punch_hole(v, slot->arg0, slot->arg1, slot->arg2);
+        break;
+
+    case FS_OP_SYNC:
+        darwin_fs_volume_store_copies(v);
+        err = darwin_fs_sync(v, APFS_ROOT_INO, (slot->flags & 1u) != 0);
+        break;
+
     case FS_OP_FSYNC:
         err = darwin_fs_sync(v, slot->arg0, (slot->flags & 1u) != 0);
         break;
@@ -1370,7 +1384,13 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
     }
 
     case FS_OP_CLONEFILE:
-        err = darwin_fs_clone(v, slot->arg0, slot->arg1, name, in_len, slot->uid, slot->gid, &slot->stat_buf);
+        err = darwin_fs_clone(v, slot->arg0, slot->arg1, name, in_len,
+                              &(apfs_clone_options){.uid = slot->uid,
+                                                    .gid = slot->gid,
+                                                    .mode = (uint16_t)slot->mode,
+                                                    .keep_owner = (slot->flags & FS_CLONE_KEEP_OWNER) != 0,
+                                                    .security = (slot->flags & FS_CLONE_SECURITY) != 0},
+                              &slot->stat_buf);
         break;
 
     case FS_OP_STATFS: {
@@ -1688,13 +1708,19 @@ static bool takes_long(const darwin_fs_server *s, const fs_ring_slot_hdr *slot) 
     case FS_OP_MATERIALIZE:
         return !darwin_fs_materialized(s->volume, ino, (slot->flags & 1u) != 0);
     case FS_OP_FSYNC:
+    case FS_OP_SYNC:
         return true;
     case FS_OP_OPEN_HOST:
         ofd = slot_ofd(s, slot->arg0);
         return ofd != nullptr && ofd->descriptor < 0;
     case FS_OP_MATERIALIZED_SYNC:
-    case FS_OP_CLONEFILE:
     case FS_OP_SEEK_DATA_HOLE:
+        break;
+    case FS_OP_CLONEFILE:
+        // A directory can have any number of files.
+        if (slot->arg2 != 0) {
+            return true;
+        }
         break;
     case FS_OP_SETATTR:
         if ((slot->arg2 & APFS_SETATTR_MTIME) == 0) {
@@ -2483,8 +2509,12 @@ pid_t darwin_fs_server_user_of(darwin_fs_server *s, const char *directory) {
     if (!darwin_fs_volume_lock(s->volume)) {
         return 0;
     }
+    for (int pass = 0; pass < 4 && poll_all_rings(s); ++pass) {}
     for (size_t i = 0; user == 0 && i < s->client_count; ++i) {
         const fs_client_session *client = s->clients[i];
+        if (client->dead) {
+            continue;
+        }
         bool uses = false;
         for (size_t j = 0; !uses && j < client->ofd_cap; ++j) {
             const fs_owned_ofd *owned = &client->ofds[j];

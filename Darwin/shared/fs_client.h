@@ -88,6 +88,10 @@ ssize_t fs_client_read_shared(fs_client *client, uint32_t ofd_id, void *buf, siz
 ssize_t fs_client_write_shared(fs_client *client, uint32_t ofd_id, const void *buf, size_t count);
 int fs_client_lseek_shared(fs_client *client, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos);
 int fs_client_truncate(fs_client *client, apfs_ino_t ino, uint64_t new_size);
+// Both ends have to be multiples of the block size.
+int fs_client_punch_hole(fs_client *client, apfs_ino_t ino, uint64_t start, uint64_t end);
+// Stores all files of the volume.
+int fs_client_sync(fs_client *client, bool full_sync);
 int fs_client_fsync(fs_client *client, apfs_ino_t ino, bool full_sync);
 int fs_client_seek_data_hole(fs_client *client, apfs_ino_t ino, uint64_t offset, bool find_hole, uint64_t *out_offset);
 
@@ -110,7 +114,7 @@ int fs_client_rmdir(fs_client *client, apfs_ino_t dir_ino, const char *name, siz
 int fs_client_rename(fs_client *client, apfs_ino_t old_dir, const char *old_name, size_t old_len, apfs_ino_t new_dir,
                      const char *new_name, size_t new_len, uint32_t flags);
 int fs_client_clonefile(fs_client *client, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
-                        uint32_t uid, uint32_t gid, apfs_stat *out);
+                        const apfs_clone_options *options, bool directory, apfs_stat *out);
 int fs_client_statfs(fs_client *client, apfs_statfs_info *out);
 
 // Names have at most APFS_XATTR_NAME_MAX characters.

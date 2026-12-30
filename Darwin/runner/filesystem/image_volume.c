@@ -116,7 +116,7 @@ static int image_set_times(const darwin_node *node, int, const struct timespec t
 }
 
 static int image_set_flags(const darwin_node *node, int, uint32_t flags) {
-    return change(node, APFS_SETATTR_BSD_FLAGS, &(apfs_stat){.bsd_flags = flags & ~(uint32_t)UF_COMPRESSED});
+    return change(node, APFS_SETATTR_BSD_FLAGS, &(apfs_stat){.bsd_flags = flags & ~(uint32_t)(UF_COMPRESSED | SF_DATALESS)});
 }
 
 typedef struct {
@@ -598,6 +598,11 @@ static ssize_t image_write(const darwin_node *node, const void *buffer, size_t s
 }
 
 static int image_truncate(const darwin_node *node, off_t size) {
+    // Not for a descriptor, which was opened before the file got the flags.
+    if ((node->host.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)) != 0) {
+        errno = EPERM;
+        return -1;
+    }
     return finish(fs_client_truncate(client_of(node), node->ino, (uint64_t)size));
 }
 
@@ -710,19 +715,29 @@ static int image_link(const darwin_node *from, const darwin_node *to) {
     return finish(fs_client_link(client_of(from), from->ino, to->parent_ino, name, strlen(name)));
 }
 
-static int image_clone(const darwin_node *from, int, darwin_node *to, const darwin_attr *attr, uint32_t) {
+static int image_clone(const darwin_node *from, int, darwin_node *to, const darwin_attr *attr, uint32_t flags) {
     const char *name = darwin_node_name(to);
+    apfs_clone_options options = {
+        .uid = attr->uid,
+        .gid = attr->gid,
+        .mode = (uint16_t)attr->mode,
+        .keep_owner = darwin_cred_current()->uid == 0 && (flags & CLONE_NOOWNERCOPY) == 0,
+        .security = (flags & CLONE_ACL) != 0,
+    };
     apfs_stat stat = {};
-    if (made(to,
-             fs_client_clonefile(client_of(from), from->ino, to->parent_ino, name, strlen(name), attr->uid, attr->gid,
-                                 &stat),
-             &stat) != 0) {
-        return -1;
-    }
-    return stat.mode == attr->mode ? 0 : image_set_attr(to, -1, attr);
+    return made(to,
+                fs_client_clonefile(client_of(from), from->ino, to->parent_ino, name, strlen(name), &options,
+                                    S_ISDIR(from->host.st_mode), &stat),
+                &stat);
 }
 
 static int image_rename(const darwin_node *from, const darwin_node *to, unsigned flags) {
+    static const unsigned known =
+        RENAME_SECLUDE | RENAME_SWAP | RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH;
+    if ((flags & ~known) != 0 || (flags & (RENAME_SWAP | RENAME_EXCL)) == (RENAME_SWAP | RENAME_EXCL)) {
+        errno = EINVAL;
+        return -1;
+    }
     const char *old_name = darwin_node_name(from);
     const char *new_name = darwin_node_name(to);
     return finish(fs_client_rename(client_of(from), from->parent_ino, old_name, strlen(old_name), to->parent_ino,

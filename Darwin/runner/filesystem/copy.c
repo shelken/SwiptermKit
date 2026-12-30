@@ -314,13 +314,41 @@ static int copy_stat(const struct stat *source, const copy_end *to, copyfile_fla
     return ops->set_flags(&to->node, to->fd, source->st_flags & ~kept);
 }
 
+// Moves both files on to the next data, and returns where that ends, or 0 when only a hole is left.
+static off_t copy_skip_hole(int input, int output, off_t position) {
+    off_t data = darwin_fd_seek(input, position, SEEK_DATA);
+    if (data < 0 && errno == ENXIO) {
+        off_t end = darwin_fd_seek(input, 0, SEEK_END);
+        return end < 0 || darwin_fd_seek(output, end, SEEK_SET) < 0 ? -1 : 0;
+    }
+    off_t hole = data < 0 ? -1 : darwin_fd_seek(input, data, SEEK_HOLE);
+    return hole < 0 || darwin_fd_seek(input, data, SEEK_SET) < 0 || darwin_fd_seek(output, data, SEEK_SET) < 0 ? -1
+                                                                                                                : hole;
+}
+
+static bool copy_can_skip(int input, int output, const copy_job *job) {
+    struct stat info;
+    return (job->flags & COPYFILE_DATA_SPARSE) != 0 && shim_fstat(output, &info) == 0 && S_ISREG(info.st_mode) &&
+           info.st_size == 0 && shim_fstat(input, &info) == 0 && S_ISREG(info.st_mode) &&
+           darwin_fd_seek(input, 0, SEEK_CUR) == 0;
+}
+
 static int copy_bytes(int input, int output, const copy_end *from, const copy_end *to, const copy_job *job) {
     enum { SIZE = 1 << 20 };
 
     uint8_t *buffer = malloc(SIZE);
     int result = 0;
-    for (;;) {
-        ssize_t length = darwin_fd_read(input, buffer, SIZE);
+    bool sparse = copy_can_skip(input, output, job);
+    for (off_t position = 0, end = 0;;) {
+        if (sparse && position >= end) {
+            end = copy_skip_hole(input, output, position);
+            if (end <= 0) {
+                result = end < 0 ? -1 : 0;
+                break;
+            }
+            position = darwin_fd_seek(input, 0, SEEK_CUR);
+        }
+        ssize_t length = darwin_fd_read(input, buffer, sparse ? (size_t)MIN((off_t)SIZE, end - position) : SIZE);
         if (length == 0) {
             break;
         }
@@ -336,6 +364,7 @@ static int copy_bytes(int input, int output, const copy_end *from, const copy_en
             result = -1;
             break;
         }
+        position += length > 0 ? length : 0;
         if (length > 0 && job->record != nullptr) {
             job->record->copied += length;
         }
@@ -766,40 +795,159 @@ DARWIN_SHIM(fcopyfile)
 
 // MARK: - removefile
 
-static int remove_file(const char *path, removefile_flags_t flags) {
+// What the state of a removal cannot be given, as only the host's own removefile fills it in.
+typedef struct remove_record {
+    struct remove_record *next;
+    removefile_state_t state;
+    int error;
+    bool active;
+    bool cancelled;
+} remove_record;
+
+static remove_record *removals;
+
+static remove_record *removal_find_locked(removefile_state_t state) {
+    remove_record *record = removals;
+    while (record != nullptr && record->state != state) {
+        record = record->next;
+    }
+    return record;
+}
+
+static int shim_removefile_state_get(removefile_state_t state, uint32_t key, void *value) {
+    pthread_mutex_lock(&darwin_locks.removals);
+    const remove_record *record = removal_find_locked(state);
+    bool known = record != nullptr && value != nullptr;
+    if (known && key == REMOVEFILE_STATE_ERRNO) {
+        *(int *)value = record->error;
+    } else if (known && key == REMOVEFILE_STATE_FTSENT) {
+        *(void **)value = nullptr;
+    } else {
+        known = false;
+    }
+    pthread_mutex_unlock(&darwin_locks.removals);
+    return known ? 0 : removefile_state_get(state, key, value);
+}
+DARWIN_SHIM(removefile_state_get)
+
+static int shim_removefile_state_free(removefile_state_t state) {
+    pthread_mutex_lock(&darwin_locks.removals);
+    for (remove_record **link = &removals; *link != nullptr; link = &(*link)->next) {
+        if ((*link)->state == state) {
+            remove_record *removed = *link;
+            *link = removed->next;
+            free(removed);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&darwin_locks.removals);
+    return removefile_state_free(state);
+}
+DARWIN_SHIM(removefile_state_free)
+
+static int shim_removefile_cancel(removefile_state_t state) {
+    pthread_mutex_lock(&darwin_locks.removals);
+    remove_record *record = removal_find_locked(state);
+    bool active = record != nullptr && record->active;
+    if (active) {
+        record->cancelled = true;
+    }
+    pthread_mutex_unlock(&darwin_locks.removals);
+    return active ? 0 : removefile_cancel(state);
+}
+DARWIN_SHIM(removefile_cancel)
+
+typedef struct {
+    removefile_flags_t flags;
+    dev_t device;
+    // Without a state there is none.
+    remove_record *record;
+    removefile_callback_t confirm, failed, removed;
+    void *confirm_context, *failed_context, *removed_context;
+    int error;
+    bool stopped;
+} remove_job;
+
+static bool removal_stopped(remove_job *job) {
+    if (job->record != nullptr && !job->stopped) {
+        pthread_mutex_lock(&darwin_locks.removals);
+        job->stopped = job->record->cancelled;
+        pthread_mutex_unlock(&darwin_locks.removals);
+        job->error = job->stopped ? ECANCELED : job->error;
+    }
+    return job->stopped;
+}
+
+static void removal_failed(remove_job *job, const char *path, int error) {
+    if (job->record != nullptr) {
+        pthread_mutex_lock(&darwin_locks.removals);
+        job->record->error = error;
+        pthread_mutex_unlock(&darwin_locks.removals);
+    }
+    if (job->failed == nullptr) {
+        job->error = job->error ?: error;
+        return;
+    }
+    if (job->failed(job->record->state, path, job->failed_context) == REMOVEFILE_STOP) {
+        job->error = job->error ?: error;
+        job->stopped = true;
+    }
+}
+
+static void remove_entry(remove_job *job, const char *path, bool top) {
+    if (removal_stopped(job)) {
+        return;
+    }
     struct stat info;
     if (shim_lstat(path, &info) != 0) {
-        return -1;
+        removal_failed(job, path, errno);
+        return;
     }
-    if (!S_ISDIR(info.st_mode)) {
-        return shim_unlink(path);
+    bool directory = S_ISDIR(info.st_mode);
+    if (job->confirm != nullptr) {
+        int answer = job->confirm(job->record->state, path, job->confirm_context);
+        if (answer != REMOVEFILE_PROCEED) {
+            job->stopped |= answer == REMOVEFILE_STOP;
+            return;
+        }
     }
-    if ((flags & REMOVEFILE_RECURSIVE) != 0) {
+    if (top) {
+        job->device = info.st_dev;
+    }
+    if (directory && (job->flags & REMOVEFILE_RECURSIVE) != 0 &&
+        (info.st_dev == job->device || (job->flags & REMOVEFILE_CROSS_MOUNT) != 0)) {
         DIR *listing = shim_opendir(path);
         if (listing == nullptr) {
-            return -1;
+            removal_failed(job, path, errno);
+            return;
         }
-        int error = 0;
-        for (struct dirent *entry; (entry = shim_readdir(listing)) != nullptr;) {
+        for (struct dirent *entry; !job->stopped && (entry = shim_readdir(listing)) != nullptr;) {
             if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
                 continue;
             }
-            char child[DARWIN_PATH_MAX];
-            if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int)sizeof(child)) {
-                error = ENAMETOOLONG;
+            char *child;
+            size_t length = strlen(path);
+            if (asprintf(&child, "%s%s%s", path, length > 0 && path[length - 1] == '/' ? "" : "/", entry->d_name) < 0) {
+                removal_failed(job, path, ENOMEM);
                 break;
             }
-            if (remove_file(child, flags & ~(removefile_flags_t)REMOVEFILE_KEEP_PARENT) != 0 && error == 0) {
-                error = errno;
-            }
+            remove_entry(job, child, false);
+            free(child);
         }
         darwin_closedir(listing);
-        if (error != 0) {
-            errno = error;
-            return -1;
+        if (removal_stopped(job)) {
+            return;
         }
     }
-    return (flags & REMOVEFILE_KEEP_PARENT) != 0 ? 0 : shim_rmdir(path);
+    if (top && directory && (job->flags & REMOVEFILE_KEEP_PARENT) != 0) {
+        return;
+    }
+    if ((directory ? shim_rmdir(path) : shim_unlink(path)) != 0) {
+        removal_failed(job, path, errno);
+    } else if (job->removed != nullptr &&
+               job->removed(job->record->state, path, job->removed_context) == REMOVEFILE_STOP) {
+        job->stopped = true;
+    }
 }
 
 int shim_removefile(const char *path, removefile_state_t state, removefile_flags_t flags) {
@@ -808,10 +956,63 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
         return -1;
     }
     const darwin_volume_ops *ops = darwin_node_ops(&node);
-    if (!ops->host_files) {
-        return remove_file(path, flags);
+    if (ops->host_files && state == nullptr) {
+        char host[PATH_MAX];
+        return ops->host_path(&node, host) == 0 ? removefile(host, state, flags) : -1;
     }
-    char host[PATH_MAX];
-    return ops->host_path(&node, host) == 0 ? removefile(host, state, flags) : -1;
+    remove_job job = {.flags = flags};
+    if (state != nullptr) {
+        removefile_state_get(state, REMOVEFILE_STATE_CONFIRM_CALLBACK, &job.confirm);
+        removefile_state_get(state, REMOVEFILE_STATE_CONFIRM_CONTEXT, &job.confirm_context);
+        removefile_state_get(state, REMOVEFILE_STATE_ERROR_CALLBACK, &job.failed);
+        removefile_state_get(state, REMOVEFILE_STATE_ERROR_CONTEXT, &job.failed_context);
+        removefile_state_get(state, REMOVEFILE_STATE_STATUS_CALLBACK, &job.removed);
+        removefile_state_get(state, REMOVEFILE_STATE_STATUS_CONTEXT, &job.removed_context);
+        pthread_mutex_lock(&darwin_locks.removals);
+        job.record = removal_find_locked(state);
+        if (job.record == nullptr && (job.record = calloc(1, sizeof(*job.record))) != nullptr) {
+            job.record->state = state;
+            job.record->next = removals;
+            removals = job.record;
+        }
+        if (job.record != nullptr) {
+            job.record->error = 0;
+            job.record->cancelled = false;
+            job.record->active = true;
+        }
+        pthread_mutex_unlock(&darwin_locks.removals);
+        if (job.record == nullptr) {
+            return -1;
+        }
+    }
+    int saved = errno;
+    remove_entry(&job, path, true);
+    if (job.record != nullptr) {
+        pthread_mutex_lock(&darwin_locks.removals);
+        job.record->active = false;
+        pthread_mutex_unlock(&darwin_locks.removals);
+    }
+    errno = job.error == 0 ? saved : job.error;
+    return job.error == 0 ? 0 : -1;
 }
 DARWIN_SHIM(removefile)
+
+static int shim_removefileat(int dirfd, const char *path, removefile_state_t state, removefile_flags_t flags) {
+    if (dirfd == AT_FDCWD || path[0] == '/') {
+        return shim_removefile(path, state, flags);
+    }
+    DARWIN_NODE(directory);
+    if (!darwin_fd_find(dirfd, &directory, true)) {
+        return -1;
+    }
+    char *full;
+    if (asprintf(&full, "%s/%s", directory.guest, path) < 0) {
+        return -1;
+    }
+    int result = shim_removefile(full, state, flags);
+    int saved = errno;
+    free(full);
+    errno = saved;
+    return result;
+}
+DARWIN_SHIM(removefileat)

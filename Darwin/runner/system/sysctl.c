@@ -2,6 +2,7 @@
 #include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/sysctl.h"
 #include "shared/credentials.h"
 #include "shared/identity.h"
 
@@ -479,7 +480,20 @@ static int finish_override(const darwin_sysctl_request *request, size_t *old_siz
     return error == 0 ? 0 : shim_fail(error);
 }
 
-static int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_value, size_t new_size) {
+static int set_hostname(const char *name, size_t size) {
+    char *hostname = darwin_runtime.registry->hostname;
+    if (darwin_cred_current()->uid != 0) {
+        return EPERM;
+    }
+    if (size >= sizeof(darwin_runtime.registry->hostname)) {
+        return EINVAL;
+    }
+    memcpy(hostname, name, size);
+    hostname[size] = '\0';
+    return 0;
+}
+
+int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_value, size_t new_size) {
     if (length < 2 || length > CTL_MAXNAME) {
         return shim_fail(EINVAL);
     }
@@ -501,7 +515,9 @@ static int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, voi
         return finish_override(&request, old_size, string_out(&request, program));
     }
     if (override_value(name, length, &request, &error)) {
-        if (new_value != nullptr) {
+        if (new_value != nullptr && error == 0 && length == 2 && name[0] == CTL_KERN && name[1] == KERN_HOSTNAME) {
+            error = set_hostname(new_value, new_size);
+        } else if (new_value != nullptr) {
             return shim_fail(EPERM);
         }
         return finish_override(&request, old_size, error);

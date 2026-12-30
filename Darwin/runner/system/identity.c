@@ -1,11 +1,13 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/sysctl.h"
 #include "shared/identity.h"
 
 #include <errno.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/utsname.h>
 
 static int shim_uname(struct utsname *name) {
@@ -37,9 +39,7 @@ static int shim_gethostname(char *name, size_t size) {
 DARWIN_SHIM(gethostname)
 
 static int shim_sethostname(const char *name, int size) {
-    (void)name;
-    (void)size;
-    return shim_fail(EPERM);
+    return shim_sysctl((int[]){CTL_KERN, KERN_HOSTNAME}, 2, nullptr, nullptr, (void *)name, (size_t)size);
 }
 DARWIN_SHIM(sethostname)
 

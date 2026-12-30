@@ -7,7 +7,7 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/sagernet/sing v0.9.7-0.20261221041315-4600cb2a55be
 	github.com/sagernet/sing-tun v0.9.7-0.20261224151349-44768507daec
-	github.com/swipt-automation/libcoredevice v0.0.0-20261230124236-903041f24d42
+	github.com/swipt-automation/libcoredevice v0.0.0-20261230145744-efdd0b609300
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0

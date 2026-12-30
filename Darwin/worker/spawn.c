@@ -7,9 +7,11 @@
 #include "worker/process.h"
 #include "worker/program.h"
 #include "worker/terminal.h"
+#include "worker/threads.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread/spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -24,11 +26,12 @@ typedef struct {
     pid_t group;
     sigset_t defaults;
     sigset_t mask;
+    qos_class_t qos_clamp;
 } spawn_options;
 
 static int read_options(const posix_spawnattr_t *attributes, spawn_options *options) {
     const guest_thread *thread = thread_self();
-    *options = (spawn_options){.mask = thread ? thread->mask : 0};
+    *options = (spawn_options){.mask = thread ? thread->mask : 0, .qos_clamp = threads_qos_clamp()};
     if (!attributes) {
         return 0;
     }
@@ -42,6 +45,10 @@ static int read_options(const posix_spawnattr_t *attributes, spawn_options *opti
     if (!error && (options->flags & POSIX_SPAWN_SETSIGMASK)) {
         error = posix_spawnattr_getsigmask(attributes, &options->mask);
     }
+    qos_class_t clamp;
+    if (!error && !(error = posix_spawnattr_get_qos_class_np(attributes, &clamp)) && clamp != QOS_CLASS_UNSPECIFIED) {
+        options->qos_clamp = clamp;
+    }
     return error;
 }
 
@@ -52,6 +59,7 @@ static bool passes(const darwin_spawn_file *file, short flags) {
 static int send_program(const darwin_slot *slot, const darwin_spawn_files *files, const spawn_options *options,
                         payload_ports *ports, launch_program *launch, pid_t *process) {
     payload_state(&launch->state, slot, options->mask);
+    launch->state.qos_clamp = options->qos_clamp;
     launch->ignored = signals_ignored() & ~options->defaults;
     launch->set_group = (options->flags & POSIX_SPAWN_SETPGROUP) != 0;
     launch->group = options->group;
@@ -201,7 +209,7 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
     if (error) {
         return error;
     }
-    if (worker_tainted || !threads_all_exited() || program_has_guarded_files() ||
+    if (worker_tainted || options.qos_clamp != threads_qos_clamp() || !threads_all_exited() || program_has_guarded_files() ||
         darwin_client_prefers_jit(worker_process.broker, jit)) {
         worker_taint();
         sigset_t mask;
@@ -214,6 +222,7 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
             .pending = signals_pending(),
         };
         payload_state(&launch.state, darwin_self, options.mask);
+        launch.state.qos_clamp = options.qos_clamp;
         launch_fd *fds = malloc(files->file_count * sizeof(*fds));
         payload_ports ports = {};
         error = darwin_vfd_export_spawn(files, options.flags, &launch.state.transfer);
@@ -254,5 +263,8 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
         }
     }
     guest_sigmask(SIG_SETMASK, &options.mask, nullptr);
+    if (options.flags & POSIX_SPAWN_START_SUSPENDED) {
+        guest_kill(guest_getpid(), SIGSTOP);
+    }
     return worker_exec(jit);
 }

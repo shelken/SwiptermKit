@@ -5,6 +5,7 @@
 #include "shared/jit_traits.h"
 
 #include <signal.h>
+#include <sys/qos.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 
@@ -24,6 +25,7 @@ typedef struct {
     uint32_t fd_count;
     sigset_t mask;
     mode_t umask;
+    qos_class_t qos_clamp;
     // Whether the resource limits are not those of a new worker.
     bool has_limits;
     bool has_virtual_cwd;

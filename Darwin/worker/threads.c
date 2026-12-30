@@ -513,6 +513,34 @@ void thread_returned(void *value) {
     pthread_exit(value);
 }
 
+static qos_class_t qos_clamp;
+
+qos_class_t threads_qos_clamp(void) {
+    return qos_clamp;
+}
+
+void threads_set_qos_clamp(qos_class_t clamp) {
+    if (clamp == qos_clamp) {
+        return;
+    }
+    worker_taint();
+    qos_clamp = clamp;
+    pthread_set_qos_class_self_np(clamp, 0);
+    if (clamp == QOS_CLASS_BACKGROUND) {
+        setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+    }
+}
+
+static bool exceeds_clamp(qos_class_t class) {
+    return qos_clamp != QOS_CLASS_UNSPECIFIED && (class == QOS_CLASS_UNSPECIFIED || class > qos_clamp);
+}
+
+static int shim_pthread_set_qos_class_self_np(qos_class_t class, int priority) {
+    return class != QOS_CLASS_UNSPECIFIED && exceeds_clamp(class) ? pthread_set_qos_class_self_np(qos_clamp, 0)
+                                                                  : pthread_set_qos_class_self_np(class, priority);
+}
+WORKER_SHIM(pthread_set_qos_class_self_np)
+
 int guest_thread_create(pthread_t *out, const pthread_attr_t *attributes, void *(*entry)(void *), void *argument) {
     reclaim_stacks();
     pthread_attr_t options;
@@ -538,6 +566,11 @@ int guest_thread_create(pthread_t *out, const pthread_attr_t *attributes, void *
             pthread_attr_setschedpolicy(&options, policy);
             pthread_attr_setschedparam(&options, &parameters);
         }
+    }
+    qos_class_t requested;
+    int relative;
+    if (pthread_attr_get_qos_class_np(&options, &requested, &relative) == 0 && exceeds_clamp(requested)) {
+        pthread_attr_set_qos_class_np(&options, qos_clamp, 0);
     }
     size_t record = (sizeof(guest_thread) + 63) & ~(size_t)63;
     guest_thread description = {.entry = entry, .argument = argument};

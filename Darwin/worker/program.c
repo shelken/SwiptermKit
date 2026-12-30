@@ -421,6 +421,7 @@ void payload_state(launch_state *state, const darwin_slot *slot, sigset_t mask) 
         .slot = (uint32_t)darwin_slot_index(&darwin_runtime, slot),
         .mask = mask,
         .umask = umask(0),
+        .qos_clamp = threads_qos_clamp(),
         .has_limits = limits_dirty,
     };
     strlcpy(state->name, slot->name, sizeof(state->name));
@@ -432,6 +433,7 @@ void payload_state(launch_state *state, const darwin_slot *slot, sigset_t mask) 
 
 void payload_apply_state(const launch_state *state) {
     umask(state->umask);
+    threads_set_qos_clamp(state->qos_clamp);
     if (!state->has_limits) {
         return;
     }

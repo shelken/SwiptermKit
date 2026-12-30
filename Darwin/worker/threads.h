@@ -98,6 +98,9 @@ pthread_t thread_native(pthread_t thread);
 void threads_suspend(bool suspend);
 bool threads_all_exited(void);
 [[noreturn]] void thread_returned(void *value);
+// The highest class that the threads of the program run at, or QOS_CLASS_UNSPECIFIED.
+qos_class_t threads_qos_clamp(void);
+void threads_set_qos_clamp(qos_class_t clamp);
 
 int guest_thread_create(pthread_t *out, const pthread_attr_t *attributes, void *(*entry)(void *), void *argument);
 int guest_key_create(pthread_key_t *key, void (*destructor)(void *));

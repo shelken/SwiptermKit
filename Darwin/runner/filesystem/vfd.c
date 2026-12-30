@@ -1192,26 +1192,46 @@ ssize_t darwin_vfd_readv(int fd, const struct iovec *vectors, int count) {
     return total;
 }
 
+// Collects the vectors, as others must not see or write to the file in between. Returns -1 for invalid ones.
+static ssize_t vectors_collect(const struct iovec *vectors, int count, void **buffer) {
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (__builtin_add_overflow(total, vectors[i].iov_len, &total) || total > SSIZE_MAX) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    *buffer = malloc(total);
+    if (*buffer == nullptr) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (size_t i = 0, offset = 0; i < (size_t)count; offset += vectors[i++].iov_len) {
+        if (vectors[i].iov_len != 0) {
+            memcpy((uint8_t *)*buffer + offset, vectors[i].iov_base, vectors[i].iov_len);
+        }
+    }
+    return (ssize_t)total;
+}
+
 ssize_t darwin_vfd_writev(int fd, const struct iovec *vectors, int count) {
-    if (count < 0 || count > IOV_MAX) {
+    if (count <= 0 || count > IOV_MAX) {
         errno = EINVAL;
         return -1;
     }
-    ssize_t total = 0;
-    for (int i = 0; i < count; ++i) {
-        if (vectors[i].iov_len == 0) {
-            continue;
-        }
-        ssize_t n = darwin_vfd_write(fd, vectors[i].iov_base, vectors[i].iov_len);
-        if (n < 0) {
-            return total > 0 ? total : -1;
-        }
-        total += n;
-        if ((size_t)n < vectors[i].iov_len) {
-            break;
-        }
+    if (count == 1) {
+        return darwin_vfd_write(fd, vectors->iov_base, vectors->iov_len);
     }
-    return total;
+    void *buffer;
+    ssize_t total = vectors_collect(vectors, count, &buffer);
+    if (total < 0) {
+        return -1;
+    }
+    ssize_t result = darwin_vfd_write(fd, buffer, (size_t)total);
+    int saved = errno;
+    free(buffer);
+    errno = saved;
+    return result;
 }
 
 ssize_t darwin_vfd_preadv(int fd, const struct iovec *vectors, int count, off_t offset) {
@@ -1237,25 +1257,23 @@ ssize_t darwin_vfd_preadv(int fd, const struct iovec *vectors, int count, off_t 
 }
 
 ssize_t darwin_vfd_pwritev(int fd, const struct iovec *vectors, int count, off_t offset) {
-    if (count < 0 || count > IOV_MAX || offset < 0) {
+    if (count <= 0 || count > IOV_MAX || offset < 0) {
         errno = EINVAL;
         return -1;
     }
-    ssize_t total = 0;
-    for (int i = 0; i < count; ++i) {
-        if (vectors[i].iov_len == 0) {
-            continue;
-        }
-        ssize_t n = darwin_vfd_pwrite(fd, vectors[i].iov_base, vectors[i].iov_len, offset + total);
-        if (n < 0) {
-            return total > 0 ? total : -1;
-        }
-        total += n;
-        if ((size_t)n < vectors[i].iov_len) {
-            break;
-        }
+    if (count == 1) {
+        return darwin_vfd_pwrite(fd, vectors->iov_base, vectors->iov_len, offset);
     }
-    return total;
+    void *buffer;
+    ssize_t total = vectors_collect(vectors, count, &buffer);
+    if (total < 0) {
+        return -1;
+    }
+    ssize_t result = darwin_vfd_pwrite(fd, buffer, (size_t)total, offset);
+    int saved = errno;
+    free(buffer);
+    errno = saved;
+    return result;
 }
 
 off_t darwin_vfd_lseek(int fd, off_t offset, int whence) {

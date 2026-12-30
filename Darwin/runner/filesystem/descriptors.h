@@ -20,6 +20,7 @@ int darwin_fd_enter(void);
 void darwin_fd_limit_updated(const struct rlimit *limit);
 bool darwin_fd_public(int fd);
 int darwin_fd_lift(int fd);
+int darwin_fd_received(int fd);
 int darwin_fd_created_from(int fd, int source, bool allow_lift);
 // Copies the descriptor to a number that the program does not see.
 int darwin_fd_reserve(int fd);

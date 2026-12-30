@@ -268,16 +268,34 @@ int darwin_fd_lift(int fd) {
     return fd;
 }
 
-int darwin_fd_created(int fd) {
+static int prepare_fd(int fd) {
     fd = darwin_fd_lift(fd);
     if (fd < 0) {
         return -1;
     }
     darwin_vfd_replaced(fd);
     udp_replace(fd, -1);
+    return fd;
+}
+
+int darwin_fd_created(int fd) {
+    fd = prepare_fd(fd);
 #ifdef DARWIN_WORKER
-    terminal_mark_non_terminal(fd);
-    stdio_reopened(fd);
+    if (fd >= 0) {
+        terminal_mark_non_terminal(fd);
+        stdio_reopened(fd);
+    }
+#endif
+    return fd;
+}
+
+int darwin_fd_received(int fd) {
+    fd = prepare_fd(fd);
+#ifdef DARWIN_WORKER
+    if (fd >= 0) {
+        terminal_forget(fd);
+        stdio_reopened(fd);
+    }
 #endif
     return fd;
 }

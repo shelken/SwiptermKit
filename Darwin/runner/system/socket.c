@@ -456,7 +456,7 @@ static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
                 int *fds = (int *)CMSG_DATA(c);
                 for (size_t i = 0; i < n; ++i) {
                     int received = darwin_vfd_receive(fds[i]);
-                    fds[i] = received == -ENOENT ? darwin_fd_created(fds[i]) : received;
+                    fds[i] = received == -ENOENT ? darwin_fd_received(fds[i]) : received;
                 }
             }
         }

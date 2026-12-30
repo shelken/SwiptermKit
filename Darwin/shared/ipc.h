@@ -14,6 +14,7 @@ typedef enum : uint32_t {
     IPC_UNMOUNT,
     IPC_LISTENERS,
     IPC_HANDOFF_CLAIM,
+    IPC_CRASH,
 } ipc_kind;
 
 typedef struct {

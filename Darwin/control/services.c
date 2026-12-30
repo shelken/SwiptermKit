@@ -1,4 +1,5 @@
 #include "control/backend.h"
+#include "control/crash.h"
 #include "control/launchd.h"
 #include "control/mount.h"
 #include "shared/log.h"
@@ -72,6 +73,11 @@ static bool client_receive(client *peer, ipc_packet *packet) {
     }
     if (kind == IPC_LISTENERS) {
         return darwin_listeners_receive(peer, packet);
+    }
+    if (kind == IPC_CRASH) {
+        darwin_crash_received(peer->server->container, peer->pid, packet);
+        ipc_send(peer->fd, &(ipc_packet){.header = {.kind = kind}});
+        return false;
     }
     if (kind != IPC_MOUNT && kind != IPC_UNMOUNT) {
         return false;

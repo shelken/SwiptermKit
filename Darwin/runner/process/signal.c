@@ -23,18 +23,23 @@ static struct sigaction action_of(int sig) {
 static _Atomic(struct sigaction) handlers[NSIG];
 static bool instructions_missing;
 
-static bool intercept(int sig) {
+static bool handles(int sig) {
     return sig == SIGSEGV || sig == SIGBUS || (sig == SIGILL && instructions_missing);
+}
+
+// The others only for the reports of crashes.
+static bool intercept(int sig) {
+    return handles(sig) || sig == SIGILL || sig == SIGTRAP || sig == SIGABRT || sig == SIGFPE || sig == SIGSYS;
 }
 
 static void fault_handler(int sig, siginfo_t *info, void *context) {
     ucontext_t *uc = context;
     _STRUCT_ARM_THREAD_STATE64 *state = &uc->uc_mcontext->__ss;
     if (sig == SIGILL) {
-        if (darwin_instruction_emulate(uc)) {
+        if (instructions_missing && darwin_instruction_emulate(uc)) {
             return;
         }
-    } else {
+    } else if (handles(sig)) {
         if (darwin_jit_fault(uc)) {
             return;
         }
@@ -46,11 +51,12 @@ static void fault_handler(int sig, siginfo_t *info, void *context) {
         return;
     }
     if (action.sa_handler == SIG_DFL) {
+        darwin_crash_report(sig, info, uc);
         sigaction(sig, &action, nullptr);
         raise(sig);
         return;
     }
-    if ((action.sa_flags & SA_RESETHAND) && sig != SIGILL) {
+    if ((action.sa_flags & SA_RESETHAND) && sig != SIGILL && sig != SIGTRAP) {
         struct sigaction expected = action;
         struct sigaction reset = {.sa_handler = SIG_DFL};
         atomic_compare_exchange_strong(&handlers[sig], &expected, reset);
@@ -71,7 +77,9 @@ static int shim_sigaction(int sig, const struct sigaction *action, struct sigact
         struct sigaction wrapper = {.sa_sigaction = fault_handler,
                                     .sa_mask = action->sa_mask,
                                     .sa_flags = (action->sa_flags | SA_SIGINFO) & ~SA_RESETHAND};
-        if (sigaction(sig, &wrapper, nullptr) != 0) {
+        // execve(2) keeps that a signal is ignored.
+        bool ignored = !handles(sig) && action->sa_handler == SIG_IGN;
+        if (sigaction(sig, ignored ? action : &wrapper, nullptr) != 0) {
             return -1;
         }
         previous = atomic_exchange(&handlers[sig], *action);
@@ -91,7 +99,7 @@ static struct sigaction action_of(int sig) {
 
 int darwin_signal_init(void) {
     instructions_missing = darwin_instructions_missing();
-    const int faults[] = {SIGBUS, SIGSEGV, SIGILL};
+    const int faults[] = {SIGBUS, SIGSEGV, SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGSYS};
     for (size_t i = 0; i < sizeof(faults) / sizeof(*faults); i++) {
         int sig = faults[i];
         if (intercept(sig)) {

@@ -796,6 +796,7 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
     }
     if (action.sa_handler == SIG_DFL) {
         if (default_of(number) == ACTION_TERMINATE) {
+            report_crash(number, info, interrupted);
             worker_terminate(number);
         }
         if (default_of(number) == ACTION_STOP) {

@@ -1,3 +1,4 @@
+#include "runner/process/process.h"
 #include "runner/services/jobs.h"
 #include "runner/shim.h"
 
@@ -51,3 +52,7 @@ static int shim_swipterm_crash_reporting(bool enabled) {
     return result;
 }
 DARWIN_SHIM(swipterm_crash_reporting)
+
+bool darwin_crash_reporting(void) {
+    return !reporter;
+}

@@ -9,6 +9,8 @@ extern char darwin_host_temporary[];
 void darwin_host_temporary_init(void);
 
 char **darwin_environment_find(const char *name, size_t length);
-// Returns the variables of the program after undoing the changes of host libraries. Has to follow every change that the
-// program makes.
-char **darwin_environment(void);
+// Undoes what host libraries changed in the variables of the program. Has to follow every change that the program
+// makes.
+void darwin_environment(void);
+// The variables of the program in one allocation.
+char **darwin_environment_copy(void);

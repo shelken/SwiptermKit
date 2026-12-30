@@ -3,8 +3,8 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/process/process.h"
 #include "runner/shim.h"
+#include "runner/system/environment.h"
 
-#include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -49,7 +49,9 @@ static int shim_system(const char *command) {
     posix_spawnattr_setsigmask(&attributes, &previous);
     char *argv[] = {"sh", "-c", (char *)command, nullptr};
     pid_t pid;
-    int error = shim_posix_spawn(&pid, "/bin/sh", nullptr, &attributes, argv, *_NSGetEnviron());
+    char **variables = darwin_environment_copy();
+    int error = variables ? shim_posix_spawn(&pid, "/bin/sh", nullptr, &attributes, argv, variables) : ENOMEM;
+    free(variables);
     posix_spawnattr_destroy(&attributes);
     int status = error ? 127 << 8 : shell_wait(pid);
     sigaction(SIGINT, &interrupt, nullptr);
@@ -87,7 +89,9 @@ static int shell_pipe(char *const argv[], bool reading, bool duplex, bool quiet,
         error = shim_posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     }
     if (!error) {
-        error = shim_posix_spawn(pid, "/bin/sh", &actions, nullptr, argv, *_NSGetEnviron());
+        char **variables = darwin_environment_copy();
+        error = variables ? shim_posix_spawn(pid, "/bin/sh", &actions, nullptr, argv, variables) : ENOMEM;
+        free(variables);
     }
     if (actions) {
         shim_posix_spawn_file_actions_destroy(&actions);

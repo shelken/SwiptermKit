@@ -46,8 +46,6 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
         darwin_usage_count(darwin_runtime.registry, getpid());
 #endif
     }
-    // The variables of the request can be those of this program.
-    darwin_environment();
     darwin_program program = request->program;
 #ifndef DARWIN_WORKER
     int error;
@@ -153,6 +151,13 @@ static int spawn_process(pid_t *pid, const char *file, const posix_spawn_file_ac
             return error;
         }
     }
+    char **variables = nullptr;
+    if (envp == *_NSGetEnviron()) {
+        envp = variables = darwin_environment_copy();
+        if (!variables) {
+            return ENOMEM;
+        }
+    }
     darwin_spawn_files files;
     int error = darwin_spawn_files_open(actions, &files);
     if (!error) {
@@ -172,6 +177,7 @@ static int spawn_process(pid_t *pid, const char *file, const posix_spawn_file_ac
         free(request.arguments);
     }
     darwin_spawn_files_close(&files);
+    free(variables);
     return error;
 }
 
@@ -208,23 +214,36 @@ static int exec_process(const char *file, char *const argv[], char *const envp[]
     return -1;
 }
 
+static int exec_inheriting(const char *file, char *const argv[], const char *path) {
+    char **variables = darwin_environment_copy();
+    if (!variables) {
+        errno = ENOMEM;
+        return -1;
+    }
+    exec_process(file, argv, variables, path);
+    int error = errno;
+    free(variables);
+    errno = error;
+    return -1;
+}
+
 static int shim_execve(const char *file, char *const argv[], char *const envp[]) {
-    return exec_process(file, argv, envp, nullptr);
+    return envp == *_NSGetEnviron() ? exec_inheriting(file, argv, nullptr) : exec_process(file, argv, envp, nullptr);
 }
 DARWIN_SHIM(execve)
 
 static int shim_execv(const char *file, char *const argv[]) {
-    return exec_process(file, argv, *_NSGetEnviron(), nullptr);
+    return exec_inheriting(file, argv, nullptr);
 }
 DARWIN_SHIM(execv)
 
 static int shim_execvp(const char *file, char *const argv[]) {
-    return exec_process(file, argv, *_NSGetEnviron(), search_path());
+    return exec_inheriting(file, argv, search_path());
 }
 DARWIN_SHIM(execvp)
 
 static int shim_execvP(const char *file, const char *path, char *const argv[]) {
-    return exec_process(file, argv, *_NSGetEnviron(), path);
+    return exec_inheriting(file, argv, path);
 }
 DARWIN_SHIM(execvP)
 
@@ -244,7 +263,11 @@ static int exec_list(const char *file, const char *first, va_list args, bool env
     for (size_t i = 1; i <= count; i++) {
         argv[i] = va_arg(args, char *);
     }
-    exec_process(file, argv, environment ? va_arg(args, char **) : *_NSGetEnviron(), path);
+    if (environment) {
+        shim_execve(file, argv, va_arg(args, char **));
+    } else {
+        exec_inheriting(file, argv, path);
+    }
     int error = errno;
     free(argv);
     errno = error;

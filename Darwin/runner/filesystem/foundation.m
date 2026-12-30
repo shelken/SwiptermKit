@@ -11,6 +11,7 @@
 #include "shared/directory.h"
 
 #import <Foundation/Foundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <copyfile.h>
@@ -59,6 +60,7 @@ static struct {
     Class NSDate;
     Class NSError;
     Class NSFileHandle;
+    Class NSPropertyListSerialization;
     Class NSDirectoryEnumerator;
     Class SwiptermDirectoryEnumerator;
     ptrdiff_t enum_state_offset;
@@ -146,8 +148,12 @@ static struct {
     __unsafe_unretained NSString *NSURLVolumeSupportsSymbolicLinksKey;
     __unsafe_unretained NSString *NSURLVolumeSupportsCaseSensitiveNamesKey;
     __unsafe_unretained NSString *NSURLVolumeSupportsCasePreservedNamesKey;
+    __unsafe_unretained NSString *NSURLVolumeSupportsExtendedSecurityKey;
+    __unsafe_unretained NSString *NSURLVolumeSupportsAccessPermissionsKey;
     __unsafe_unretained NSString *NSURLFileProtectionKey;
     __unsafe_unretained NSString *NSURLFileProtectionNone;
+    __unsafe_unretained NSString *NSURLTypeIdentifierKey;
+    __unsafe_unretained NSString *NSURLContentTypeKey;
 } fc;
 
 static NSString *load_constant(const char *name) {
@@ -309,20 +315,172 @@ static const char *base_name(const char *path, char scratch[DARWIN_PATH_MAX]) {
     return slash != nullptr ? slash + 1 : scratch;
 }
 
-static bool is_package_name(const char *name) {
-    const char *dot = strrchr(name, '.');
-    if (dot == nullptr) {
-        return false;
+static const struct {
+    const char *extension;
+    const char *uti;
+} known_package_types[] = {
+    {"app", "com.apple.application-bundle"},
+    {"appex", "com.apple.application-and-system-extension"},
+    {"bundle", "com.apple.generic-bundle"},
+    {"dsym", "com.apple.xcode.dsym"},
+    {"framework", "com.apple.framework"},
+    {"kext", "com.apple.kernel-extension"},
+    {"pkg", "com.apple.installer-package"},
+    {"playground", "com.apple.dt.playground"},
+    {"plugin", "com.apple.plugin"},
+    {"rtfd", "com.apple.rtfd"},
+    {"xcassets", "com.apple.xcode.asset-catalog"},
+    {"xcodeproj", "com.apple.xcode.project"},
+    {"xcworkspace", "com.apple.dt.document.workspace"},
+    {"xpc", "com.apple.xpc-service"},
+};
+
+static const struct {
+    const char *extension;
+    const char *uti;
+} known_file_types[] = {
+    {"dmg", "com.apple.disk-image-udif"},
+    {"ipa", "com.apple.itunes.ipa"},
+    {"ipsw", "com.apple.itunes.ipsw"},
+    {"mobileprovision", "com.apple.mobileprovision"},
+    {"provisionprofile", "com.apple.provisionprofile"},
+};
+
+static bool is_known_macos_uti(const char *uti) {
+    for (size_t i = 0; i < sizeof(known_file_types) / sizeof(*known_file_types); ++i) {
+        if (strcmp(uti, known_file_types[i].uti) == 0) {
+            return true;
+        }
     }
-    static const char *const extensions[] = {".app",       ".appex",       ".bundle", ".framework", ".kext",
-                                             ".pkg",       ".playground",  ".plugin", ".rtfd",      ".xcassets",
-                                             ".xcodeproj", ".xcworkspace", ".xpc"};
-    for (size_t i = 0; i < sizeof(extensions) / sizeof(*extensions); ++i) {
-        if (strcasecmp(dot, extensions[i]) == 0) {
+    for (size_t i = 0; i < sizeof(known_package_types) / sizeof(*known_package_types); ++i) {
+        if (strcmp(uti, known_package_types[i].uti) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static void install_uttype(void);
+
+static Class uttype_class(void) {
+    Class cls = objc_lookUpClass("UTType");
+    if (cls == Nil) {
+        dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers", RTLD_LAZY);
+        cls = objc_lookUpClass("UTType");
+    }
+    if (cls != Nil) {
+        install_uttype();
+    }
+    return cls;
+}
+
+static NSString *package_type_for_name(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (dot == nullptr || dot == name || dot[1] == '\0') {
+        return nil;
+    }
+    const char *ext = dot + 1;
+    NSString *ext_str = ns_string(ext);
+    if (ext_str != nil) {
+        NSDictionary *registered = objc_getAssociatedObject(fc.NSURL, sel_registerName("swiptermRegisteredPackageTypes"));
+        NSString *custom = registered[ext_str.lowercaseString];
+        if (custom != nil) {
+            return custom;
+        }
+    }
+    for (size_t i = 0; i < sizeof(known_package_types) / sizeof(*known_package_types); ++i) {
+        if (strcasecmp(ext, known_package_types[i].extension) == 0) {
+            return ns_string(known_package_types[i].uti);
+        }
+    }
+    Class ut = uttype_class();
+    if (ut != Nil && ext_str != nil) {
+        UTType *pkg = [ut typeWithIdentifier:ns_string("com.apple.package")];
+        if (pkg != nil) {
+            UTType *type = [ut typeWithFilenameExtension:ext_str conformingToType:pkg];
+            if (type != nil && !type.isDynamic) {
+                return type.identifier;
+            }
+        }
+    }
+    return nil;
+}
+
+static bool is_package_name(const char *name) {
+    return package_type_for_name(name) != nil;
+}
+
+static bool is_volume_root(const char *guest, const struct stat *lst) {
+    if (strcmp(guest, "/") == 0) {
+        return true;
+    }
+    char parent[DARWIN_PATH_MAX];
+    struct stat pst;
+    return parent_path(guest, parent) && shim_lstat(parent, &pst) == 0 && pst.st_dev != lst->st_dev;
+}
+
+static NSString *type_identifier_for_node(const char *guest, const struct stat *lst) {
+    char scratch[DARWIN_PATH_MAX];
+    if (S_ISLNK(lst->st_mode)) {
+        return ns_string("public.symlink");
+    }
+    if (S_ISDIR(lst->st_mode)) {
+        if (is_volume_root(guest, lst)) {
+            return ns_string("public.volume");
+        }
+        NSString *pkg = package_type_for_name(base_name(guest, scratch));
+        return pkg != nil ? pkg : ns_string("public.folder");
+    }
+    if (S_ISREG(lst->st_mode)) {
+        const char *name = base_name(guest, scratch);
+        const char *dot = strrchr(name, '.');
+        if (dot != nullptr && dot != name && dot[1] != '\0') {
+            const char *ext = dot + 1;
+            for (size_t i = 0; i < sizeof(known_file_types) / sizeof(*known_file_types); ++i) {
+                if (strcasecmp(ext, known_file_types[i].extension) == 0) {
+                    return ns_string(known_file_types[i].uti);
+                }
+            }
+            Class ut = uttype_class();
+            NSString *ext_str = ns_string(ext);
+            if (ut != Nil && ext_str != nil) {
+                UTType *type = [ut typeWithFilenameExtension:ext_str];
+                if (type != nil) {
+                    return type.identifier;
+                }
+            }
+        }
+        return ns_string("public.data");
+    }
+    return ns_string("public.item");
+}
+
+static UTType *content_type_for_node(const char *guest, const struct stat *lst) {
+    Class ut = uttype_class();
+    NSString *uti = type_identifier_for_node(guest, lst);
+    if (ut == Nil || uti == nil) {
+        return nil;
+    }
+    UTType *type = [ut typeWithIdentifier:uti];
+    if (type != nil) {
+        return type;
+    }
+    if (S_ISREG(lst->st_mode)) {
+        char scratch[DARWIN_PATH_MAX];
+        const char *name = base_name(guest, scratch);
+        const char *dot = strrchr(name, '.');
+        if (dot != nullptr && dot != name && dot[1] != '\0') {
+            type = [ut typeWithFilenameExtension:ns_string(dot + 1)];
+            if (type != nil) {
+                return type;
+            }
+        }
+        return [ut typeWithIdentifier:ns_string("public.data")];
+    }
+    if (S_ISDIR(lst->st_mode)) {
+        return [ut typeWithIdentifier:ns_string("public.folder")];
+    }
+    return [ut typeWithIdentifier:ns_string("public.item")];
 }
 
 static bool key_equals(NSString *a, NSString *b) {
@@ -2488,13 +2646,7 @@ static id resource_value_for_key(const char *guest, const struct stat *lst, NSSt
         return [fc.NSNumber numberWithBool:S_ISLNK(lst->st_mode) ? YES : NO];
     }
     if (key_equals(key, fc.NSURLIsVolumeKey)) {
-        if (strcmp(guest, "/") == 0) {
-            return [fc.NSNumber numberWithBool:YES];
-        }
-        char parent[DARWIN_PATH_MAX];
-        struct stat pst;
-        bool is_vol = parent_path(guest, parent) && shim_lstat(parent, &pst) == 0 && pst.st_dev != lst->st_dev;
-        return [fc.NSNumber numberWithBool:is_vol ? YES : NO];
+        return [fc.NSNumber numberWithBool:is_volume_root(guest, lst) ? YES : NO];
     }
     if (key_equals(key, fc.NSURLIsPackageKey)) {
         bool pkg = S_ISDIR(lst->st_mode) && is_package_name(base_name(guest, scratch));
@@ -2602,6 +2754,12 @@ static id resource_value_for_key(const char *guest, const struct stat *lst, NSSt
     if (key_equals(key, fc.NSURLFileProtectionKey)) {
         return fc.NSURLFileProtectionNone;
     }
+    if (key_equals(key, fc.NSURLTypeIdentifierKey)) {
+        return type_identifier_for_node(guest, lst);
+    }
+    if (key_equals(key, fc.NSURLContentTypeKey)) {
+        return content_type_for_node(guest, lst);
+    }
     struct statfs fs;
     if (shim_statfs(guest, &fs) == 0) {
         if (key_equals(key, fc.NSURLVolumeURLKey)) {
@@ -2630,7 +2788,9 @@ static id resource_value_for_key(const char *guest, const struct stat *lst, NSSt
         if (key_equals(key, fc.NSURLVolumeSupportsHardLinksKey) ||
             key_equals(key, fc.NSURLVolumeSupportsSymbolicLinksKey) ||
             key_equals(key, fc.NSURLVolumeSupportsCaseSensitiveNamesKey) ||
-            key_equals(key, fc.NSURLVolumeSupportsCasePreservedNamesKey)) {
+            key_equals(key, fc.NSURLVolumeSupportsCasePreservedNamesKey) ||
+            key_equals(key, fc.NSURLVolumeSupportsExtendedSecurityKey) ||
+            key_equals(key, fc.NSURLVolumeSupportsAccessPermissionsKey)) {
             return [fc.NSNumber numberWithBool:YES];
         }
     }
@@ -2723,7 +2883,22 @@ static BOOL url_reachable(NSURL *self, SEL _cmd, NSError *__autoreleasing *error
     char buf[PATH_MAX];
     const char *guest = alias_from_url(self, buf);
     if (guest == nullptr) {
-        return ((BOOL (*)(id, SEL, NSError *__autoreleasing *))orig_url_reachable)(self, _cmd, error);
+        NSError *orig_err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))orig_url_reachable)(self, _cmd,
+                                                                                      error != nullptr ? &orig_err
+                                                                                                       : nullptr);
+        if (ok) {
+            return YES;
+        }
+        struct stat lst;
+        if (vfs_ready() && self.isFileURL && [self getFileSystemRepresentation:buf maxLength:sizeof(buf)] &&
+            buf[0] == '/' && shim_lstat(buf, &lst) == 0) {
+            return YES;
+        }
+        if (error != nullptr) {
+            *error = orig_err;
+        }
+        return NO;
     }
     struct stat lst;
     if (shim_lstat(guest, &lst) != 0) {
@@ -2733,6 +2908,74 @@ static BOOL url_reachable(NSURL *self, SEL _cmd, NSError *__autoreleasing *error
     return YES;
 }
 
+static id remap_host_type_value(NSURL *url, NSString *key, id value) {
+    if (!vfs_ready() || url == nil || !url.isFileURL || value == nil) {
+        return value;
+    }
+    bool want_uti = key_equals(key, fc.NSURLTypeIdentifierKey);
+    bool want_content = !want_uti && key_equals(key, fc.NSURLContentTypeKey);
+    if (!want_uti && !want_content) {
+        return value;
+    }
+    char buf[PATH_MAX];
+    if (![url getFileSystemRepresentation:buf maxLength:sizeof(buf)] || buf[0] != '/') {
+        return value;
+    }
+    struct stat lst;
+    if ((lstat)(buf, &lst) != 0) {
+        return value;
+    }
+    if (S_ISREG(lst.st_mode)) {
+        bool is_dynamic = want_uti ? ([value isKindOfClass:fc.NSString] &&
+                                      strncmp([(NSString *)value UTF8String] ?: "", "dyn.", 4) == 0)
+                                   : ([value respondsToSelector:@selector(isDynamic)] && [(UTType *)value isDynamic]);
+        if (!is_dynamic) {
+            return value;
+        }
+        char scratch[DARWIN_PATH_MAX];
+        const char *name = base_name(buf, scratch);
+        const char *dot = strrchr(name, '.');
+        if (dot == nullptr || dot == name || dot[1] == '\0') {
+            return value;
+        }
+        const char *ext = dot + 1;
+        for (size_t i = 0; i < sizeof(known_file_types) / sizeof(*known_file_types); ++i) {
+            if (strcasecmp(ext, known_file_types[i].extension) == 0) {
+                NSString *uti = ns_string(known_file_types[i].uti);
+                if (want_uti) {
+                    return uti;
+                }
+                Class ut = uttype_class();
+                UTType *mapped = ut != Nil ? [ut typeWithIdentifier:uti] : nil;
+                return mapped ?: value;
+            }
+        }
+        return value;
+    }
+    if (S_ISDIR(lst.st_mode)) {
+        NSString *cur_id = want_uti ? ([value isKindOfClass:fc.NSString] ? (NSString *)value : nil)
+                                    : ([value respondsToSelector:@selector(identifier)] ? [(UTType *)value identifier] : nil);
+        const char *raw = cur_id != nil ? cur_id.UTF8String : nullptr;
+        if (raw == nullptr ||
+            (strncmp(raw, "dyn.", 4) != 0 && strcmp(raw, "public.folder") != 0 &&
+             strcmp(raw, "public.directory") != 0 && strcmp(raw, "com.apple.package") != 0)) {
+            return value;
+        }
+        char scratch[DARWIN_PATH_MAX];
+        NSString *pkg = package_type_for_name(base_name(buf, scratch));
+        if (pkg == nil) {
+            return value;
+        }
+        if (want_uti) {
+            return pkg;
+        }
+        Class ut = uttype_class();
+        UTType *mapped = ut != Nil ? [ut typeWithIdentifier:pkg] : nil;
+        return mapped ?: value;
+    }
+    return value;
+}
+
 static IMP orig_url_get_resource;
 
 static BOOL url_get_resource(NSURL *self, SEL _cmd, id __autoreleasing *value, NSString *key,
@@ -2740,8 +2983,28 @@ static BOOL url_get_resource(NSURL *self, SEL _cmd, id __autoreleasing *value, N
     char buf[PATH_MAX];
     const char *guest = alias_from_url(self, buf);
     if (guest == nullptr) {
-        return ((BOOL (*)(id, SEL, id __autoreleasing *, NSString *, NSError *__autoreleasing *))orig_url_get_resource)(
-            self, _cmd, value, key, error);
+        NSError *orig_err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, id __autoreleasing *, NSString *, NSError *__autoreleasing *))orig_url_get_resource)(
+            self, _cmd, value, key, error != nullptr ? &orig_err : nullptr);
+        if (ok) {
+            if (value != nullptr && *value != nil) {
+                *value = remap_host_type_value(self, key, *value);
+            }
+            return YES;
+        }
+        struct stat lst;
+        if (vfs_ready() && self.isFileURL && [self getFileSystemRepresentation:buf maxLength:sizeof(buf)] &&
+            buf[0] == '/' && shim_lstat(buf, &lst) == 0) {
+            id result = resource_value_for_key(buf, &lst, key);
+            if (value != nullptr) {
+                *value = result;
+            }
+            return YES;
+        }
+        if (error != nullptr) {
+            *error = orig_err;
+        }
+        return NO;
     }
     struct stat lst;
     if (shim_lstat(guest, &lst) != 0) {
@@ -2764,8 +3027,39 @@ static NSDictionary *url_resource_values(NSURL *self, SEL _cmd, NSArray *keys, N
     char buf[PATH_MAX];
     const char *guest = alias_from_url(self, buf);
     if (guest == nullptr) {
-        return ((NSDictionary * (*)(id, SEL, NSArray *, NSError * __autoreleasing *))
-                    orig_url_resource_values)(self, _cmd, keys, error);
+        NSError *orig_err = nil;
+        NSDictionary *orig_vals = ((NSDictionary * (*)(id, SEL, NSArray *, NSError * __autoreleasing *))
+                                       orig_url_resource_values)(self, _cmd, keys, error != nullptr ? &orig_err : nullptr);
+        if (orig_vals != nil) {
+            NSMutableDictionary *mapped = nil;
+            for (NSString *key in orig_vals) {
+                id val = orig_vals[key];
+                id replacement = remap_host_type_value(self, key, val);
+                if (replacement != val) {
+                    if (mapped == nil) {
+                        mapped = [orig_vals mutableCopy];
+                    }
+                    mapped[key] = replacement;
+                }
+            }
+            return mapped ?: orig_vals;
+        }
+        struct stat lst;
+        if (vfs_ready() && self.isFileURL && [self getFileSystemRepresentation:buf maxLength:sizeof(buf)] &&
+            buf[0] == '/' && shim_lstat(buf, &lst) == 0) {
+            NSMutableDictionary *dict = [fc.NSMutableDictionary dictionary];
+            for (NSString *key in keys) {
+                id val = resource_value_for_key(buf, &lst, key);
+                if (val != nil) {
+                    dict[key] = val;
+                }
+            }
+            return dict;
+        }
+        if (error != nullptr) {
+            *error = orig_err;
+        }
+        return nil;
     }
     struct stat lst;
     if (shim_lstat(guest, &lst) != 0) {
@@ -2837,6 +3131,474 @@ static NSURL *url_resolve_symlinks(NSURL *self, SEL _cmd) {
     struct stat st;
     bool is_dir = shim_stat(resolved, &st) == 0 ? S_ISDIR(st.st_mode) : self.hasDirectoryPath;
     return alias_url_for_guest(resolved, is_dir) ?: self;
+}
+
+// MARK: - NSURL bookmark & security-scoped swizzles
+
+static const uint8_t swipterm_bookmark_magic[8] = {'S', 'W', 'P', 'T', 'B', 'M', 'K', '1'};
+
+enum : uint32_t {
+    BOOKMARK_VERSION = 1,
+    BOOKMARK_FLAG_IS_DIR = 1u << 0,
+    BOOKMARK_FLAG_HAS_RELATIVE = 1u << 1,
+};
+
+typedef struct __attribute__((packed)) {
+    uint8_t magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint32_t dev;
+    uint64_t ino;
+    uint32_t path_len;
+    uint32_t rel_len;
+    uint32_t props_len;
+} swipterm_bookmark_header;
+
+static bool is_synthetic_bookmark(NSData *data) {
+    return data != nil && data.length >= sizeof(swipterm_bookmark_header) &&
+           memcmp(data.bytes, swipterm_bookmark_magic, sizeof(swipterm_bookmark_magic)) == 0;
+}
+
+static bool parse_synthetic_bookmark(NSData *data, swipterm_bookmark_header *hdr_out, char guest[DARWIN_PATH_MAX],
+                                     char rel[DARWIN_PATH_MAX], NSData *__autoreleasing *props_out) {
+    if (!is_synthetic_bookmark(data)) {
+        return false;
+    }
+    const uint8_t *bytes = data.bytes;
+    swipterm_bookmark_header hdr;
+    memcpy(&hdr, bytes, sizeof(hdr));
+    if (hdr.version != BOOKMARK_VERSION || hdr.path_len == 0 || hdr.path_len >= DARWIN_PATH_MAX ||
+        hdr.rel_len >= DARWIN_PATH_MAX) {
+        return false;
+    }
+    uint64_t total = (uint64_t)sizeof(hdr) + hdr.path_len + hdr.rel_len + hdr.props_len;
+    if (total != data.length) {
+        return false;
+    }
+    const uint8_t *cursor = bytes + sizeof(hdr);
+    memcpy(guest, cursor, hdr.path_len);
+    guest[hdr.path_len] = '\0';
+    cursor += hdr.path_len;
+    if (hdr.rel_len > 0) {
+        memcpy(rel, cursor, hdr.rel_len);
+        rel[hdr.rel_len] = '\0';
+        cursor += hdr.rel_len;
+    } else {
+        rel[0] = '\0';
+    }
+    if (props_out != nullptr) {
+        *props_out = hdr.props_len > 0 ? [fc.NSData dataWithBytes:cursor length:hdr.props_len] : nil;
+    }
+    *hdr_out = hdr;
+    return true;
+}
+
+static void strip_trailing_slashes(char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+}
+
+static bool compute_relative_guest(const char *base_dir, const char *target, char out[DARWIN_PATH_MAX]) {
+    char b[DARWIN_PATH_MAX], t[DARWIN_PATH_MAX];
+    if (strlcpy(b, base_dir, sizeof(b)) >= sizeof(b) || strlcpy(t, target, sizeof(t)) >= sizeof(t)) {
+        return false;
+    }
+    strip_trailing_slashes(b);
+    strip_trailing_slashes(t);
+    size_t common = 0;
+    for (size_t i = 0; b[i] != '\0' && b[i] == t[i]; ++i) {
+        if (b[i] == '/') {
+            common = i;
+        }
+        if ((b[i + 1] == '\0' || b[i + 1] == '/') && (t[i + 1] == '\0' || t[i + 1] == '/')) {
+            common = i + 1;
+        }
+    }
+    const char *b_rest = b + common;
+    const char *t_rest = t + common;
+    while (*b_rest == '/') {
+        ++b_rest;
+    }
+    while (*t_rest == '/') {
+        ++t_rest;
+    }
+    out[0] = '\0';
+    if (*b_rest == '\0' && *t_rest == '\0') {
+        strlcpy(out, ".", DARWIN_PATH_MAX);
+        return true;
+    }
+    while (*b_rest != '\0') {
+        if (strlcat(out, out[0] == '\0' ? ".." : "/..", DARWIN_PATH_MAX) >= DARWIN_PATH_MAX) {
+            return false;
+        }
+        const char *slash = strchr(b_rest, '/');
+        if (slash == nullptr) {
+            break;
+        }
+        b_rest = slash + 1;
+        while (*b_rest == '/') {
+            ++b_rest;
+        }
+    }
+    if (*t_rest != '\0') {
+        if (out[0] != '\0' && strlcat(out, "/", DARWIN_PATH_MAX) >= DARWIN_PATH_MAX) {
+            return false;
+        }
+        if (strlcat(out, t_rest, DARWIN_PATH_MAX) >= DARWIN_PATH_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool resolve_relative_guest(const char *base_dir, const char *rel, char out[DARWIN_PATH_MAX]) {
+    char combined[DARWIN_PATH_MAX];
+    if (rel[0] == '/') {
+        if (strlcpy(combined, rel, sizeof(combined)) >= sizeof(combined)) {
+            return false;
+        }
+    } else if (!join_path(base_dir, rel, combined)) {
+        return false;
+    }
+    const char *parts[DARWIN_PATH_MAX / 2];
+    size_t lengths[DARWIN_PATH_MAX / 2];
+    size_t count = 0;
+    for (const char *p = combined; *p != '\0';) {
+        while (*p == '/') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *end = strchr(p, '/');
+        size_t len = end != nullptr ? (size_t)(end - p) : strlen(p);
+        if (len == 1 && p[0] == '.') {
+        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+            if (count > 0) {
+                --count;
+            }
+        } else if (count < sizeof(parts) / sizeof(*parts)) {
+            parts[count] = p;
+            lengths[count] = len;
+            ++count;
+        }
+        p += len;
+    }
+    if (count == 0) {
+        strlcpy(out, "/", DARWIN_PATH_MAX);
+        return true;
+    }
+    size_t pos = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (pos + 1 + lengths[i] >= DARWIN_PATH_MAX) {
+            return false;
+        }
+        out[pos++] = '/';
+        memcpy(out + pos, parts[i], lengths[i]);
+        pos += lengths[i];
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static const char *relative_guest_dir(NSURL *url, char buf[PATH_MAX], char dir[DARWIN_PATH_MAX]) {
+    const char *base = alias_from_url(url, buf);
+    if (base == nullptr) {
+        if (!vfs_ready() || url == nil || !url.isFileURL || ![url getFileSystemRepresentation:buf maxLength:PATH_MAX] ||
+            buf[0] != '/') {
+            return nullptr;
+        }
+        struct stat st;
+        if (shim_lstat(buf, &st) != 0) {
+            return nullptr;
+        }
+        base = buf;
+    }
+    struct stat st;
+    if (shim_stat(base, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        return parent_path(base, dir) ? dir : nullptr;
+    }
+    return strlcpy(dir, base, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? dir : nullptr;
+}
+
+static NSData *create_synthetic_bookmark(NSURL *url, const char *guest, const struct stat *lst, NSArray *keys,
+                                         NSURL *relativeURL, NSError *__autoreleasing *error, NSString *display_path) {
+    char clean_guest[DARWIN_PATH_MAX];
+    if (strlcpy(clean_guest, guest, sizeof(clean_guest)) >= sizeof(clean_guest)) {
+        set_error(error, ENAMETOOLONG, false, display_path);
+        return nil;
+    }
+    strip_trailing_slashes(clean_guest);
+
+    char rel_buf[PATH_MAX], base_dir[DARWIN_PATH_MAX], rel_guest[DARWIN_PATH_MAX] = "";
+    bool has_rel = false;
+    if (relativeURL != nil) {
+        const char *base = relative_guest_dir(relativeURL, rel_buf, base_dir);
+        if (base != nullptr && compute_relative_guest(base, clean_guest, rel_guest)) {
+            has_rel = true;
+        }
+    }
+
+    NSData *props_data = nil;
+    if (keys != nil && keys.count > 0 && fc.NSPropertyListSerialization != Nil) {
+        NSMutableDictionary *props = [fc.NSMutableDictionary dictionary];
+        for (NSString *key in keys) {
+            id val = resource_value_for_key(clean_guest, lst, key);
+            if (val != nil && [fc.NSPropertyListSerialization propertyList:val
+                                                          isValidForFormat:NSPropertyListBinaryFormat_v1_0]) {
+                props[key] = val;
+            }
+        }
+        if (props.count > 0) {
+            props_data = [fc.NSPropertyListSerialization dataWithPropertyList:props
+                                                                       format:NSPropertyListBinaryFormat_v1_0
+                                                                      options:0
+                                                                        error:nil];
+        }
+    }
+
+    bool is_dir = S_ISDIR(lst->st_mode) || (S_ISLNK(lst->st_mode) && url.hasDirectoryPath);
+    swipterm_bookmark_header hdr = {
+        .version = BOOKMARK_VERSION,
+        .flags = (is_dir ? BOOKMARK_FLAG_IS_DIR : 0) | (has_rel ? BOOKMARK_FLAG_HAS_RELATIVE : 0),
+        .dev = (uint32_t)lst->st_dev,
+        .ino = (uint64_t)lst->st_ino,
+        .path_len = (uint32_t)strlen(clean_guest),
+        .rel_len = has_rel ? (uint32_t)strlen(rel_guest) : 0,
+        .props_len = (uint32_t)props_data.length,
+    };
+    memcpy(hdr.magic, swipterm_bookmark_magic, sizeof(hdr.magic));
+
+    NSMutableData *out = [fc.NSMutableData dataWithCapacity:sizeof(hdr) + hdr.path_len + hdr.rel_len + hdr.props_len];
+    [out appendBytes:&hdr length:sizeof(hdr)];
+    [out appendBytes:clean_guest length:hdr.path_len];
+    if (hdr.rel_len > 0) {
+        [out appendBytes:rel_guest length:hdr.rel_len];
+    }
+    if (hdr.props_len > 0) {
+        [out appendData:props_data];
+    }
+    return out;
+}
+
+static IMP orig_url_bookmark_data;
+
+static NSData *url_bookmark_data(NSURL *self, SEL _cmd, NSURLBookmarkCreationOptions options, NSArray *keys,
+                                 NSURL *relativeURL, NSError *__autoreleasing *error) {
+    char buf[PATH_MAX];
+    const char *guest = alias_from_url(self, buf);
+    if (guest == nullptr) {
+        NSError *orig_err = nil;
+        NSData *data = ((NSData * (*)(id, SEL, NSURLBookmarkCreationOptions, NSArray *, NSURL *,
+                                      NSError * __autoreleasing *)) orig_url_bookmark_data)(
+            self, _cmd, options, keys, relativeURL, error != nullptr ? &orig_err : nullptr);
+        if (data != nil) {
+            return data;
+        }
+        struct stat lst;
+        if (vfs_ready() && self.isFileURL && [self getFileSystemRepresentation:buf maxLength:sizeof(buf)] &&
+            buf[0] == '/' && shim_lstat(buf, &lst) == 0) {
+            return create_synthetic_bookmark(self, buf, &lst, keys, relativeURL, error, ns_string(buf));
+        }
+        if (error != nullptr) {
+            *error = orig_err;
+        }
+        return nil;
+    }
+    struct stat lst;
+    if (shim_lstat(guest, &lst) != 0) {
+        set_error(error, errno, false, ns_string(buf));
+        return nil;
+    }
+    return create_synthetic_bookmark(self, guest, &lst, keys, relativeURL, error, ns_string(buf));
+}
+
+typedef id __attribute__((ns_returns_retained)) (*url_init_bookmark_imp)(
+    id __attribute__((ns_consumed)), SEL, NSData *, NSURLBookmarkResolutionOptions, NSURL *, BOOL *,
+    NSError *__autoreleasing *);
+static url_init_bookmark_imp orig_url_init_resolving_bookmark;
+
+static id __attribute__((ns_returns_retained)) url_init_resolving_bookmark(
+    id __attribute__((ns_consumed)) self, SEL _cmd, NSData *bookmarkData, NSURLBookmarkResolutionOptions options,
+    NSURL *relativeURL, BOOL *isStale, NSError *__autoreleasing *error) {
+    if (!vfs_ready() || !is_synthetic_bookmark(bookmarkData)) {
+        return orig_url_init_resolving_bookmark(self, _cmd, bookmarkData, options, relativeURL, isStale, error);
+    }
+    swipterm_bookmark_header hdr;
+    char stored_guest[DARWIN_PATH_MAX], stored_rel[DARWIN_PATH_MAX];
+    if (!parse_synthetic_bookmark(bookmarkData, &hdr, stored_guest, stored_rel, nullptr)) {
+        if (isStale != nullptr) {
+            *isStale = NO;
+        }
+        set_cocoa_error(error, NSFileReadCorruptFileError, nil);
+        return nil;
+    }
+
+    char resolved_guest[DARWIN_PATH_MAX];
+    strlcpy(resolved_guest, stored_guest, sizeof(resolved_guest));
+    struct stat st;
+    bool found = false;
+    bool stale = false;
+
+    if ((hdr.flags & BOOKMARK_FLAG_HAS_RELATIVE) != 0 && relativeURL != nil && stored_rel[0] != '\0') {
+        char rel_buf[PATH_MAX], base_dir[DARWIN_PATH_MAX], candidate[DARWIN_PATH_MAX];
+        const char *base = relative_guest_dir(relativeURL, rel_buf, base_dir);
+        if (base != nullptr && resolve_relative_guest(base, stored_rel, candidate) && shim_lstat(candidate, &st) == 0) {
+            strlcpy(resolved_guest, candidate, sizeof(resolved_guest));
+            found = true;
+        }
+    }
+    if (!found && shim_lstat(resolved_guest, &st) == 0) {
+        found = true;
+    }
+    if (!found && hdr.dev != 0 && hdr.ino != 0) {
+        fsid_t fsid = {.val = {(int32_t)hdr.dev, 0}};
+        char moved[DARWIN_PATH_MAX];
+        if (shim_fsgetpath(moved, sizeof(moved), &fsid, hdr.ino) > 0 && shim_lstat(moved, &st) == 0) {
+            strlcpy(resolved_guest, moved, sizeof(resolved_guest));
+            found = true;
+            stale = true;
+        }
+    }
+    if (!found) {
+        if (isStale != nullptr) {
+            *isStale = NO;
+        }
+        set_error(error, ENOENT, false, alias_string_for_guest(resolved_guest));
+        return nil;
+    }
+    if (isStale != nullptr) {
+        *isStale = stale ? YES : NO;
+    }
+    bool is_dir = S_ISDIR(st.st_mode) || (S_ISLNK(st.st_mode) && (hdr.flags & BOOKMARK_FLAG_IS_DIR) != 0);
+    char host[PATH_MAX];
+    if (!darwin_guest_path_alias(resolved_guest, host)) {
+        set_error(error, ENAMETOOLONG, false, nil);
+        return nil;
+    }
+    return [(NSURL *)self initFileURLWithFileSystemRepresentation:host isDirectory:is_dir relativeToURL:nil];
+}
+
+static IMP orig_url_by_resolving_bookmark;
+
+static NSURL *url_by_resolving_bookmark(Class self, SEL _cmd, NSData *bookmarkData,
+                                        NSURLBookmarkResolutionOptions options, NSURL *relativeURL, BOOL *isStale,
+                                        NSError *__autoreleasing *error) {
+    if (!vfs_ready() || !is_synthetic_bookmark(bookmarkData)) {
+        return ((NSURL * (*)(Class, SEL, NSData *, NSURLBookmarkResolutionOptions, NSURL *, BOOL *,
+                             NSError * __autoreleasing *)) orig_url_by_resolving_bookmark)(
+            self, _cmd, bookmarkData, options, relativeURL, isStale, error);
+    }
+    return [[self alloc] initByResolvingBookmarkData:bookmarkData
+                                             options:options
+                                       relativeToURL:relativeURL
+                                 bookmarkDataIsStale:isStale
+                                               error:error];
+}
+
+static IMP orig_url_values_from_bookmark;
+
+static NSDictionary *url_values_from_bookmark(Class self, SEL _cmd, NSArray *keys, NSData *bookmarkData) {
+    if (!vfs_ready() || !is_synthetic_bookmark(bookmarkData)) {
+        return ((NSDictionary * (*)(Class, SEL, NSArray *, NSData *)) orig_url_values_from_bookmark)(self, _cmd, keys,
+                                                                                                     bookmarkData);
+    }
+    swipterm_bookmark_header hdr;
+    char stored_guest[DARWIN_PATH_MAX], stored_rel[DARWIN_PATH_MAX];
+    NSData *props_data = nil;
+    if (!parse_synthetic_bookmark(bookmarkData, &hdr, stored_guest, stored_rel, &props_data)) {
+        return nil;
+    }
+    NSDictionary *saved = nil;
+    if (props_data != nil && fc.NSPropertyListSerialization != Nil) {
+        id decoded = [fc.NSPropertyListSerialization propertyListWithData:props_data
+                                                                  options:NSPropertyListImmutable
+                                                                   format:nullptr
+                                                                    error:nil];
+        if ([decoded isKindOfClass:fc.NSDictionary]) {
+            saved = decoded;
+        }
+    }
+    NSMutableDictionary *result = [fc.NSMutableDictionary dictionary];
+    char scratch[DARWIN_PATH_MAX];
+    bool is_dir = (hdr.flags & BOOKMARK_FLAG_IS_DIR) != 0;
+    for (NSString *key in keys) {
+        id val = saved != nil ? saved[key] : nil;
+        if (val == nil) {
+            if (key_equals(key, fc.NSURLPathKey)) {
+                val = alias_string_for_guest(stored_guest);
+            } else if (key_equals(key, fc.NSURLNameKey) || key_equals(key, fc.NSURLLocalizedNameKey)) {
+                val = ns_string(base_name(stored_guest, scratch));
+            } else if (key_equals(key, fc.NSURLIsDirectoryKey)) {
+                val = [fc.NSNumber numberWithBool:is_dir ? YES : NO];
+            } else if (key_equals(key, fc.NSURLIsRegularFileKey)) {
+                val = [fc.NSNumber numberWithBool:is_dir ? NO : YES];
+            }
+        }
+        if (val != nil) {
+            result[key] = val;
+        }
+    }
+    return result;
+}
+
+static IMP orig_url_write_bookmark;
+
+static BOOL url_write_bookmark(Class self, SEL _cmd, NSData *bookmarkData, NSURL *bookmarkFileURL,
+                               NSURLBookmarkFileCreationOptions options, NSError *__autoreleasing *error) {
+    char buf[PATH_MAX];
+    const char *guest = alias_from_url(bookmarkFileURL, buf);
+    if (guest == nullptr) {
+        return ((BOOL (*)(Class, SEL, NSData *, NSURL *, NSURLBookmarkFileCreationOptions,
+                          NSError *__autoreleasing *))orig_url_write_bookmark)(self, _cmd, bookmarkData,
+                                                                               bookmarkFileURL, options, error);
+    }
+    return write_data_to_guest(bookmarkData, guest, NSDataWritingAtomic, error, ns_string(buf)) ? YES : NO;
+}
+
+static IMP orig_url_bookmark_contents;
+
+static NSData *url_bookmark_contents(Class self, SEL _cmd, NSURL *bookmarkFileURL, NSError *__autoreleasing *error) {
+    char buf[PATH_MAX];
+    const char *guest = alias_from_url(bookmarkFileURL, buf);
+    if (guest == nullptr) {
+        return ((NSData * (*)(Class, SEL, NSURL *, NSError * __autoreleasing *))
+                    orig_url_bookmark_contents)(self, _cmd, bookmarkFileURL, error);
+    }
+    size_t length = 0;
+    uint8_t *bytes = read_guest_bytes(guest, NSUIntegerMax, &length);
+    if (bytes == nullptr) {
+        set_error(error, errno, false, ns_string(buf));
+        return nil;
+    }
+    if (length == 0) {
+        free(bytes);
+        set_cocoa_error(error, NSFileReadCorruptFileError, ns_string(buf));
+        return nil;
+    }
+    return [fc.NSData dataWithBytesNoCopy:bytes length:length freeWhenDone:YES];
+}
+
+static IMP orig_url_start_accessing;
+
+static BOOL url_start_accessing(NSURL *self, SEL _cmd) {
+    char buf[PATH_MAX];
+    if (alias_from_url(self, buf) != nullptr) {
+        return YES;
+    }
+    return ((BOOL (*)(id, SEL))orig_url_start_accessing)(self, _cmd);
+}
+
+static IMP orig_url_stop_accessing;
+
+static void url_stop_accessing(NSURL *self, SEL _cmd) {
+    char buf[PATH_MAX];
+    if (alias_from_url(self, buf) != nullptr) {
+        return;
+    }
+    ((void (*)(id, SEL))orig_url_stop_accessing)(self, _cmd);
 }
 
 // MARK: - NSFileHandle swizzles
@@ -2977,6 +3739,7 @@ static void load_foundation_symbols(void) {
     fc.NSDate = objc_lookUpClass("NSDate");
     fc.NSError = objc_lookUpClass("NSError");
     fc.NSFileHandle = objc_lookUpClass("NSFileHandle");
+    fc.NSPropertyListSerialization = objc_lookUpClass("NSPropertyListSerialization");
     fc.NSDirectoryEnumerator = objc_lookUpClass("NSDirectoryEnumerator");
 
 #define LOAD_CONST(name) fc.name = load_constant(#name)
@@ -3063,8 +3826,12 @@ static void load_foundation_symbols(void) {
     LOAD_CONST(NSURLVolumeSupportsSymbolicLinksKey);
     LOAD_CONST(NSURLVolumeSupportsCaseSensitiveNamesKey);
     LOAD_CONST(NSURLVolumeSupportsCasePreservedNamesKey);
+    LOAD_CONST(NSURLVolumeSupportsExtendedSecurityKey);
+    LOAD_CONST(NSURLVolumeSupportsAccessPermissionsKey);
     LOAD_CONST(NSURLFileProtectionKey);
     LOAD_CONST(NSURLFileProtectionNone);
+    LOAD_CONST(NSURLTypeIdentifierKey);
+    LOAD_CONST(NSURLContentTypeKey);
 #undef LOAD_CONST
 }
 
@@ -3159,6 +3926,22 @@ static void install_all(void) {
     swizzle(url, @selector(setResourceValues:error:), (IMP)url_set_resource_values, &orig_url_set_resource_values,
             false);
     swizzle(url, @selector(URLByResolvingSymlinksInPath), (IMP)url_resolve_symlinks, &orig_url_resolve_symlinks, false);
+    swizzle(url, @selector(bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:),
+            (IMP)url_bookmark_data, &orig_url_bookmark_data, false);
+    swizzle(url, @selector(initByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:),
+            (IMP)url_init_resolving_bookmark, (IMP *)&orig_url_init_resolving_bookmark, false);
+    swizzle(url, @selector(URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:),
+            (IMP)url_by_resolving_bookmark, &orig_url_by_resolving_bookmark, true);
+    swizzle(url, @selector(resourceValuesForKeys:fromBookmarkData:), (IMP)url_values_from_bookmark,
+            &orig_url_values_from_bookmark, true);
+    swizzle(url, @selector(writeBookmarkData:toURL:options:error:), (IMP)url_write_bookmark, &orig_url_write_bookmark,
+            true);
+    swizzle(url, @selector(bookmarkDataWithContentsOfURL:error:), (IMP)url_bookmark_contents,
+            &orig_url_bookmark_contents, true);
+    swizzle(url, @selector(startAccessingSecurityScopedResource), (IMP)url_start_accessing, &orig_url_start_accessing,
+            false);
+    swizzle(url, @selector(stopAccessingSecurityScopedResource), (IMP)url_stop_accessing, &orig_url_stop_accessing,
+            false);
 
     Class fh = fc.NSFileHandle;
     swizzle(fh, @selector(fileHandleForReadingAtPath:), (IMP)fh_read_path, &orig_fh_read_path, true);
@@ -3169,7 +3952,42 @@ static void install_all(void) {
     swizzle(fh, @selector(fileHandleForUpdatingURL:error:), (IMP)fh_update_url, &orig_fh_update_url, true);
 }
 
+static IMP orig_ut_type_with_identifier;
+
+// iOS CoreTypes omits macOS-only UTIs like com.apple.itunes.ipa that guest macOS tools force-unwrap via UTType(_:).
+static UTType *ut_type_with_identifier(Class self, SEL _cmd, NSString *identifier) {
+    UTType *result = ((UTType * (*)(Class, SEL, NSString *)) orig_ut_type_with_identifier)(self, _cmd, identifier);
+    if (result != nil || identifier == nil) {
+        return result;
+    }
+    const char *raw = identifier.UTF8String;
+    if (raw != nullptr && is_known_macos_uti(raw)) {
+        SEL fallback = sel_registerName("_typeWithIdentifier:allowUndeclared:");
+        if ([self respondsToSelector:fallback]) {
+            return ((UTType * (*)(Class, SEL, NSString *, BOOL)) objc_msgSend)(self, fallback, identifier, YES);
+        }
+    }
+    return nil;
+}
+
+static void install_uttype(void) {
+    static _Atomic bool uttype_installed;
+    if (atomic_load_explicit(&uttype_installed, memory_order_acquire)) {
+        return;
+    }
+    Class ut = objc_lookUpClass("UTType");
+    if (ut == Nil) {
+        return;
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        swizzle(ut, @selector(typeWithIdentifier:), (IMP)ut_type_with_identifier, &orig_ut_type_with_identifier, true);
+        atomic_store_explicit(&uttype_installed, true, memory_order_release);
+    });
+}
+
 void darwin_foundation_install(void) {
+    install_uttype();
     static _Atomic bool installed;
     if (atomic_load_explicit(&installed, memory_order_acquire)) {
         return;

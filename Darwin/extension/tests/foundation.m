@@ -445,6 +445,8 @@ static void test_url_resources_and_bundle(NSString *root) {
         NSURLParentDirectoryURLKey,
         NSURLVolumeIsReadOnlyKey,
         NSURLVolumeTotalCapacityKey,
+        NSURLVolumeSupportsExtendedSecurityKey,
+        NSURLVolumeSupportsAccessPermissionsKey,
     ]
                                               error:&err];
     CHECK(vals != nil);
@@ -460,6 +462,8 @@ static void test_url_resources_and_bundle(NSString *root) {
     CHECK(vals[NSURLParentDirectoryURLKey] != nil);
     CHECK(![vals[NSURLVolumeIsReadOnlyKey] boolValue]);
     CHECK([vals[NSURLVolumeTotalCapacityKey] unsignedLongLongValue] > 0);
+    CHECK([vals[NSURLVolumeSupportsExtendedSecurityKey] boolValue]);
+    CHECK([vals[NSURLVolumeSupportsAccessPermissionsKey] boolValue]);
 
     // setResourceValues: hidden, excluded-from-backup, modification date, rename.
     NSDate *newMod = [NSDate dateWithTimeIntervalSince1970:1710000000];
@@ -508,6 +512,57 @@ static void test_url_resources_and_bundle(NSString *root) {
     CHECK(greetPath != nil);
     CHECK([[NSString stringWithContentsOfFile:greetPath encoding:NSUTF8StringEncoding
                                         error:&err] isEqualToString:@"bundle-greeting"]);
+
+    // Type identifiers and bookmarks for packages, files, and directories.
+    NSString *appPath = [root stringByAppendingPathComponent:@"Demo.app"];
+    CHECK([fm createDirectoryAtPath:appPath withIntermediateDirectories:YES attributes:nil error:&err]);
+    NSURL *appURL = [NSURL fileURLWithPath:appPath isDirectory:YES];
+    NSDictionary *appVals = [appURL resourceValuesForKeys:@[ NSURLTypeIdentifierKey, NSURLContentTypeKey, NSURLIsPackageKey ]
+                                                    error:&err];
+    CHECK(appVals != nil);
+    CHECK([appVals[NSURLTypeIdentifierKey] isEqualToString:@"com.apple.application-bundle"]);
+    CHECK([[appVals[NSURLContentTypeKey] valueForKey:@"identifier"] isEqualToString:@"com.apple.application-bundle"]);
+    CHECK([appVals[NSURLIsPackageKey] boolValue]);
+
+    NSString *ipaPath = [root stringByAppendingPathComponent:@"Demo.ipa"];
+    CHECK([@"ipa-bytes" writeToFile:ipaPath atomically:YES encoding:NSUTF8StringEncoding error:&err]);
+    NSDictionary *ipaVals = [[NSURL fileURLWithPath:ipaPath] resourceValuesForKeys:@[ NSURLTypeIdentifierKey, NSURLContentTypeKey ]
+                                                                             error:&err];
+    CHECK([ipaVals[NSURLTypeIdentifierKey] isEqualToString:@"com.apple.itunes.ipa"]);
+    CHECK([[ipaVals[NSURLContentTypeKey] valueForKey:@"identifier"] isEqualToString:@"com.apple.itunes.ipa"]);
+
+    NSData *bookmark = [appURL bookmarkDataWithOptions:0
+                        includingResourceValuesForKeys:@[ NSURLNameKey, NSURLIsDirectoryKey ]
+                                         relativeToURL:nil
+                                                 error:&err];
+    CHECK(bookmark != nil && bookmark.length > 0);
+    NSDictionary *bmVals = [NSURL resourceValuesForKeys:@[ NSURLNameKey, NSURLIsDirectoryKey ] fromBookmarkData:bookmark];
+    CHECK([bmVals[NSURLNameKey] isEqualToString:@"Demo.app"]);
+    CHECK([bmVals[NSURLIsDirectoryKey] boolValue]);
+
+    BOOL stale = YES;
+    NSURL *resolvedApp = [NSURL URLByResolvingBookmarkData:bookmark
+                                                   options:NSURLBookmarkResolutionWithoutUI |
+                                                           NSURLBookmarkResolutionWithoutMounting |
+                                                           NSURLBookmarkResolutionWithoutImplicitStartAccessing
+                                             relativeToURL:nil
+                                       bookmarkDataIsStale:&stale
+                                                     error:&err];
+    CHECK(resolvedApp != nil && !stale);
+    CHECK([resolvedApp isEqual:appURL]);
+    CHECK([resolvedApp startAccessingSecurityScopedResource]);
+    [resolvedApp stopAccessingSecurityScopedResource];
+
+    NSURL *bmFileURL = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"demo.bookmark"]];
+    CHECK([NSURL writeBookmarkData:bookmark toURL:bmFileURL options:0 error:&err]);
+    NSData *loadedBm = [NSURL bookmarkDataWithContentsOfURL:bmFileURL error:&err];
+    CHECK([loadedBm isEqualToData:bookmark]);
+
+    // Missing URL bookmark creation fails with Cocoa 260.
+    err = nil;
+    NSURL *missingURL = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"does-not-exist.app"]];
+    CHECK([missingURL bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&err] == nil);
+    CHECK(err != nil && [err.domain isEqualToString:NSCocoaErrorDomain] && err.code == NSFileReadNoSuchFileError);
 }
 
 static void run_persist(NSString *dir) {

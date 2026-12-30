@@ -40,7 +40,6 @@ static int mount_load(darwin_mounts *mounts, const darwin_mount_record *record, 
         .mount_points = record->mount_points,
     };
     darwin_mounts_insert(mounts, mount);
-    mount->volume = mounts->entries[record->volume];
     return mount->ops->attach(mount, error_message);
 }
 
@@ -61,6 +60,9 @@ static int load(uint64_t generation, char **error_message) {
     }
     for (size_t i = 0; error == 0 && i < count; ++i) {
         error = mount_load(mounts, &records[i], error_message);
+    }
+    for (size_t i = 0; error == 0 && i < count; ++i) {
+        mounts->entries[i]->volume = mounts->entries[records[i].volume];
     }
     munmap(data, size);
     if (error != 0) {

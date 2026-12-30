@@ -85,13 +85,14 @@ bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char
 
 bool darwin_endpoint_find(const darwin_mounts *mounts, const char *host, darwin_vfd_file *file) {
     dev_t device;
-    if (!fs_endpoint_parse(host, &device, &file->ino)) {
+    apfs_ino_t ino;
+    if (!fs_endpoint_parse(host, &device, &ino)) {
         return false;
     }
     for (size_t index = 0; index < mounts->count; ++index) {
         const darwin_mount *mount = mounts->entries[index];
         if (mount->options.image != nullptr && mount->options.image_device == device) {
-            file->client = mount->options.image;
+            *file = (darwin_vfd_file){.client = mount->options.image, .ino = ino};
             return true;
         }
     }

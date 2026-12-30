@@ -142,9 +142,16 @@ int darwin_images_statfs(struct statfs *out, size_t capacity) {
 bool darwin_image_mount_point(dev_t device, char path[MNAMELEN]) {
     darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
     const darwin_mount *found = nullptr;
-    for (size_t i = 0; i < mounts->count && found == nullptr; ++i) {
+    for (size_t i = 0; i < mounts->count; ++i) {
         const darwin_mount *mount = mounts->entries[i];
-        if (mount->options.image != nullptr && mount->options.image_device == device) {
+        if (mount->options.image == nullptr) {
+            continue;
+        }
+        if (mount->device == device) {
+            found = mount->volume;
+            break;
+        }
+        if (found == nullptr && mount->options.image_device == device) {
             found = mount->volume;
         }
     }

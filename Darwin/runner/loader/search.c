@@ -107,10 +107,12 @@ void darwin_library_file_release(darwin_library_file *file) {
 }
 
 darwin_image *darwin_library_loaded(const darwin_library_file *file) {
-    const struct stat *st = &file->node.host;
+    const darwin_mount *mount = file->node.mount;
+    dev_t dev = mount != nullptr && mount->ops->host_files ? mount->device : file->node.host.st_dev;
+    ino_t ino = file->node.host.st_ino;
     for (size_t i = 0; i < darwin_images.count; ++i) {
         darwin_image *existing = darwin_images.items[i];
-        if (existing->dev == st->st_dev && existing->ino == st->st_ino) {
+        if (existing->dev == dev && existing->ino == ino) {
             return existing;
         }
     }

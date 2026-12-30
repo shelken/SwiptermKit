@@ -74,6 +74,7 @@ typedef struct {
     int64_t offset;
     uint64_t dir_cookie;
     uint32_t ofd_id;
+    dev_t device;
     uint32_t refs;
     uint32_t status_flags;
     bool shared;
@@ -101,6 +102,7 @@ typedef struct {
     const fs_client *client;
     apfs_ino_t ino;
     uint64_t gen;
+    uint64_t mount_gen;
     bool is_dir;
     bool removed;
     char guest[DARWIN_PATH_MAX];
@@ -242,6 +244,7 @@ static uint16_t ofd_alloc(const darwin_vfd_file *file, uint32_t status_flags, bo
                     .client = file->client,
                     .ino = file->ino,
                     .ofd_id = file->ofd_id,
+                    .device = file->device,
                     .refs = 1,
                     .status_flags = status_flags,
                     .shared = shared,
@@ -266,6 +269,7 @@ static uint16_t ofd_alloc(const darwin_vfd_file *file, uint32_t status_flags, bo
         .client = file->client,
         .ino = file->ino,
         .ofd_id = file->ofd_id,
+        .device = file->device,
         .refs = 1,
         .status_flags = status_flags,
         .shared = shared,
@@ -367,11 +371,12 @@ static int descriptor_finish_close(const vfd_close_work *w) {
 static int path_in_container(const darwin_mounts *mounts, fs_client *client, apfs_ino_t ino, bool directory,
                              char guest[DARWIN_PATH_MAX], bool *removed) {
     uint64_t gen = directory ? fs_client_dir_path_gen(client) : fs_client_path_gen(client);
+    uint64_t mount_gen = atomic_load_explicit(&darwin_runtime.vfs.generation, memory_order_acquire);
     if (gen != 0) {
         os_unfair_lock_lock(&vfd_lock);
         for (size_t i = 0; i < VFD_PATH_CACHE_SLOTS; ++i) {
             if (path_cache[i].client == client && path_cache[i].ino == ino && path_cache[i].is_dir == directory &&
-                path_cache[i].gen == gen) {
+                path_cache[i].gen == gen && path_cache[i].mount_gen == mount_gen) {
                 strlcpy(guest, path_cache[i].guest, DARWIN_PATH_MAX);
                 *removed = path_cache[i].removed;
                 os_unfair_lock_unlock(&vfd_lock);
@@ -389,7 +394,8 @@ static int path_in_container(const darwin_mounts *mounts, fs_client *client, apf
         return -ENOENT;
     }
     uint64_t after_gen = directory ? fs_client_dir_path_gen(client) : fs_client_path_gen(client);
-    if (gen != 0 && after_gen == gen) {
+    uint64_t after_mount = atomic_load_explicit(&darwin_runtime.vfs.generation, memory_order_acquire);
+    if (gen != 0 && after_gen == gen && after_mount == mount_gen) {
         os_unfair_lock_lock(&vfd_lock);
         size_t slot = VFD_PATH_CACHE_SLOTS;
         for (size_t i = 0; i < VFD_PATH_CACHE_SLOTS; ++i) {
@@ -404,6 +410,7 @@ static int path_in_container(const darwin_mounts *mounts, fs_client *client, apf
         path_cache[slot].client = client;
         path_cache[slot].ino = ino;
         path_cache[slot].gen = gen;
+        path_cache[slot].mount_gen = mount_gen;
         path_cache[slot].is_dir = directory;
         path_cache[slot].removed = *removed;
         strlcpy(path_cache[slot].guest, guest, sizeof(path_cache[slot].guest));
@@ -443,8 +450,19 @@ bool darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *
                             darwin_node *node) {
     apfs_stat stat = {};
     int err = fs_client_getattr(file->client, file->ino, &stat);
-    if (err == 0 && (node->mount = darwin_mount_of_image(mounts, file->client)) == nullptr) {
-        err = -ENOENT;
+    if (err == 0) {
+        node->mount = nullptr;
+        if (!need_path && file->device != 0) {
+            for (size_t i = 0; i < mounts->count; ++i) {
+                if (mounts->entries[i]->options.image == file->client && mounts->entries[i]->device == file->device) {
+                    node->mount = mounts->entries[i];
+                    break;
+                }
+            }
+        }
+        if (node->mount == nullptr && (node->mount = darwin_mount_of_image(mounts, file->client)) == nullptr) {
+            err = -ENOENT;
+        }
     }
     if (err != 0) {
         errno = -err;
@@ -658,7 +676,7 @@ bool darwin_vfd_get_file(int fd, darwin_vfd_file *file) {
     if (s != nullptr) {
         vfd_local_ofd *ofd = ofd_get(s->local_idx);
         if (ofd != nullptr && ofd->in_use) {
-            *file = (darwin_vfd_file){.client = ofd->client, .ino = ofd->ino, .ofd_id = ofd->ofd_id};
+            *file = (darwin_vfd_file){.client = ofd->client, .ino = ofd->ino, .ofd_id = ofd->ofd_id, .device = ofd->device};
             ok = true;
         }
     }
@@ -882,7 +900,7 @@ void darwin_vfd_sent(int token, bool delivered) {
 }
 
 int darwin_vfd_receive(int token) {
-    darwin_vfd_file file;
+    darwin_vfd_file file = {};
     uint32_t flags = 0;
     if (fs_scm_redeem(token, &file.client, &file.ofd_id, &file.ino, &flags) != 0) {
         return -ENOENT;
@@ -1567,14 +1585,29 @@ int darwin_vfd_fstat(int fd, struct stat *info) {
     }
     fs_client *client = ofd->client;
     apfs_ino_t ino = ofd->ino;
-    io_release_ofd(ofd, local_idx);
+    dev_t device = ofd->device;
     apfs_stat st = {};
     int err = fs_client_getattr(client, ino, &st);
+    if (err == 0 && device == 0) {
+        darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
+        char guest[DARWIN_PATH_MAX];
+        bool removed;
+        if (path_in_container(mounts, client, ino, S_ISDIR(st.mode), guest, &removed) == 0) {
+            const darwin_mount *mount = darwin_mount_covering(mounts, guest);
+            device = mount != nullptr ? mount->device : 0;
+        }
+        darwin_mounts_release(mounts);
+        if (device == 0) {
+            device = fs_client_device(client);
+        }
+        ofd->device = device;
+    }
+    io_release_ofd(ofd, local_idx);
     if (err != 0) {
         errno = -err;
         return -1;
     }
-    darwin_image_stat(&st, fs_client_device(client), info);
+    darwin_image_stat(&st, device, info);
     return 0;
 }
 
@@ -2208,7 +2241,10 @@ darwin_vfd_saved *darwin_vfd_save_for_replace(void) {
             vfd_local_ofd *ofd = ofd_get(s->local_idx);
             saved->items[pos++] = (typeof(saved->items[0])){
                 .fd = fd,
-                .file = {.client = ofd ? ofd->client : nullptr, .ino = ofd ? ofd->ino : 0, .ofd_id = s->ofd_id},
+                .file = {.client = ofd ? ofd->client : nullptr,
+                         .ino = ofd ? ofd->ino : 0,
+                         .ofd_id = s->ofd_id,
+                         .device = ofd ? ofd->device : 0},
                 .orig_local_idx = s->local_idx,
                 .status_flags = ofd ? ofd->status_flags : 0,
                 .offset = ofd ? ofd->offset : 0,

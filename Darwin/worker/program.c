@@ -823,6 +823,12 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
     if ((is_virtual ? darwin_vfd_fstat(source, &status) : fstat(source, &status)) != 0) {
         return errno;
     }
+    if (is_virtual) {
+        darwin_vfd_file file;
+        if (darwin_vfd_get_file(source, &file)) {
+            status.st_dev = fs_client_device(file.client);
+        }
+    }
     int error = darwin_client_sign_prepare(worker_process.broker, is_virtual ? -1 : source, &status, key.slice_offset,
                                            image->slice_size, image->size, &prepared, error_message);
     if (error) {

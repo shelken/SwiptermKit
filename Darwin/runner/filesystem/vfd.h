@@ -15,6 +15,7 @@ typedef struct darwin_vfd_file {
     struct fs_client *client;
     apfs_ino_t ino;
     uint32_t ofd_id;
+    dev_t device;
 } darwin_vfd_file;
 
 // Lets paths start from what only this process knows.

@@ -305,7 +305,7 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
         return -1;
     }
     struct stat info;
-    darwin_image_stat(&stat, node->mount->options.image_device, &info);
+    darwin_image_stat(&stat, node->mount->device, &info);
     attribute_set_t present = {
         .commonattr = list->commonattr & (common_attributes | (extended ? extended_attributes : 0)),
         .volattr = list->volattr & volume_attributes,
@@ -759,8 +759,9 @@ static int install(uint32_t ofd, const darwin_node *node, int flags) {
         fs_client_close(client_of(node), ofd);
         return finish(err);
     }
-    int fd = darwin_vfd_install(&(darwin_vfd_file){client_of(node), node->ino, ofd}, flags, (flags & O_CLOEXEC) != 0,
-                                (flags & O_CLOFORK) != 0);
+    int fd = darwin_vfd_install(
+        &(darwin_vfd_file){.client = client_of(node), .ino = node->ino, .ofd_id = ofd, .device = node->mount->device},
+        flags, (flags & O_CLOEXEC) != 0, (flags & O_CLOFORK) != 0);
     if (fd < 0) {
         int saved = errno;
         fs_client_close(client_of(node), ofd);

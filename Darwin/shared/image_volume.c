@@ -7,7 +7,7 @@
 void darwin_image_found(darwin_node *node, const apfs_stat *stat) {
     node->exists = true;
     node->ino = stat->ino;
-    darwin_image_stat(stat, node->mount->options.image_device, &node->host);
+    darwin_image_stat(stat, node->mount->device, &node->host);
 }
 
 uint32_t darwin_image_times(const struct timespec times[2], apfs_stat *stat) {

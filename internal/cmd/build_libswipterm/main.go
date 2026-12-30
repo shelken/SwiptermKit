@@ -41,6 +41,7 @@ const (
 
 type platform struct {
 	sdk               string
+	ffiTarget         string
 	target            string
 	cpu               string
 	slice             string
@@ -53,6 +54,7 @@ type platform struct {
 var platforms = []platform{
 	{
 		sdk:               "macosx",
+		ffiTarget:         "macos/arm64",
 		target:            "arm64-apple-macos" + macOSVersion,
 		cpu:               "apple-m1",
 		slice:             "macos-arm64",
@@ -63,6 +65,7 @@ var platforms = []platform{
 	},
 	{
 		sdk:               "iphoneos",
+		ffiTarget:         "ios/arm64",
 		target:            "arm64-apple-ios" + iosVersion,
 		cpu:               "apple-a7",
 		slice:             "ios-arm64",
@@ -72,6 +75,7 @@ var platforms = []platform{
 	},
 	{
 		sdk:               "iphonesimulator",
+		ffiTarget:         "ios/simulator/arm64",
 		target:            "arm64-apple-ios" + iosVersion + "-simulator",
 		cpu:               "apple-m1",
 		slice:             "ios-arm64-simulator",
@@ -141,7 +145,18 @@ func (h *fileHasher) sum(path string) (string, error) {
 
 func main() {
 	archive := flag.Bool("archive", false, "write the release archives of the frameworks")
+	sdk := flag.String("sdk", "", "build only for the platform of this SDK")
 	flag.Parse()
+	if *archive && *sdk != "" {
+		log.Fatal("-archive requires all SDKs")
+	}
+	partial := *sdk != ""
+	if partial {
+		platforms = common.Filter(platforms, func(platform platform) bool { return platform.sdk == *sdk })
+		if len(platforms) == 0 {
+			log.Fatal("unknown SDK ", *sdk)
+		}
+	}
 	var buildGroup errgroup.Group
 	buildGroup.Go(func() error {
 		err := prepareInputs()
@@ -152,16 +167,16 @@ func main() {
 		if err != nil {
 			return err
 		}
-		return tool.Run(exec.Command("go", "tool", "sing-ffi", "build", "libswipterm/ffi.json"))
+		return buildBindings(partial)
 	})
 	buildGroup.Go(func() error {
 		err := nativeKernel.fetch()
 		if err != nil {
 			return err
 		}
-		return buildKernel()
+		return buildKernel(partial)
 	})
-	buildGroup.Go(assembleDarwin)
+	buildGroup.Go(func() error { return assembleDarwin(partial) })
 	err := buildGroup.Wait()
 	if err != nil {
 		log.Fatal(err)
@@ -177,6 +192,117 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+func buildBindings(partial bool) error {
+	if !partial {
+		return tool.Run(exec.Command("go", "tool", "sing-ffi", "build", "libswipterm/ffi.json"))
+	}
+	target := platforms[0]
+	output := filepath.Join("Frameworks", frameworkName+".xcframework")
+	manifestPath := filepath.Join("Frameworks", "Package.swift")
+	_, statErr := os.Stat(filepath.Join(output, "Info.plist"))
+	if statErr != nil {
+		return tool.Run(exec.Command("go", "tool", "sing-ffi", "build", "libswipterm/ffi.json", "--target", target.ffiTarget))
+	}
+	err := os.MkdirAll(buildPath, 0o755)
+	if err != nil {
+		return err
+	}
+	backupDir, err := os.MkdirTemp(buildPath, ".preserve-"+frameworkName+"-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(backupDir)
+	preserved := filepath.Join(backupDir, frameworkName+".xcframework")
+	savedManifest, manifestErr := os.ReadFile(manifestPath)
+	err = os.Rename(output, preserved)
+	if err != nil {
+		return err
+	}
+	restore := true
+	defer func() {
+		if !restore {
+			return
+		}
+		_ = os.RemoveAll(output)
+		_ = os.Rename(preserved, output)
+		if manifestErr == nil {
+			_ = os.WriteFile(manifestPath, savedManifest, 0o644)
+		}
+	}()
+	err = tool.Run(exec.Command("go", "tool", "sing-ffi", "build", "libswipterm/ffi.json", "--target", target.ffiTarget))
+	if err != nil {
+		return err
+	}
+	newSlice := filepath.Join(output, target.slice)
+	preservedSlice := filepath.Join(preserved, target.slice)
+	if _, err := os.Stat(preservedSlice); err == nil {
+		err = os.RemoveAll(preservedSlice)
+		if err != nil {
+			return err
+		}
+		err = os.Rename(newSlice, preservedSlice)
+		if err != nil {
+			return err
+		}
+		err = os.RemoveAll(output)
+		if err != nil {
+			return err
+		}
+		err = os.Rename(preserved, output)
+		if err != nil {
+			return err
+		}
+		if manifestErr == nil {
+			err = os.WriteFile(manifestPath, savedManifest, 0o644)
+			if err != nil {
+				return err
+			}
+		}
+		restore = false
+		return nil
+	}
+	entries, err := os.ReadDir(preserved)
+	if err != nil {
+		return err
+	}
+	arguments := []string{"-create-xcframework"}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		sliceDir := filepath.Join(preserved, entry.Name())
+		arguments = append(arguments,
+			"-library", filepath.Join(sliceDir, "lib"+frameworkName+".a"),
+			"-headers", filepath.Join(sliceDir, "Headers"),
+		)
+	}
+	arguments = append(arguments,
+		"-library", filepath.Join(newSlice, "lib"+frameworkName+".a"),
+		"-headers", filepath.Join(newSlice, "Headers"),
+	)
+	merged := filepath.Join(backupDir, "merged.xcframework")
+	err = tool.Run(exec.Command("xcodebuild", append(arguments, "-output", merged)...))
+	if err != nil {
+		return err
+	}
+	err = os.RemoveAll(output)
+	if err != nil {
+		return err
+	}
+	err = os.Rename(merged, output)
+	if err != nil {
+		return err
+	}
+	if manifestErr == nil {
+		err = os.WriteFile(manifestPath, savedManifest, 0o644)
+		if err != nil {
+			return err
+		}
+	}
+	restore = false
+	return nil
 }
 
 func fetchGuest() error {
@@ -435,7 +561,7 @@ func writeObjectStamp(object string, signature string, hasher *fileHasher) error
 	return os.WriteFile(strings.TrimSuffix(object, ".o")+".sha256", []byte(current), 0o644)
 }
 
-func assembleDarwin() error {
+func assembleDarwin(partial bool) error {
 	var group errgroup.Group
 	jobs := strconv.Itoa((runtime.NumCPU() + len(platforms) - 1) / len(platforms))
 	for _, platform := range platforms {
@@ -448,11 +574,11 @@ func assembleDarwin() error {
 		return err
 	}
 	group.Go(func() error {
-		return assembleDarwinFramework(darwinName, []string{"libdarwin.a", "libdarwin-host.a"}, "swipterm-darwin-runner",
+		return assembleDarwinFramework(partial, darwinName, []string{"libdarwin.a", "libdarwin-host.a"}, "swipterm-darwin-runner",
 			"LibSwiptermDarwin.h", "LibSwiptermDarwinExtension.h", "darwin_signer.h")
 	})
 	group.Go(func() error {
-		return assembleDarwinFramework(workerName, []string{"libdarwin-worker.a"}, "libdarwin_runner.dylib", "darwin_worker.h")
+		return assembleDarwinFramework(partial, workerName, []string{"libdarwin-worker.a"}, "libdarwin_runner.dylib", "darwin_worker.h")
 	})
 	err = group.Wait()
 	if err != nil {
@@ -473,9 +599,10 @@ func assembleDarwin() error {
 	return nil
 }
 
-func assembleDarwinFramework(name string, libraries []string, resource string, headers ...string) error {
-	inputs := common.Map(headers, func(header string) string { return "Darwin/include/" + header })
-	for _, platform := range platforms {
+func assembleDarwinFramework(partial bool, name string, libraries []string, resource string, headers ...string) error {
+	headerPaths := common.Map(headers, func(header string) string { return "Darwin/include/" + header })
+	return updateXCFramework(name, partial, func(platform platform) ([]string, string) {
+		inputs := slices.Clone(headerPaths)
 		directory := filepath.Join(buildPath, platform.sdk)
 		for _, library := range libraries {
 			inputs = append(inputs, filepath.Join(directory, library))
@@ -483,8 +610,8 @@ func assembleDarwinFramework(name string, libraries []string, resource string, h
 		if hasDarwinResource(platform, resource) {
 			inputs = append(inputs, filepath.Join(directory, resource))
 		}
-	}
-	return updateXCFramework(name, inputs, "", func(platform platform) (string, error) {
+		return inputs, ""
+	}, func(platform platform) (string, error) {
 		directory := filepath.Join(buildPath, platform.sdk)
 		objects := common.Map(libraries, func(library string) string { return filepath.Join(directory, library) })
 		return createFramework(name, platform, objects, func(contents, resources string) error {
@@ -579,61 +706,120 @@ func createFramework(name string, platform platform, objects []string, populate 
 	return framework, nil
 }
 
-// updateXCFramework writes Frameworks/<name>.xcframework unless it was made from the same inputs.
-func updateXCFramework(name string, inputs []string, signature string, create func(platform platform) (string, error)) error {
+// updateXCFramework writes Frameworks/<name>.xcframework unless the requested slices were made from the same inputs.
+func updateXCFramework(
+	name string,
+	partial bool,
+	platformInputs func(platform platform) ([]string, string),
+	create func(platform platform) (string, error),
+) error {
 	output := "Frameworks/" + name + ".xcframework"
-	digest := sha256.New()
-	fmt.Fprintf(digest, "%+v\n%s\n%s\n", platforms, signature, infoPlist.Root)
 	hasher := newFileHasher()
-	for _, input := range inputs {
-		sum, err := hasher.sum(input)
-		if err != nil {
-			return err
+	digests := make([]string, len(platforms))
+	stamps := make([]string, len(platforms))
+	needsRebuild := make([]bool, len(platforms))
+	anyRebuild := false
+	for index, platform := range platforms {
+		inputs, signature := platformInputs(platform)
+		digest := sha256.New()
+		fmt.Fprintf(digest, "%+v\n%s\n%s\n", platform, signature, infoPlist.Root)
+		for _, input := range inputs {
+			sum, err := hasher.sum(input)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(digest, "%s=%s\n", input, sum)
 		}
-		fmt.Fprintf(digest, "%s=%s\n", input, sum)
+		digests[index] = hex.EncodeToString(digest.Sum(nil))
+		stamps[index] = filepath.Join(buildPath, platform.sdk, name+".sha256")
+		slicePath := filepath.Join(output, platform.slice, name+".framework")
+		if _, err := os.Stat(slicePath); err != nil || readString(stamps[index]) != digests[index] {
+			needsRebuild[index] = true
+			anyRebuild = true
+		}
 	}
-	current := hex.EncodeToString(digest.Sum(nil))
-	stamp := filepath.Join(buildPath, name+".sha256")
-	if _, err := os.Stat(output); err == nil && readString(stamp) == current {
+	canReplace := hasAllSlices(output, platforms) && (partial || hasExactSlices(output, platforms))
+	if !anyRebuild && canReplace {
 		return nil
 	}
-	err := os.RemoveAll(stamp)
-	if err != nil {
-		return err
+	if !canReplace {
+		for index := range needsRebuild {
+			needsRebuild[index] = true
+		}
+	}
+	for index := range platforms {
+		if needsRebuild[index] {
+			err := os.RemoveAll(stamps[index])
+			if err != nil {
+				return err
+			}
+		}
 	}
 	frameworks := make([]string, len(platforms))
 	var group errgroup.Group
 	for index, platform := range platforms {
+		if !needsRebuild[index] {
+			continue
+		}
 		group.Go(func() (err error) {
 			frameworks[index], err = create(platform)
 			return
 		})
 	}
-	err = group.Wait()
+	err := group.Wait()
 	if err != nil {
 		return err
 	}
-	if hasSlices(output) {
-		err = replaceSlices(output, frameworks)
+	if canReplace {
+		err = replaceSlices(output, platforms, frameworks)
+	} else if partial {
+		err = mergeXCFramework(output, name, platforms, frameworks)
 	} else {
 		err = createXCFramework(output, frameworks)
 	}
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(stamp, []byte(current), 0o644)
+	for index := range platforms {
+		if !needsRebuild[index] {
+			continue
+		}
+		err = os.MkdirAll(filepath.Dir(stamps[index]), 0o755)
+		if err != nil {
+			return err
+		}
+		err = os.WriteFile(stamps[index], []byte(digests[index]), 0o644)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func hasSlices(output string) bool {
+func hasAllSlices(output string, wanted []platform) bool {
+	if _, err := os.Stat(filepath.Join(output, "Info.plist")); err != nil {
+		return false
+	}
 	entries, err := os.ReadDir(output)
-	return err == nil && len(entries) == 1+len(platforms) && common.All(platforms, func(platform platform) bool {
-		return slices.ContainsFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == platform.slice })
+	if err != nil {
+		return false
+	}
+	return common.All(wanted, func(platform platform) bool {
+		return slices.ContainsFunc(entries, func(entry os.DirEntry) bool { return entry.IsDir() && entry.Name() == platform.slice })
 	})
 }
 
-func replaceSlices(output string, frameworks []string) error {
+func hasExactSlices(output string, wanted []platform) bool {
+	entries, err := os.ReadDir(output)
+	return err == nil && len(entries) == 1+len(wanted) && hasAllSlices(output, wanted)
+}
+
+func replaceSlices(output string, targetPlatforms []platform, frameworks []string) error {
 	for index, framework := range frameworks {
-		destination := filepath.Join(output, platforms[index].slice, filepath.Base(framework))
+		if framework == "" {
+			continue
+		}
+		destination := filepath.Join(output, targetPlatforms[index].slice, filepath.Base(framework))
 		err := os.RemoveAll(destination)
 		if err != nil {
 			return err
@@ -644,6 +830,48 @@ func replaceSlices(output string, frameworks []string) error {
 		}
 	}
 	return nil
+}
+
+func mergeXCFramework(output string, name string, updated []platform, frameworks []string) error {
+	var combined []string
+	entries, readErr := os.ReadDir(output)
+	var preserveDir string
+	if readErr == nil {
+		var err error
+		preserveDir, err = os.MkdirTemp(buildPath, ".preserve-"+name+"-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(preserveDir)
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			if slices.ContainsFunc(updated, func(platform platform) bool { return platform.slice == entry.Name() }) {
+				continue
+			}
+			existing := filepath.Join(output, entry.Name(), name+".framework")
+			if _, err := os.Stat(existing); err != nil {
+				continue
+			}
+			copied := filepath.Join(preserveDir, entry.Name(), name+".framework")
+			err = os.MkdirAll(filepath.Dir(copied), 0o755)
+			if err != nil {
+				return err
+			}
+			err = tool.Run(exec.Command("cp", "-Rc", existing, copied))
+			if err != nil {
+				return err
+			}
+			combined = append(combined, copied)
+		}
+	}
+	for _, framework := range frameworks {
+		if framework != "" {
+			combined = append(combined, framework)
+		}
+	}
+	return createXCFramework(output, combined)
 }
 
 func createXCFramework(output string, frameworks []string) error {

@@ -28,20 +28,20 @@ var kernelRuntimeSources = []string{
 
 var kernelFlags = []string{"-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"}
 
-func buildKernel() error {
+func buildKernel(partial bool) error {
 	archive := filepath.Join(buildPath, nativeKernel.files[0])
 	inputs, err := glob(kernelRuntimePath+"/*", kernelRuntimePath+"/include/*")
 	if err != nil {
 		return err
 	}
 	inputs = append(common.Filter(inputs, func(path string) bool { return filepath.Ext(path) != "" }), archive)
-	signature := []string{strings.Join(kernelFlags, " ")}
+	sdkVersions := make(map[string]string, len(platforms))
 	for _, platform := range platforms {
 		sdkVersion, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-version"))
 		if err != nil {
 			return err
 		}
-		signature = append(signature, sdkVersion)
+		sdkVersions[platform.sdk] = sdkVersion
 	}
 	extract := sync.OnceValue(func() error {
 		err := os.MkdirAll(kernelPath, 0o755)
@@ -50,7 +50,9 @@ func buildKernel() error {
 		}
 		return tool.Run(exec.Command("tar", "-xf", archive, "-C", kernelPath))
 	})
-	return updateXCFramework(kernelFrameworkName, inputs, strings.Join(signature, "\n"), func(platform platform) (string, error) {
+	return updateXCFramework(kernelFrameworkName, partial, func(platform platform) ([]string, string) {
+		return inputs, strings.Join(kernelFlags, " ") + "\n" + sdkVersions[platform.sdk]
+	}, func(platform platform) (string, error) {
 		err := extract()
 		if err != nil {
 			return "", err

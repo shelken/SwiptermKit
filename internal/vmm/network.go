@@ -2,8 +2,7 @@ package vmm
 
 /*
 #cgo CFLAGS: -std=gnu2x -I${SRCDIR}/../../VMM/host
-#cgo ios,!iossimulator LDFLAGS: ${SRCDIR}/../../build/iphoneos/libvmm.a
-#cgo iossimulator LDFLAGS: ${SRCDIR}/../../build/iphonesimulator/libvmm.a
+#cgo ios LDFLAGS: ${SRCDIR}/../../build/iphoneos/libvmm.a
 #cgo macos LDFLAGS: ${SRCDIR}/../../build/macosx/libvmm.a
 #cgo darwin,!ios,!macos LDFLAGS: ${SRCDIR}/../../build/macosx/libvmm.a
 #cgo LDFLAGS: -larchive -lz

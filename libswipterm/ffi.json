@@ -13,7 +13,7 @@
       "type": "apple",
       "ios_version": "15.0",
       "macos_version": "14.0",
-      "targets": ["macos/arm64", "ios/arm64", "ios/simulator/arm64"],
+      "targets": ["macos/arm64", "ios/arm64"],
       "output": "../Frameworks"
     }
   ]

@@ -73,16 +73,6 @@ var platforms = []platform{
 		minimumVersionKey: "MinimumOSVersion",
 		minimumVersion:    iosVersion,
 	},
-	{
-		sdk:               "iphonesimulator",
-		ffiTarget:         "ios/simulator/arm64",
-		target:            "arm64-apple-ios" + iosVersion + "-simulator",
-		cpu:               "apple-m1",
-		slice:             "ios-arm64-simulator",
-		bundlePlatform:    "iPhoneSimulator",
-		minimumVersionKey: "MinimumOSVersion",
-		minimumVersion:    iosVersion,
-	},
 }
 
 var infoPlist = template.Must(template.New("Info.plist").Parse(`<?xml version="1.0" encoding="UTF-8"?>
@@ -607,25 +597,18 @@ func assembleDarwinFramework(partial bool, name string, libraries []string, reso
 		for _, library := range libraries {
 			inputs = append(inputs, filepath.Join(directory, library))
 		}
-		if hasDarwinResource(platform, resource) {
-			inputs = append(inputs, filepath.Join(directory, resource))
-		}
-		return inputs, ""
+		return append(inputs, filepath.Join(directory, resource)), ""
 	}, func(platform platform) (string, error) {
 		directory := filepath.Join(buildPath, platform.sdk)
 		objects := common.Map(libraries, func(library string) string { return filepath.Join(directory, library) })
 		return createFramework(name, platform, objects, func(contents, resources string) error {
 			err := writeDarwinModule(name, contents, headers...)
-			if err != nil || !hasDarwinResource(platform, resource) {
+			if err != nil {
 				return err
 			}
 			return tool.CopyFile(filepath.Join(directory, resource), filepath.Join(resources, resource), 0o755)
 		})
 	})
-}
-
-func hasDarwinResource(platform platform, resource string) bool {
-	return platform.sdk != "iphonesimulator" || resource != "swipterm-darwin-runner"
 }
 
 func writeDarwinModule(name string, contents string, headers ...string) error {

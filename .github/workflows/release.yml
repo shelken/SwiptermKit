@@ -107,7 +107,6 @@ jobs:
           path: |
             build/macosx
             build/iphoneos
-            build/iphonesimulator
             ${{ steps.xcode.outputs.cache }}llvm.cas.builtin.default
           key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.guest.outputs.binary_tag }}
           restore-keys: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-

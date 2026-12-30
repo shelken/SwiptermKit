@@ -2,7 +2,6 @@ ROOT := $(abspath ..)
 SDK ?= macosx
 TARGET_macosx := arm64-apple-macos14.0
 TARGET_iphoneos := arm64-apple-ios15.0
-TARGET_iphonesimulator := arm64-apple-ios15.0-simulator
 BUILD := $(ROOT)/build/$(SDK)
 OUT := $(BUILD)/darwin
 CC := xcrun --sdk $(SDK) clang -target $(TARGET_$(SDK))
@@ -47,10 +46,7 @@ HOST_OBJECTS := $(foreach source,$(HOST),$(call object,$(source)))
 HOST_LIB := $(BUILD)/libdarwin-host.a
 
 .PHONY: all cli workers
-all: $(LIB)
-ifneq ($(SDK),iphonesimulator)
-all: $(BINARY)
-endif
+all: $(LIB) $(BINARY)
 cli: all workers $(BUILD)/darwin_run $(BUILD)/darwin_worker $(BUILD)/Frameworks/libdarwin_runner.dylib
 
 define compile

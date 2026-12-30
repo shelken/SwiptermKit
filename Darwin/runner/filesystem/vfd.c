@@ -1008,7 +1008,34 @@ void darwin_vfd_close_all(bool only_close_on_exec) {
     }
 }
 
-int darwin_vfd_list(int *fds_out, int capacity) {
+#ifdef DARWIN_WORKER
+#pragma push_macro("calloc")
+#pragma push_macro("free")
+#undef calloc
+#undef free
+
+static void *host_calloc(size_t count, size_t size) {
+    return calloc(count, size);
+}
+
+static void host_free(void *ptr) {
+    free(ptr);
+}
+
+#pragma pop_macro("free")
+#pragma pop_macro("calloc")
+#else
+static void *host_calloc(size_t count, size_t size) {
+    return calloc(count, size);
+}
+
+static void host_free(void *ptr) {
+    free(ptr);
+}
+#endif
+
+// Returns the count of all, of which it stores as many as fit.
+static int list_virtual(int *fds_out, int capacity) {
     int count = 0;
     os_unfair_lock_lock(&vfd_lock);
     for (int fd = 0; fd <= vfd_high; ++fd) {
@@ -1021,6 +1048,25 @@ int darwin_vfd_list(int *fds_out, int capacity) {
     }
     os_unfair_lock_unlock(&vfd_lock);
     return count;
+}
+
+int darwin_vfd_snapshot(int **fds_out) {
+    int *fds = nullptr;
+    int capacity = 0;
+    for (;;) {
+        int count = list_virtual(fds, capacity);
+        if (count <= capacity) {
+            *fds_out = fds;
+            return count;
+        }
+        host_free(fds);
+        fds = host_calloc((size_t)count, sizeof(*fds));
+        if (!fds) {
+            *fds_out = nullptr;
+            return -1;
+        }
+        capacity = count;
+    }
 }
 
 // MARK: - Data I/O
@@ -2206,32 +2252,6 @@ struct darwin_vfd_saved {
         uint8_t fd_flags;
     } items[];
 };
-
-#ifdef DARWIN_WORKER
-#pragma push_macro("calloc")
-#pragma push_macro("free")
-#undef calloc
-#undef free
-
-static void *host_calloc(size_t count, size_t size) {
-    return calloc(count, size);
-}
-
-static void host_free(void *ptr) {
-    free(ptr);
-}
-
-#pragma pop_macro("free")
-#pragma pop_macro("calloc")
-#else
-static void *host_calloc(size_t count, size_t size) {
-    return calloc(count, size);
-}
-
-static void host_free(void *ptr) {
-    free(ptr);
-}
-#endif
 
 darwin_vfd_saved *darwin_vfd_save_for_replace(void) {
     drain_all();

@@ -243,21 +243,26 @@ int darwin_member_fds(pid_t pid, darwin_fd_info **out) {
         }
     }
     if (self) {
-        int virtual_count = darwin_vfd_list(nullptr, 0);
+        int *virtual_fds;
+        int virtual_count = darwin_vfd_snapshot(&virtual_fds);
         if (virtual_count > 0) {
-            int *virtual_fds = calloc((size_t)virtual_count, sizeof(int));
-            darwin_fd_info *grown =
-                virtual_fds ? realloc(files, (size_t)(visible + virtual_count) * sizeof(*files)) : nullptr;
-            if (grown) {
-                files = *out = grown;
-                int got = darwin_vfd_list(virtual_fds, virtual_count);
-                for (int i = 0; i < got; ++i) {
-                    files[visible++] = (darwin_fd_info){.fd = virtual_fds[i], .type = XNU_PROX_FDTYPE_VNODE};
-                }
-                qsort(files, (size_t)visible, sizeof(*files), fd_info_compare);
-            }
-            free(virtual_fds);
+            *out = reallocf(files, (size_t)(visible + virtual_count) * sizeof(*files));
+        } else if (virtual_count < 0) {
+            free(files);
+            *out = nullptr;
         }
+        files = *out;
+        if (!files) {
+            free(virtual_fds);
+            return -1;
+        }
+        for (int i = 0; i < virtual_count; ++i) {
+            files[visible++] = (darwin_fd_info){.fd = virtual_fds[i], .type = XNU_PROX_FDTYPE_VNODE};
+        }
+        if (virtual_count > 0) {
+            qsort(files, (size_t)visible, sizeof(*files), fd_info_compare);
+        }
+        free(virtual_fds);
     }
     errno = saved;
     return visible;

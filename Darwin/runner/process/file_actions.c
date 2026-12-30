@@ -239,34 +239,32 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
     size_t action_count = list ? list->count : 0;
     *files = (darwin_spawn_files){.dirfd = AT_FDCWD};
 
-    int virtual_count = darwin_vfd_list(nullptr, 0);
-    size_t file_cap = (size_t)(virtual_count > 0 ? virtual_count : 0) + action_count;
+    int *virtual_fds;
+    int virtual_count = darwin_vfd_snapshot(&virtual_fds);
+    if (virtual_count < 0) {
+        return ENOMEM;
+    }
+    size_t file_cap = (size_t)virtual_count + action_count;
     if (file_cap > 0) {
         files->files = calloc(file_cap, sizeof(*files->files));
         if (!files->files) {
+            free(virtual_fds);
             return ENOMEM;
         }
     }
-    if (virtual_count > 0) {
-        int *virtual_fds = calloc((size_t)virtual_count, sizeof(int));
-        if (!virtual_fds) {
-            return ENOMEM;
+    for (int i = 0; i < virtual_count; ++i) {
+        int flags = darwin_vfd_get_fd_flags(virtual_fds[i]);
+        if (flags >= 0) {
+            set_file(files, virtual_fds[i], virtual_fds[i]);
+            *find_file(files, virtual_fds[i]) = (darwin_spawn_file){
+                .target = virtual_fds[i],
+                .source = virtual_fds[i],
+                .close_on_exec = (flags & FD_CLOEXEC) != 0,
+                .untouched = true,
+            };
         }
-        int got = darwin_vfd_list(virtual_fds, virtual_count);
-        for (int i = 0; i < got; ++i) {
-            int flags = darwin_vfd_get_fd_flags(virtual_fds[i]);
-            if (flags >= 0) {
-                set_file(files, virtual_fds[i], virtual_fds[i]);
-                *find_file(files, virtual_fds[i]) = (darwin_spawn_file){
-                    .target = virtual_fds[i],
-                    .source = virtual_fds[i],
-                    .close_on_exec = (flags & FD_CLOEXEC) != 0,
-                    .untouched = true,
-                };
-            }
-        }
-        free(virtual_fds);
     }
+    free(virtual_fds);
     if (!list || !list->count) {
         return 0;
     }

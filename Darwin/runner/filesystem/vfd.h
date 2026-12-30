@@ -104,7 +104,8 @@ bool darwin_vfd_locate(const darwin_mounts *mounts, int fd, bool need_path, darw
 bool darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *file, bool need_path,
                             darwin_node *node);
 
-int darwin_vfd_list(int *fds_out, int capacity);
+// The virtual descriptors in ascending order, on the heap of the host. Returns -1 without memory.
+int darwin_vfd_snapshot(int **fds_out);
 
 short darwin_vfd_poll_events(int fd, short events);
 

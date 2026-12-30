@@ -28,13 +28,14 @@ static void client_close(client *peer) {
 }
 
 static int mount_directory(darwin_container *container, ipc_packet *packet) {
-    const char *source = ipc_string(packet);
-    const char *path = ipc_string(packet);
-    if (!source || !path) {
+    const int *flags = ipc_take(packet, sizeof(*flags));
+    const char *source = flags ? ipc_string(packet) : nullptr;
+    const char *path = source ? ipc_string(packet) : nullptr;
+    if (!path) {
         return EINVAL;
     }
     darwin_mount_options options = {
-        .flags = MNT_RDONLY | MNT_NOSUID,
+        .flags = (*flags & (MNT_RDONLY | MNT_DONTBROWSE)) | MNT_NOSUID,
         .metadata = DARWIN_METADATA_NONE,
         .owner = (uid_t)(packet->header.id >> 32),
         .removable = true,

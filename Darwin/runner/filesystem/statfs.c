@@ -6,6 +6,7 @@
 #include "runner/services/control.h"
 #include "runner/shim.h"
 #include "shared/descriptors.h"
+#include "shared/fs_client.h"
 #include "shared/ipc.h"
 #include "shared/volume.h"
 
@@ -29,8 +30,9 @@ static int mount_request(ipc_packet *request, pid_t *busy) {
     return 0;
 }
 
-static int mount_directory(const char *source, const char *path, uid_t owner, dev_t device) {
+static int mount_directory(const char *source, const char *path, uid_t owner, dev_t device, int flags) {
     ipc_packet request = {.header = {.kind = IPC_MOUNT, .id = (uint32_t)device | (uint64_t)owner << 32}};
+    ipc_append(&request, &flags, sizeof(flags));
     ipc_add_string(&request, source);
     ipc_add_string(&request, path);
     return mount_request(&request, nullptr);
@@ -41,6 +43,9 @@ static int unmount_volume(const char *path, int flags, pid_t *busy) {
     dev_t device = darwin_mount_device(path, flags);
     if (device == -1) {
         return -1;
+    }
+    for (fs_client *client = fs_client_next(nullptr); client != nullptr; client = fs_client_next(client)) {
+        fs_client_drain_async(client);
     }
     uint64_t id = (uint32_t)device | (uint64_t)(flags & MNT_FORCE) << 32;
     return mount_request(&(ipc_packet){.header = {.kind = IPC_UNMOUNT, .id = id}}, busy);
@@ -57,8 +62,8 @@ static void statfs_place(const darwin_mount *mount, struct statfs *info) {
     strlcpy(info->f_mntonname, guest_display(mount->guest), sizeof(info->f_mntonname));
     snprintf(info->f_mntfromname, sizeof(info->f_mntfromname), "/dev/disk%u", (unsigned)mount->device);
     info->f_fsid = (fsid_t){.val = {(int32_t)mount->device, 0}};
-    info->f_flags &= ~(uint32_t)(MNT_ROOTFS | MNT_RDONLY | MNT_NOSUID);
-    info->f_flags |= mount->options.flags & (MNT_RDONLY | MNT_NOSUID);
+    info->f_flags &= ~(uint32_t)(MNT_ROOTFS | MNT_RDONLY | MNT_NOSUID | MNT_DONTBROWSE);
+    info->f_flags |= mount->options.flags & (MNT_RDONLY | MNT_NOSUID | MNT_DONTBROWSE);
     if (mount->guest[0] == '\0') {
         info->f_flags |= MNT_ROOTFS;
     }

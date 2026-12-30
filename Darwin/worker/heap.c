@@ -273,6 +273,8 @@ static void *allocate_mapping(size_t size, size_t alignment) {
     os_unfair_lock_lock(&state()->lock);
     mapping->next = state()->mappings;
     state()->mappings = mapping;
+    ++state()->mapping_count;
+    state()->mapped += size;
     os_unfair_lock_unlock(&state()->lock);
     return address;
 }
@@ -419,6 +421,8 @@ void guest_free(void *pointer) {
     heap_mapping **link = find_mapping(pointer), *mapping = *link;
     if (mapping) {
         *link = mapping->next;
+        --state()->mapping_count;
+        state()->mapped -= mapping->size;
     }
     os_unfair_lock_unlock(&state()->lock);
     if (!mapping) {
@@ -684,7 +688,78 @@ static boolean_t zone_claimed_address(malloc_zone_t *, void *pointer) {
     return arena_contains(pointer);
 }
 
-static kern_return_t zone_enumerator(task_t, void *, unsigned, vm_address_t, memory_reader_t, vm_range_recorder_t) {
+static size_t next_span(const heap_chunk *chunk, size_t index) {
+    const heap_span *span = &chunk->spans[index];
+    return index + (span_used(chunk, index) && span->kind == SPAN_LARGE ? MAX(span->length, 1) : 1);
+}
+
+static void enumerate_small(const heap_span *span, void *context, vm_range_recorder_t recorder) {
+    enum : size_t { OBJECTS = HEAP_SPAN_SIZE / ALIGNMENT };
+    uint64_t freed[OBJECTS / 64] = {};
+    vm_range_t ranges[64];
+    unsigned count = 0;
+    uint8_t *data = span_data(span);
+    size_t size = class_size(span->class);
+    for (uint8_t *object = span->freed; object; memcpy(&object, object, sizeof(uint8_t *))) {
+        size_t index = (size_t)(object - data) / size;
+        freed[index / 64] |= 1ull << (index % 64);
+    }
+    for (size_t index = 0; index < span->fresh; ++index) {
+        if (freed[index / 64] >> (index % 64) & 1) {
+            continue;
+        }
+        ranges[count++] = (vm_range_t){.address = (vm_address_t)(data + index * size), .size = size};
+        if (count == sizeof(ranges) / sizeof(*ranges)) {
+            recorder(mach_task_self(), context, MALLOC_PTR_IN_USE_RANGE_TYPE, ranges, count);
+            count = 0;
+        }
+    }
+    if (count) {
+        recorder(mach_task_self(), context, MALLOC_PTR_IN_USE_RANGE_TYPE, ranges, count);
+    }
+}
+
+static void enumerate_region(void *address, size_t size, unsigned types, void *context, vm_range_recorder_t recorder) {
+    vm_range_t range = {.address = (vm_address_t)address, .size = size};
+    if (types) {
+        recorder(mach_task_self(), context, types, &range, 1);
+    }
+}
+
+// The caller holds the lock of the zone, as for the zones of macOS.
+static kern_return_t zone_enumerator(task_t task, void *context, unsigned types, vm_address_t, memory_reader_t,
+                                     vm_range_recorder_t recorder) {
+    if (task && task != mach_task_self()) {
+        return KERN_NOT_SUPPORTED;
+    }
+    const heap_state *heap = state();
+    unsigned block = types & (MALLOC_PTR_IN_USE_RANGE_TYPE | MALLOC_PTR_REGION_RANGE_TYPE);
+    for (size_t position = 0; position < heap->chunk_count; ++position) {
+        if (!heap->chunks[position]) {
+            continue;
+        }
+        heap_chunk *chunk = chunk_at(position);
+        enumerate_region(chunk, HEADER_SPANS * HEAP_SPAN_SIZE, types & MALLOC_ADMIN_REGION_RANGE_TYPE, context,
+                         recorder);
+        for (size_t index = HEADER_SPANS; index < chunk->fresh; index = next_span(chunk, index)) {
+            const heap_span *span = &chunk->spans[index];
+            if (!span_used(chunk, index)) {
+                continue;
+            }
+            if (span->kind == SPAN_LARGE) {
+                enumerate_region(span_data(span), span->length * HEAP_SPAN_SIZE, block, context, recorder);
+            } else if (span->kind == SPAN_SMALL) {
+                enumerate_region(span_data(span), HEAP_SPAN_SIZE, types & MALLOC_PTR_REGION_RANGE_TYPE, context,
+                                 recorder);
+                if (types & MALLOC_PTR_IN_USE_RANGE_TYPE) {
+                    enumerate_small(span, context, recorder);
+                }
+            }
+        }
+    }
+    for (const heap_mapping *mapping = heap->mappings; mapping; mapping = mapping->next) {
+        enumerate_region(mapping->address, mapping->size, block, context, recorder);
+    }
     return KERN_SUCCESS;
 }
 
@@ -715,9 +790,30 @@ static void zone_force_unlock(malloc_zone_t *) {
 }
 
 static void zone_statistics(malloc_zone_t *, malloc_statistics_t *stats) {
-    if (stats) {
-        *stats = (malloc_statistics_t){};
+    const heap_state *heap = state();
+    *stats = (malloc_statistics_t){
+        .blocks_in_use = heap->mapping_count,
+        .size_in_use = heap->mapped,
+        .size_allocated = heap->mapped,
+    };
+    for (size_t position = 0; position < heap->chunk_count; ++position) {
+        if (!heap->chunks[position]) {
+            continue;
+        }
+        const heap_chunk *chunk = chunk_at(position);
+        stats->size_allocated += HEAP_CHUNK_SIZE;
+        for (size_t index = HEADER_SPANS; index < chunk->fresh; index = next_span(chunk, index)) {
+            const heap_span *span = &chunk->spans[index];
+            if (span_used(chunk, index) && span->kind == SPAN_LARGE) {
+                ++stats->blocks_in_use;
+                stats->size_in_use += span->length * HEAP_SPAN_SIZE;
+            } else if (span_used(chunk, index) && span->kind == SPAN_SMALL) {
+                stats->blocks_in_use += span->used;
+                stats->size_in_use += span->used * class_size(span->class);
+            }
+        }
     }
+    stats->max_size_in_use = stats->size_allocated;
 }
 
 static boolean_t zone_locked(malloc_zone_t *) {

@@ -32,6 +32,8 @@ typedef struct {
     bool chunks[HEAP_CHUNKS];
     uint32_t chunk_count;
     heap_mapping *mappings;
+    unsigned mapping_count;
+    size_t mapped;
     heap_shard shards[HEAP_SHARDS];
 } heap_state;
 

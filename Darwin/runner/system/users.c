@@ -17,8 +17,10 @@ struct static_records {
     struct passwd passwd;
     char passwd_buffer[2048];
     struct group group;
-    char group_buffer[2048];
-    char *group_members[64];
+    alignas(char *) char group_buffer[2048];
+    // Holds a group that does not fit in group_buffer.
+    char *large_group;
+    size_t large_group_size;
     size_t passwd_cursor;
     size_t group_cursor;
 };
@@ -172,6 +174,38 @@ static int group_out(const group_entry *group, struct group *out, char **members
     return 0;
 }
 
+static size_t group_strings(const group_entry *group) {
+    size_t size = strlen(group->name) + 3 + strlen(group->members) + 1;
+    return (size + sizeof(char *) - 1) & ~(sizeof(char *) - 1);
+}
+
+static int group_fill(const group_entry *group, struct group *out, char *buffer, size_t size) {
+    size_t offset = group_strings(group);
+    return offset >= size ? ERANGE
+                          : group_out(group, out, (char **)(buffer + offset), (size - offset) / sizeof(char *), buffer,
+                                      offset);
+}
+
+static int group_keep(const group_entry *group) {
+    size_t members = 2;
+    for (const char *next = group->members; (next = strchr(next, ',')); ++next) {
+        ++members;
+    }
+    size_t size = group_strings(group) + members * sizeof(char *);
+    if (size <= sizeof(records.group_buffer)) {
+        return group_fill(group, &records.group, records.group_buffer, sizeof(records.group_buffer));
+    }
+    if (size > records.large_group_size) {
+        char *buffer = realloc(records.large_group, size);
+        if (!buffer) {
+            return ENOMEM;
+        }
+        records.large_group = buffer;
+        records.large_group_size = size;
+    }
+    return group_fill(group, &records.group, records.large_group, records.large_group_size);
+}
+
 static const group_entry *group_query(const struct darwin_directory *directory, const query *request) {
     switch (request->kind) {
     case QUERY_NAME:
@@ -187,14 +221,12 @@ static const group_entry *group_query(const struct darwin_directory *directory, 
 static struct group *group_static(const query *request) {
     const struct darwin_directory *directory = darwin_directory_lock(&darwin_runtime);
     const group_entry *group = group_query(directory, request);
-    bool found = group != nullptr && group_out(group, &records.group, records.group_members,
-                                               sizeof(records.group_members) / sizeof(records.group_members[0]),
-                                               records.group_buffer, sizeof(records.group_buffer)) == 0;
-    if (group == nullptr && directory->error != 0) {
-        errno = directory->error;
+    int error = group ? group_keep(group) : directory->error;
+    if (error) {
+        errno = error;
     }
     darwin_directory_unlock(&darwin_runtime);
-    return found ? &records.group : nullptr;
+    return group && !error ? &records.group : nullptr;
 }
 
 static int group_reentrant(const query *request, struct group *out, char *buffer, size_t size, struct group **result) {
@@ -203,11 +235,7 @@ static int group_reentrant(const query *request, struct group *out, char *buffer
     int error = group == nullptr ? directory->error : 0;
     *result = nullptr;
     if (group != nullptr) {
-        size_t strings = strlen(group->name) + 3 + strlen(group->members) + 1;
-        size_t offset = (strings + sizeof(char *) - 1) & ~(sizeof(char *) - 1);
-        error = offset >= size ? ERANGE
-                               : group_out(group, out, (char **)(buffer + offset), (size - offset) / sizeof(char *),
-                                           buffer, offset);
+        error = group_fill(group, out, buffer, size);
         *result = error == 0 ? out : nullptr;
     }
     darwin_directory_unlock(&darwin_runtime);

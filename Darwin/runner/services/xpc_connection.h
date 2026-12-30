@@ -47,6 +47,10 @@ typedef struct {
     uuid_t instance;
     uid_t uid;
     xpc_object_t bs_checkin;
+    // What the peer must satisfy, set before the activation.
+    xpc_object_t requirement;
+    // Whether the requirement comes from the listener, which drops messages instead of reporting them.
+    bool drops;
     xpc_connection_t registration;
 
     dispatch_queue_t send_queue;
@@ -64,11 +68,18 @@ typedef struct {
     darwin_conn_identity remote;
 } darwin_conn;
 
+// Makes an object of Objective-C that calls `release` when the last reference to it is gone.
+id darwin_attachment_create(void *data, void (*release)(void *data));
+void *darwin_attachment_data(id holder);
+
 darwin_conn *darwin_conn_of(xpc_connection_t object);
 // Applies the target queue and the QoS classes of a client to its queue.
 void darwin_conn_retarget(darwin_conn *c);
 darwin_conn *darwin_conn_inactive(xpc_connection_t connection, const char *message);
 [[noreturn]] void darwin_conn_bug(const char *message);
+// Takes the requirement.
+void darwin_conn_require(darwin_conn *c, xpc_object_t requirement);
+bool darwin_conn_accepts(xpc_connection_t connection, darwin_conn *c);
 darwin_conn_identity darwin_conn_identify(pid_t pid);
 darwin_conn_identity darwin_conn_identify_host(pid_t host_pid);
 

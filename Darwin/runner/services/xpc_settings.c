@@ -121,29 +121,60 @@ static int shim_xpc_connection_set_peer_code_signing_requirement(xpc_connection_
     return 0;
 }
 DARWIN_SHIM(xpc_connection_set_peer_code_signing_requirement)
-DARWIN_SHIM_AS(xpc_connection_set_peer_entitlement_exists_requirement,
-               shim_xpc_connection_set_peer_code_signing_requirement)
+
+static int require_entitlement(xpc_connection_t connection, const char *entitlement, xpc_object_t value) {
+    if (!entitlement || !*entitlement) {
+        return EINVAL;
+    }
+    xpc_object_t requirement = xpc_dictionary_create(nullptr, nullptr, 0);
+    xpc_dictionary_set_string(requirement, "entitlement", entitlement);
+    if (value) {
+        xpc_dictionary_set_value(requirement, "value", value);
+    }
+    darwin_conn_require(darwin_conn_of(connection), requirement);
+    return 0;
+}
+
+static int shim_xpc_connection_set_peer_entitlement_exists_requirement(xpc_connection_t connection,
+                                                                       const char *entitlement) {
+    return require_entitlement(connection, entitlement, nullptr);
+}
+DARWIN_SHIM(xpc_connection_set_peer_entitlement_exists_requirement)
 
 static int shim_xpc_connection_set_peer_entitlement_matches_value_requirement(xpc_connection_t connection,
                                                                               const char *entitlement,
                                                                               xpc_object_t value) {
     xpc_type_t type = value ? xpc_get_type(value) : nullptr;
-    if (!entitlement || !*entitlement || (type != XPC_TYPE_BOOL && type != XPC_TYPE_STRING && type != XPC_TYPE_INT64)) {
+    if (type != XPC_TYPE_BOOL && type != XPC_TYPE_STRING && type != XPC_TYPE_INT64) {
         return EINVAL;
     }
-    (void)connection;
-    return 0;
+    return require_entitlement(connection, entitlement, value);
 }
 DARWIN_SHIM(xpc_connection_set_peer_entitlement_matches_value_requirement)
 
-static int shim_xpc_connection_set_peer_team_identity_requirement(xpc_connection_t connection, const char *identifier) {
-    (void)identifier;
-    (void)connection;
+static int require_identity(xpc_connection_t connection, const char *identifier, bool platform) {
+    if (identifier && !*identifier) {
+        return EINVAL;
+    }
+    xpc_object_t requirement = xpc_dictionary_create(nullptr, nullptr, 0);
+    xpc_dictionary_set_bool(requirement, "platform", platform);
+    if (identifier) {
+        xpc_dictionary_set_string(requirement, "identifier", identifier);
+    }
+    darwin_conn_require(darwin_conn_of(connection), requirement);
     return 0;
 }
+
+static int shim_xpc_connection_set_peer_team_identity_requirement(xpc_connection_t connection, const char *identifier) {
+    return require_identity(connection, identifier, false);
+}
 DARWIN_SHIM(xpc_connection_set_peer_team_identity_requirement)
-DARWIN_SHIM_AS(xpc_connection_set_peer_platform_identity_requirement,
-               shim_xpc_connection_set_peer_team_identity_requirement)
+
+static int shim_xpc_connection_set_peer_platform_identity_requirement(xpc_connection_t connection,
+                                                                      const char *identifier) {
+    return require_identity(connection, identifier, true);
+}
+DARWIN_SHIM(xpc_connection_set_peer_platform_identity_requirement)
 
 static int shim_xpc_connection_set_peer_lightweight_code_requirement(xpc_connection_t connection, xpc_object_t lwcr) {
     if (!lwcr || xpc_get_type(lwcr) != XPC_TYPE_DICTIONARY) {

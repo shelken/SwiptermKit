@@ -5,6 +5,7 @@
 #include "runner/shim.h"
 
 #include <Block.h>
+#include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
@@ -47,17 +48,26 @@ static void xpc_global_init(void) {
     objc_registerClassPair(attachment_class);
 }
 
-static void attach(xpc_object_t object, const char *key, void *data, void (*release)(void *data)) {
+id darwin_attachment_create(void *data, void (*release)(void *data)) {
     pthread_once(&xpc_once, xpc_global_init);
     id holder = class_createInstance(attachment_class, sizeof(attachment));
     *(attachment *)object_getIndexedIvars(holder) = (attachment){data, release};
+    return holder;
+}
+
+void *darwin_attachment_data(id holder) {
+    return ((attachment *)object_getIndexedIvars(holder))->data;
+}
+
+static void attach(xpc_object_t object, const char *key, void *data, void (*release)(void *data)) {
+    id holder = darwin_attachment_create(data, release);
     objc_setAssociatedObject((id)object, key, holder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void (*)(id, SEL))objc_msgSend)(holder, sel_registerName("release"));
 }
 
 static void *attached(xpc_object_t object, const char *key) {
     id holder = objc_getAssociatedObject((id)object, key);
-    return holder == nil ? nullptr : ((attachment *)object_getIndexedIvars(holder))->data;
+    return holder == nil ? nullptr : darwin_attachment_data(holder);
 }
 
 static void conn_release(void *raw) {
@@ -70,6 +80,9 @@ static void conn_release(void *raw) {
     }
     if (c->bs_checkin) {
         xpc_release(c->bs_checkin);
+    }
+    if (c->requirement) {
+        xpc_release(c->requirement);
     }
     if (c->job) {
         xpc_release(c->job);
@@ -139,6 +152,32 @@ darwin_conn *darwin_conn_inactive(xpc_connection_t connection, const char *messa
         darwin_conn_bug(message);
     }
     return c;
+}
+
+// iOS has the symbol since 17.4, and only macOS declares it.
+static xpc_object_t requirement_error(void) {
+    return dlsym(RTLD_DEFAULT, "_xpc_error_peer_code_signing_requirement") ?: ERROR_INVALID;
+}
+
+// The event to deliver for one from the peer of the connection, or null for none.
+static xpc_object_t checked(xpc_connection_t connection, darwin_conn *c, xpc_object_t event) {
+    if (c->requirement && event != ERROR_INVALID && event != ERROR_INTERRUPTED &&
+        event != (xpc_object_t)XPC_ERROR_TERMINATION_IMMINENT) {
+        if (c->role == DARWIN_CONN_LISTENER) {
+            if (xpc_get_type(event) == XPC_TYPE_CONNECTION) {
+                darwin_conn *peer = darwin_conn_of(event);
+                darwin_conn_require(peer, xpc_retain(c->requirement));
+                peer->drops = true;
+            }
+        } else if (!darwin_conn_accepts(connection, c)) {
+            if (c->drops) {
+                xpc_connection_cancel(connection);
+                return nullptr;
+            }
+            return requirement_error();
+        }
+    }
+    return event;
 }
 
 static void post_locked(darwin_conn *c, xpc_object_t event) {
@@ -251,9 +290,10 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker,
         if (event == ERROR_INVALID || event == ERROR_INTERRUPTED) {
             disconnect_service(c, service, event == ERROR_INVALID ? "Host service unavailable" : nullptr);
         } else {
+            xpc_object_t accepted = checked(service, c, event);
             pthread_mutex_lock(&darwin_locks.xpc);
-            if (service == c->service) {
-                post_locked(c, event);
+            if (service == c->service && accepted) {
+                post_locked(c, accepted);
             }
             pthread_mutex_unlock(&darwin_locks.xpc);
         }
@@ -275,9 +315,20 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker,
     return service;
 }
 
+static xpc_object_t checked_reply(xpc_connection_t connection, darwin_conn *c, xpc_object_t reply) {
+    return checked(connection, c, reply) ?: requirement_error();
+}
+
+static xpc_object_t replace_reply(xpc_object_t reply, xpc_object_t result) {
+    if (result != reply) {
+        xpc_release(reply);
+    }
+    return result;
+}
+
 static xpc_object_t reply_result(darwin_conn *c, xpc_connection_t service, xpc_object_t reply) {
     if (reply != ERROR_INVALID && reply != ERROR_INTERRUPTED) {
-        return reply;
+        return checked_reply(service, c, reply);
     }
     disconnect_service(c, service, reply == ERROR_INVALID ? "Host service unavailable" : nullptr);
     pthread_mutex_lock(&darwin_locks.xpc);
@@ -386,7 +437,13 @@ DARWIN_SHIM(xpc_connection_set_target_queue)
 static void shim_xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler) {
     darwin_conn *c = darwin_conn_of(connection);
     if (!c->send_queue) {
-        xpc_connection_set_event_handler(connection, handler);
+        xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+            xpc_object_t accepted = checked(connection, c, event);
+            if (accepted) {
+                darwin_transaction_attach(accepted);
+                handler(accepted);
+            }
+        });
         return;
     }
     xpc_handler_t copy = Block_copy(handler);
@@ -561,7 +618,11 @@ static void shim_xpc_connection_send_message_with_reply(xpc_connection_t connect
                                                         dispatch_queue_t queue, xpc_handler_t handler) {
     darwin_conn *c = darwin_conn_of(connection);
     if (!c->send_queue) {
-        xpc_connection_send_message_with_reply(connection, message, queue, handler);
+        xpc_retain(connection);
+        xpc_connection_send_message_with_reply(connection, message, queue, ^(xpc_object_t reply) {
+            handler(checked_reply(connection, c, reply));
+            xpc_release(connection);
+        });
         return;
     }
     dispatch_queue_t target = queue ?: c->queue;
@@ -592,7 +653,8 @@ static xpc_object_t shim_xpc_connection_send_message_with_reply_sync(xpc_connect
                                                                      xpc_object_t message) {
     darwin_conn *c = darwin_conn_of(connection);
     if (!c->send_queue) {
-        return xpc_connection_send_message_with_reply_sync(connection, message);
+        xpc_object_t reply = xpc_connection_send_message_with_reply_sync(connection, message);
+        return replace_reply(reply, checked_reply(connection, c, reply));
     }
     __block xpc_connection_t service;
     dispatch_sync(c->send_queue, ^{ service = connect_service(c, connection, false); });
@@ -600,7 +662,7 @@ static xpc_object_t shim_xpc_connection_send_message_with_reply_sync(xpc_connect
         return xpc_retain(ERROR_INVALID);
     }
     xpc_object_t reply = xpc_connection_send_message_with_reply_sync(service, message);
-    xpc_object_t result = reply_result(c, service, reply);
+    xpc_object_t result = replace_reply(reply, reply_result(c, service, reply));
     xpc_release(service);
     return result;
 }

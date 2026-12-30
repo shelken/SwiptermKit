@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 extern void xpc_connection_get_audit_token(xpc_connection_t, audit_token_t *);
+extern xpc_object_t xpc_connection_copy_entitlement_value(xpc_connection_t, const char *) XPC_RETURNS_RETAINED;
 extern pid_t native_pid(xpc_connection_t) __asm__("_xpc_connection_get_pid");
 extern void native_token(xpc_object_t, audit_token_t *) __asm__("_xpc_dictionary_get_audit_token");
 
@@ -74,8 +76,7 @@ static int remote_program(const darwin_conn_identity *remote, darwin_program *pr
                                                                 : ESRCH;
 }
 
-static darwin_conn_identity remote_of(xpc_connection_t connection) {
-    darwin_conn *c = darwin_conn_of(connection);
+static darwin_conn_identity conn_remote(xpc_connection_t connection, darwin_conn *c) {
     if (c->role == DARWIN_CONN_LISTENER) {
         return c->remote;
     }
@@ -100,6 +101,10 @@ static darwin_conn_identity remote_of(xpc_connection_t connection) {
     }
     pthread_mutex_unlock(&darwin_locks.xpc);
     return remote;
+}
+
+static darwin_conn_identity remote_of(xpc_connection_t connection) {
+    return conn_remote(connection, darwin_conn_of(connection));
 }
 
 static uid_t shim_xpc_connection_get_euid(xpc_connection_t connection) {
@@ -151,6 +156,73 @@ static xpc_object_t shim_xpc_connection_copy_entitlement_value(xpc_connection_t 
     return value;
 }
 DARWIN_SHIM(xpc_connection_copy_entitlement_value)
+
+static bool identified(pid_t pid, bool team, const char *expected) {
+    char blob[8 + PATH_MAX];
+    return darwin_identifier_blob(pid, team, blob, sizeof(blob)) == 0 && strcmp(blob + 8, expected) == 0;
+}
+
+static bool same_team(pid_t pid) {
+    char blob[8 + PATH_MAX];
+    return darwin_identifier_blob(0, true, blob, sizeof(blob)) == 0 && identified(pid, true, blob + 8);
+}
+
+void darwin_conn_require(darwin_conn *c, xpc_object_t requirement) {
+    pthread_mutex_lock(&darwin_locks.xpc);
+    xpc_object_t previous = c->requirement;
+    c->requirement = requirement;
+    c->drops = false;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    if (previous) {
+        xpc_release(previous);
+    }
+}
+
+bool darwin_conn_accepts(xpc_connection_t connection, darwin_conn *c) {
+    if (!c->requirement) {
+        return true;
+    }
+    int saved = errno;
+    const char *entitlement = xpc_dictionary_get_string(c->requirement, "entitlement");
+    const char *identifier = xpc_dictionary_get_string(c->requirement, "identifier");
+    bool platform = xpc_dictionary_get_bool(c->requirement, "platform");
+    pthread_mutex_lock(&darwin_locks.xpc);
+    xpc_connection_t host = c->host && c->service ? xpc_retain(c->service) : nullptr;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_conn_identity remote = conn_remote(connection, c);
+    const darwin_slot *slot = darwin_member(darwin_runtime.registry, remote.pid);
+    bool member = slot && slot->unique_id == remote.serial, accepted;
+    if (entitlement) {
+        xpc_object_t expected = xpc_dictionary_get_value(c->requirement, "value"), value = nullptr;
+        if (host) {
+            value = xpc_connection_copy_entitlement_value(host, entitlement);
+        } else if (member) {
+            xpc_object_t entitlements = darwin_entitlements(remote.pid);
+            value = entitlements ? xpc_dictionary_get_value(entitlements, entitlement) : nullptr;
+            if (value) {
+                xpc_retain(value);
+            }
+            if (entitlements) {
+                xpc_release(entitlements);
+            }
+        }
+        accepted = value && (!expected || xpc_equal(value, expected));
+        if (value) {
+            xpc_release(value);
+        }
+    } else if (host) {
+        // The services of iOS are all signed by Apple.
+        accepted = platform;
+    } else {
+        accepted = member && (platform ? darwin_platform_program(remote.pid) : same_team(remote.pid)) &&
+                   (!identifier || identified(remote.pid, false, identifier));
+    }
+    if (host) {
+        xpc_release(host);
+    }
+    errno = saved;
+    return accepted;
+}
 
 static void shim_xpc_dictionary_get_audit_token(xpc_object_t dictionary, audit_token_t *token) {
     native_token(dictionary, token);

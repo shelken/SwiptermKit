@@ -3,6 +3,7 @@
 #include "runner/filesystem/vfd.h"
 #include "shared/plist.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@ enum : uint32_t {
     CD_VERSION = 8,
     CD_FLAGS = 12,
     CD_IDENTIFIER_OFFSET = 20,
+    CD_PLATFORM = 38,
     CD_TEAM_OFFSET = 48,
     CD_EXEC_SEGMENT_FLAGS = 80,
     CD_SUPPORTS_TEAM = 0x20200,
@@ -84,6 +86,29 @@ const uint8_t *darwin_signature_blob(const darwin_image *image, uint32_t slot, u
     return nullptr;
 }
 
+bool darwin_signature_cdhash(const darwin_image *image, uint8_t *hash) {
+    // XNU prefers SHA-256 (hashType 2) over SHA-1 (hashType 1) for CS_OPS_CDHASH.
+    enum : uint32_t { CD_HASH_TYPE = 37, CD_SHA256 = 2, ALTERNATE_DIRECTORIES = 0x1000 };
+
+    if (image != nullptr && image->has_cdhash) {
+        memcpy(hash, image->cdhash, sizeof(image->cdhash));
+        return true;
+    }
+    static const uint32_t slots[] = {DARWIN_CSSLOT_CODEDIRECTORY, ALTERNATE_DIRECTORIES, ALTERNATE_DIRECTORIES + 1,
+                                     ALTERNATE_DIRECTORIES + 2};
+    for (size_t i = 0; i < sizeof(slots) / sizeof(*slots); ++i) {
+        size_t size;
+        const uint8_t *directory = darwin_signature_blob(image, slots[i], DARWIN_CSMAGIC_CODEDIRECTORY, &size);
+        if (directory != nullptr && size > CD_HASH_TYPE && directory[CD_HASH_TYPE] == CD_SHA256) {
+            uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(directory, (CC_LONG)size, digest);
+            memcpy(hash, digest, 20);
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *directory_string(const darwin_image *image, uint32_t version, size_t field) {
     size_t size;
     const uint8_t *directory =
@@ -103,6 +128,14 @@ const char *darwin_signature_identifier(const darwin_image *image) {
 
 const char *darwin_signature_team_identifier(const darwin_image *image) {
     return image->team_identifier ?: directory_string(image, CD_SUPPORTS_TEAM, CD_TEAM_OFFSET);
+}
+
+bool darwin_signature_platform(const darwin_image *image) {
+    size_t size;
+    const uint8_t *directory =
+        darwin_signature_blob(image, DARWIN_CSSLOT_CODEDIRECTORY, DARWIN_CSMAGIC_CODEDIRECTORY, &size);
+    return image->platform || (directory != nullptr && size > CD_PLATFORM && directory[CD_PLATFORM] != 0 &&
+                               (OSReadBigInt32(directory, CD_FLAGS) & CS_ADHOC) == 0);
 }
 
 static char *copy_string(const char *string) {
@@ -140,6 +173,10 @@ void darwin_signature_detach(darwin_image *image) {
     }
     if (image->team_identifier == nullptr) {
         image->team_identifier = copy_string(darwin_signature_team_identifier(image));
+    }
+    image->platform = darwin_signature_platform(image);
+    if (!image->has_cdhash) {
+        image->has_cdhash = darwin_signature_cdhash(image, image->cdhash);
     }
 }
 

@@ -5,6 +5,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
+#include "runner/services/xpc_connection.h"
 #include "runner/shim.h"
 #include "shared/fs_client.h"
 #include "shared/ports.h"
@@ -23,7 +24,6 @@
 #include <unistd.h>
 
 extern int __proc_info(int call, int pid, int flavor, uint64_t argument, void *buffer, int size);
-extern int proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t size);
 
 // iOS exports the proc_info entry points without the macOS libproc headers.
 enum {
@@ -634,14 +634,19 @@ int shim_proc_pidfileportinfo(int pid, uint32_t fileport, int flavor, void *buff
 }
 DARWIN_SHIM(proc_pidfileportinfo)
 
-int shim_proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t size) {
+pid_t darwin_token_member(const audit_token_t *token) {
     pid_t pid = (pid_t)token->val[5];
-    if (!darwin_member(darwin_runtime.registry, pid)) {
-        errno = ESRCH;
-        return 0;
+    if (darwin_member(darwin_runtime.registry, pid)) {
+        return pid;
     }
-    char path[4 * MAXPATHLEN];
-    if (proc_pidpath_audittoken(token, path, sizeof(path)) <= 0) {
+    darwin_conn_identity remote = darwin_conn_identify_host(pid);
+    return remote.serial && darwin_member(darwin_runtime.registry, remote.pid) ? remote.pid : 0;
+}
+
+int shim_proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t size) {
+    pid_t pid = darwin_token_member(token);
+    if (!pid) {
+        errno = ESRCH;
         return 0;
     }
     return shim_proc_pidpath(pid, buffer, size);

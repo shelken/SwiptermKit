@@ -4,12 +4,14 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
 #include "runner/loader/signature.h"
+#include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 #include "shared/program.h"
 #include "shared/registry.h"
+#include "shared/volume.h"
 
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -35,12 +37,14 @@ static bool with_program(pid_t pid, void (^use)(const darwin_image *image)) {
     if (!slot || darwin_program_read(&darwin_runtime, slot, &program) != 0) {
         return false;
     }
-    int fd = darwin_namespace_open(&darwin_runtime, program.path, O_RDONLY | O_CLOEXEC);
+    DARWIN_NODE(node);
+    bool found = darwin_namespace_resolve(&darwin_runtime, program.path, true, &node) && node.exists;
     darwin_program_free(&program);
+    int fd = found ? darwin_node_ops(&node)->open(&node, O_RDONLY | O_CLOEXEC, nullptr) : -1;
     if (fd < 0) {
         return false;
     }
-    darwin_image image = {};
+    darwin_image image = {.system = node.mount->options.system};
     bool read = darwin_image_read(&image, fd) == 0;
     shim_close(fd);
     if (read) {
@@ -185,10 +189,28 @@ int darwin_identifier_blob(pid_t pid, bool team, void *buffer, size_t size) {
     return error ? shim_fail(error) : 0;
 }
 
+bool darwin_platform_program(pid_t pid) {
+    __block bool platform = false;
+    with_program(pid, ^(const darwin_image *image) { platform = image->system || darwin_signature_platform(image); });
+    return platform;
+}
+
+int darwin_cdhash(pid_t pid, void *buffer, size_t size) {
+    if (size < 20) {
+        return shim_fail(ERANGE);
+    }
+    if (!buffer) {
+        return shim_fail(EFAULT);
+    }
+    __block bool hashed = false;
+    bool found = with_program(pid, ^(const darwin_image *image) { hashed = darwin_signature_cdhash(image, buffer); });
+    return hashed ? 0 : shim_fail(found ? ENOENT : ESRCH);
+}
+
 // MARK: - libxpc
 
 static pid_t token_pid(const audit_token_t *token) {
-    return token ? (pid_t)token->val[5] : 0;
+    return token ? darwin_token_member(token) : 0;
 }
 
 static xpc_object_t shim_xpc_copy_entitlements_for_self(void) XPC_RETURNS_RETAINED {
@@ -203,7 +225,8 @@ DARWIN_SHIM(xpc_copy_entitlement_for_self)
 
 static xpc_object_t shim_xpc_copy_entitlement_for_token(const char *name,
                                                         const audit_token_t *token) XPC_RETURNS_RETAINED {
-    return copy_entitlement(token_pid(token), name);
+    pid_t pid = token_pid(token);
+    return pid ? copy_entitlement(pid, name) : nullptr;
 }
 DARWIN_SHIM(xpc_copy_entitlement_for_token)
 
@@ -215,6 +238,7 @@ static xpc_object_t shim_xpc_copy_entitlements_for_pid(pid_t pid) XPC_RETURNS_RE
 DARWIN_SHIM(xpc_copy_entitlements_for_pid)
 
 static xpc_object_t shim_xpc_copy_entitlements_data_for_token(const audit_token_t *token) XPC_RETURNS_RETAINED {
-    return shim_xpc_copy_entitlements_for_pid(token_pid(token));
+    pid_t pid = token_pid(token);
+    return pid ? shim_xpc_copy_entitlements_for_pid(pid) : nullptr;
 }
 DARWIN_SHIM(xpc_copy_entitlements_data_for_token)

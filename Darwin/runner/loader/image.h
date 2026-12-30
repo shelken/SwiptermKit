@@ -50,6 +50,10 @@ struct darwin_image {
     size_t der_entitlements_size;
     char *identifier;
     char *team_identifier;
+    uint8_t cdhash[20];
+    bool has_cdhash;
+    // Whether the signature is one of the components of macOS.
+    bool platform;
     struct section_64 *sections;
     uint32_t section_count;
     uint64_t vm_base;

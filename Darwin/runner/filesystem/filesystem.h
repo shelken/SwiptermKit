@@ -20,6 +20,8 @@ void darwin_quarantine_created(int fd);
 int darwin_stream_open(const char *path, const char *mode);
 FILE *darwin_fdopen(int fd, const char *mode);
 int darwin_fileno(FILE *stream);
+// Forgets the databases of the process that forked, which lie on the heap of its host.
+void darwin_databases_restored(void);
 DIR *darwin_fdopendir(int fd);
 int darwin_closedir(DIR *dir);
 mode_t darwin_current_umask(void);

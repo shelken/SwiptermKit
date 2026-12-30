@@ -401,6 +401,14 @@ void darwin_vfd_reset_mmaps(void) {
     os_unfair_lock_unlock(&mmap_lock);
 }
 
+void darwin_vfd_lock_mmaps(void) {
+    os_unfair_lock_lock(&mmap_lock);
+}
+
+void darwin_vfd_unlock_mmaps(void) {
+    os_unfair_lock_unlock(&mmap_lock);
+}
+
 void darwin_vfd_post_fork_reset_mmaps(void) {
     mmap_lock = OS_UNFAIR_LOCK_INIT;
 }

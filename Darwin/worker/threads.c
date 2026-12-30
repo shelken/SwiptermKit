@@ -6,17 +6,24 @@
 #include "worker/process.h"
 
 #include <errno.h>
+#include <fenv.h>
 #include <pthread/qos.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
 enum : size_t {
     FIRST_KEY = 1,
     DEFAULT_STACK = 512 << 10,
+    // __TSD_ERRNO of libsyscall/os/tsd.h in xnu, where __error and cerror find the address of errno.
+    ERRNO_SLOT = 1,
+    // The native slots of the first keys. Runtimes look for theirs below PTHREAD_KEYS_MAX.
+    NATIVE_FIRST = 320,
+    NATIVE_COUNT = PTHREAD_KEYS_MAX - NATIVE_FIRST,
 };
 
 static threads_state *state(void) {
@@ -26,20 +33,30 @@ static threads_state *state(void) {
 // MARK: - Thread-specific data
 
 // A runtime may locate its value in the native thread pointer's storage and then access it
-// directly. Keep the native keys private to this worker, outside the guest's fork snapshot.
+// directly. Every worker keeps the same native slots for the guest, so that a forked child finds them in place.
 static pthread_key_t native_keys[THREAD_KEYS];
 
-static void create_native_key(size_t key) {
-    pthread_key_t native;
-    if (pthread_key_create(&native, nullptr) == 0) {
-        native_keys[key] = native;
+static void reserve_native_keys(void) {
+    pthread_key_t others[PTHREAD_KEYS_MAX], native;
+    size_t count = 0;
+    while (pthread_key_create(&native, nullptr) == 0) {
+        if (native - NATIVE_FIRST < NATIVE_COUNT) {
+            native_keys[FIRST_KEY + native - NATIVE_FIRST] = native;
+        } else {
+            others[count++] = native;
+        }
+    }
+    while (count) {
+        pthread_key_delete(others[--count]);
     }
 }
 
-static void delete_native_key(size_t key) {
-    if (native_keys[key]) {
-        pthread_key_delete(native_keys[key]);
-        native_keys[key] = 0;
+static void clear_values(size_t key) {
+    for (guest_thread *thread = state()->first; thread; thread = thread->next) {
+        thread->values[key] = nullptr;
+        if (native_keys[key] && !thread->exiting) {
+            thread->storage[native_keys[key]] = nullptr;
+        }
     }
 }
 
@@ -51,7 +68,6 @@ int guest_key_create(pthread_key_t *key, void (*destructor)(void *)) {
         ++index;
     }
     if (index < THREAD_KEYS) {
-        create_native_key(index);
         threads->keys[index] = (thread_key){.used = true, .destructor = destructor};
         threads->key_count = MAX(threads->key_count, index + 1);
         *key = index;
@@ -67,11 +83,8 @@ int guest_key_delete(pthread_key_t key) {
         return EINVAL;
     }
     os_unfair_lock_lock(&threads->lock);
-    delete_native_key(key);
     threads->keys[key] = (thread_key){};
-    for (guest_thread *thread = threads->first; thread; thread = thread->next) {
-        thread->values[key] = nullptr;
-    }
+    clear_values(key);
     os_unfair_lock_unlock(&threads->lock);
     return 0;
 }
@@ -125,13 +138,92 @@ static void run_destructors(guest_thread *thread) {
 // MARK: - Records
 
 static pthread_key_t record_key, self_key;
+static qos_class_t initial_class;
 
 guest_thread *thread_self(void) {
     return pthread_getspecific(self_key);
 }
 
+// MARK: - Threads from before a fork
+
+pthread_t thread_native(pthread_t thread) {
+    const guest_thread *leader = state()->leader;
+    return thread && leader && leader->ancestor == thread ? leader->pthread : thread;
+}
+
+// The leader is the only thread that an earlier process may have known.
+static void forget_ancestor(pthread_t thread) {
+    guest_thread *leader = state()->leader;
+    if (leader && leader->ancestor == thread) {
+        leader->ancestor = nullptr;
+    }
+}
+
+static int shim_pthread_equal(pthread_t left, pthread_t right) {
+    return pthread_equal(thread_native(left), thread_native(right));
+}
+WORKER_SHIM(pthread_equal)
+
+static mach_port_t shim_pthread_mach_thread_np(pthread_t thread) {
+    return pthread_mach_thread_np(thread_native(thread));
+}
+WORKER_SHIM(pthread_mach_thread_np)
+
+static int shim_pthread_threadid_np(pthread_t thread, uint64_t *id) {
+    return pthread_threadid_np(thread_native(thread), id);
+}
+WORKER_SHIM(pthread_threadid_np)
+
+static int shim_pthread_getname_np(pthread_t thread, char *name, size_t size) {
+    return pthread_getname_np(thread_native(thread), name, size);
+}
+WORKER_SHIM(pthread_getname_np)
+
+static int shim_pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *parameters) {
+    return pthread_getschedparam(thread_native(thread), policy, parameters);
+}
+WORKER_SHIM(pthread_getschedparam)
+
+static int shim_pthread_setschedparam(pthread_t thread, int policy, const struct sched_param *parameters) {
+    return pthread_setschedparam(thread_native(thread), policy, parameters);
+}
+WORKER_SHIM(pthread_setschedparam)
+
+static int shim_pthread_get_qos_class_np(pthread_t thread, qos_class_t *class, int *priority) {
+    return pthread_get_qos_class_np(thread_native(thread), class, priority);
+}
+WORKER_SHIM(pthread_get_qos_class_np)
+
+static pthread_override_t shim_pthread_override_qos_class_start_np(pthread_t thread, qos_class_t class, int priority) {
+    return pthread_override_qos_class_start_np(thread_native(thread), class, priority);
+}
+WORKER_SHIM(pthread_override_qos_class_start_np)
+
+static int shim_pthread_cond_signal_thread_np(pthread_cond_t *condition, pthread_t thread) {
+    return pthread_cond_signal_thread_np(condition, thread_native(thread));
+}
+WORKER_SHIM(pthread_cond_signal_thread_np)
+
+static int shim_pthread_join(pthread_t thread, void **value) {
+    return pthread_join(thread_native(thread), value);
+}
+WORKER_SHIM(pthread_join)
+
+static int shim_pthread_detach(pthread_t thread) {
+    return pthread_detach(thread_native(thread));
+}
+WORKER_SHIM(pthread_detach)
+
+static int shim_pthread_cancel(pthread_t thread) {
+    return pthread_cancel(thread_native(thread));
+}
+WORKER_SHIM(pthread_cancel)
+
+// MARK: - Lists
+
 static void link_thread(guest_thread *thread, bool started) {
     threads_state *threads = state();
+    forget_ancestor(thread->pthread);
     os_unfair_lock_lock(&threads->lock);
     if (started) {
         --threads->starting;
@@ -177,11 +269,17 @@ static void adopt(guest_thread *thread) {
     thread->port = pthread_mach_thread_np(thread->pthread);
     pthread_threadid_np(thread->pthread, &thread->id);
     pthread_setspecific(record_key, thread);
+    __asm__("mrs %0, TPIDRRO_EL0" : "=r"(thread->storage));
+    if (!thread->foreign) {
+        thread->storage[ERRNO_SLOT] = &thread->error;
+    }
 }
 
 int threads_init(void) {
     int error = pthread_key_create(&record_key, thread_ended) ?: pthread_key_create(&self_key, nullptr);
     if (!error) {
+        reserve_native_keys();
+        pthread_get_qos_class_np(pthread_self(), &initial_class, nullptr);
         adopt(&state()->main);
     }
     return error;
@@ -224,15 +322,27 @@ int threads_start(size_t stack_size) {
     return 0;
 }
 
+void threads_lock(void) {
+    os_unfair_lock_lock(&state()->lock);
+}
+
+void threads_unlock(void) {
+    os_unfair_lock_unlock(&state()->lock);
+}
+
 void threads_capture(void) {
     guest_thread *thread = thread_self();
-    os_unfair_lock_lock(&state()->lock);
     for (size_t key = FIRST_KEY; key < state()->key_count; ++key) {
         if (native_keys[key]) {
             thread->values[key] = pthread_getspecific(native_keys[key]);
         }
     }
-    os_unfair_lock_unlock(&state()->lock);
+    pthread_getname_np(thread->pthread, thread->name, sizeof(thread->name));
+    pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, &thread->cancel_type);
+    pthread_setcanceltype(thread->cancel_type, nullptr);
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &thread->cancel_state);
+    pthread_setcancelstate(thread->cancel_state, nullptr);
+    pthread_get_qos_class_np(thread->pthread, &thread->qos_class, &thread->qos_priority);
 }
 
 void threads_restored(guest_thread *thread) {
@@ -244,22 +354,34 @@ void threads_restored(guest_thread *thread) {
     thread->next = nullptr;
     thread->line = nullptr;
     thread->line_size = 0;
+    thread->alternate = (stack_t){.ss_flags = SS_DISABLE};
+    memset(thread->loader_depth, 0, sizeof(thread->loader_depth));
+    if (thread->pthread != pthread_self()) {
+        thread->ancestor = thread->pthread;
+    }
     adopt(thread);
     for (size_t key = FIRST_KEY; key < threads->key_count; ++key) {
-        if (threads->keys[key].used) {
-            create_native_key(key);
-            if (native_keys[key]) {
-                pthread_setspecific(native_keys[key], thread->values[key]);
-            }
+        if (native_keys[key]) {
+            pthread_setspecific(native_keys[key], thread->values[key]);
         }
     }
+    pthread_setname_np(thread->name);
+    pthread_setcancelstate(thread->cancel_state, nullptr);
+    pthread_setcanceltype(thread->cancel_type, nullptr);
 }
 
 void threads_reset(void) {
     free(thread_self()->line);
+    threads_lock();
     for (size_t key = FIRST_KEY; key < state()->key_count; ++key) {
-        delete_native_key(key);
+        clear_values(key);
     }
+    threads_unlock();
+    pthread_setname_np("");
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, nullptr);
+    pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, nullptr);
+    pthread_set_qos_class_self_np(initial_class, 0);
+    fesetenv(FE_DFL_ENV);
     memset(state(), 0, sizeof(*state()));
     adopt(&state()->main);
 }
@@ -278,6 +400,14 @@ void threads_suspend(bool suspend) {
     os_unfair_lock_unlock(&state()->lock);
 }
 
+static void unmap_stacks(guest_thread *thread) {
+    while (thread) {
+        guest_thread *next = thread->next;
+        arena_munmap(thread->mapping, thread->mapping_size);
+        thread = next;
+    }
+}
+
 bool threads_all_exited(void) {
     threads_state *threads = state();
     uint64_t deadline = 0;
@@ -285,6 +415,7 @@ bool threads_all_exited(void) {
     for (;;) {
         bool alive = false;
         bool exiting = false;
+        guest_thread *ended = nullptr;
         os_unfair_lock_lock(&threads->lock);
         if ((threads->leader && thread_self() != threads->leader) || threads->starting) {
             os_unfair_lock_unlock(&threads->lock);
@@ -311,10 +442,12 @@ bool threads_all_exited(void) {
             *link = thread->next;
             mach_port_deallocate(mach_task_self(), thread->port);
             if (thread->mapping) {
-                arena_munmap(thread->mapping, thread->mapping_size);
+                thread->next = ended;
+                ended = thread;
             }
         }
         os_unfair_lock_unlock(&threads->lock);
+        unmap_stacks(ended);
         if (alive) {
             return false;
         }
@@ -340,6 +473,7 @@ bool threads_all_exited(void) {
 
 static void reclaim_stacks(void) {
     threads_state *threads = state();
+    guest_thread *ended = nullptr;
     os_unfair_lock_lock(&threads->lock);
     guest_thread **link = &threads->first;
     while (*link) {
@@ -353,18 +487,21 @@ static void reclaim_stacks(void) {
         }
         *link = thread->next;
         mach_port_deallocate(mach_task_self(), thread->port);
-        arena_munmap(thread->mapping, thread->mapping_size);
+        thread->next = ended;
+        ended = thread;
     }
     os_unfair_lock_unlock(&threads->lock);
+    unmap_stacks(ended);
 }
 
 static void *thread_main(void *context) {
     guest_thread *thread = context;
     sigset_t mask = thread->mask;
+    signals_thread_started(false);
     adopt(thread);
     mach_port_mod_refs(mach_task_self(), thread->port, MACH_PORT_RIGHT_SEND, 1);
     link_thread(thread, true);
-    pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    signals_unblock_async(&mask);
     glue_thread(thread->entry, thread->argument);
 }
 
@@ -415,20 +552,21 @@ int guest_thread_create(pthread_t *out, const pthread_attr_t *attributes, void *
         pthread_attr_setstack(&options, (void *)((description.stack_top & ~(uintptr_t)(DARWIN_PAGE_SIZE - 1)) - usable),
                               usable);
         thread->stack_top &= ~(uintptr_t)(DARWIN_PAGE_SIZE - 1);
-        sigset_t all, mask;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, &mask);
+        sigset_t mask;
+        signals_block_async(&mask);
         thread->mask = mask;
         os_unfair_lock_lock(&state()->lock);
         ++state()->starting;
         os_unfair_lock_unlock(&state()->lock);
         error = pthread_create(out, &options, thread_main, thread);
-        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+        signals_unblock_async(&mask);
         if (error) {
             os_unfair_lock_lock(&state()->lock);
             --state()->starting;
             os_unfair_lock_unlock(&state()->lock);
             arena_munmap(thread->mapping, thread->mapping_size);
+        } else {
+            forget_ancestor(*out);
         }
     }
     pthread_attr_destroy(&options);
@@ -456,6 +594,7 @@ WORKER_SHIM_AS(pthread_create, guest_thread_create)
 WORKER_SHIM(pthread_exit)
 
 static guest_thread *thread_named(pthread_t pthread) {
+    pthread = thread_native(pthread);
     os_unfair_lock_lock(&state()->lock);
     guest_thread *thread = state()->first;
     while (thread && thread->pthread != pthread) {
@@ -465,9 +604,14 @@ static guest_thread *thread_named(pthread_t pthread) {
     return thread && !thread->foreign ? thread : nullptr;
 }
 
+static int shim_pthread_main_np(void) {
+    return thread_self() == &state()->main;
+}
+WORKER_SHIM(pthread_main_np)
+
 static void *shim_pthread_get_stackaddr_np(pthread_t pthread) {
     guest_thread *thread = thread_named(pthread);
-    return thread ? (void *)thread->stack_top : pthread_get_stackaddr_np(pthread);
+    return thread ? (void *)thread->stack_top : pthread_get_stackaddr_np(thread_native(pthread));
 }
 WORKER_SHIM(pthread_get_stackaddr_np)
 
@@ -475,6 +619,6 @@ static size_t shim_pthread_get_stacksize_np(pthread_t pthread) {
     guest_thread *thread = thread_named(pthread);
     return thread && thread->stack_top - (uintptr_t)thread->mapping <= thread->mapping_size
                ? thread->stack_top - (uintptr_t)thread->mapping - thread->guard_size
-               : pthread_get_stacksize_np(pthread);
+               : pthread_get_stacksize_np(thread_native(pthread));
 }
 WORKER_SHIM(pthread_get_stacksize_np)

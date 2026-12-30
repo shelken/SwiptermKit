@@ -42,6 +42,16 @@ sigset_t signals_ignored(void);
 int signals_publish(void);
 int signals_publish_executed(void);
 void signals_block(sigset_t *previous);
+// Enters and leaves a critical section of the runtime. It blocks every signal but those of faults, and a fault in it
+// ends the worker without running any more code of the runtime.
+void signals_block_async(sigset_t *previous);
+void signals_unblock_async(const sigset_t *mask);
+// The same for a thread that was created with all signals blocked. A helper never leaves.
+void signals_thread_started(bool helper);
+// Makes the calling thread enter from whatever it was in when the program ended. `keep` is for one that replaces it.
+void signals_hold(bool keep);
+// What the kernel and the critical section hold back.
+sigset_t signals_pending(void);
 int guest_sigmask(int how, const sigset_t *set, sigset_t *old);
 int guest_sigaction(int number, const struct sigaction *action, struct sigaction *old);
 // Waits until the events that the broker sent so far took effect.

@@ -146,6 +146,12 @@ void darwin_fd_unlimited_leave(void) {
     pthread_mutex_unlock(&darwin_locks.fd);
 }
 
+#ifdef DARWIN_WORKER
+void darwin_fd_unlimited_restored(void) {
+    unlimited_depth = 0;
+}
+#endif
+
 int darwin_fd_unlimited(int (^operation)(void)) {
     pthread_mutex_lock(&darwin_locks.fd);
     int result = -1;

@@ -23,4 +23,9 @@ extern struct darwin_locks {
     pthread_mutex_t fd;
     pthread_mutex_t ports;
     pthread_mutex_t handoff;
+    pthread_mutex_t databases;
+    pthread_mutex_t copies;
+    pthread_mutex_t removals;
+    pthread_mutex_t utmpx;
+    pthread_mutex_t environment;
 } darwin_locks;

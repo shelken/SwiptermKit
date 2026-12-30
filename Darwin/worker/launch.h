@@ -58,6 +58,8 @@ typedef enum : uint32_t {
     FORK_REGION_CODE,
     // Changes the protection of memory that another region brought.
     FORK_REGION_PROTECT,
+    // Memory that minherit(2) keeps from the child.
+    FORK_REGION_ABSENT,
 } fork_region_kind;
 
 typedef struct {
@@ -75,8 +77,8 @@ typedef struct {
     uint64_t slot_size;
 } fork_region;
 
-// DARWIN_ASSIGNMENT_FORK. The descriptors and then the regions follow. Each region that is not FORK_REGION_PROTECT has
-// a port.
+// DARWIN_ASSIGNMENT_FORK. The descriptors and then the regions follow. Each region that is neither FORK_REGION_PROTECT
+// nor FORK_REGION_ABSENT has a port.
 typedef struct {
     uint32_t magic;
     launch_state state;

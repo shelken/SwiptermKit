@@ -1,15 +1,20 @@
 #pragma once
 
-#define FORK_CONTEXT_SIZE 224
+#define FORK_CONTEXT_SIZE 240
 
 #define FORK_PLAIN 0
 #define FORK_DAEMON 1
 #define FORK_TERMINAL 2
+// Runs no handlers of pthread_atfork(3).
+#define FORK_RAW 3
 
 #ifndef __ASSEMBLER__
 
 #include "darwin_broker.h"
 #include "shared/common.h"
+
+#include <fenv.h>
+#include <signal.h>
 
 // Lies on the stack of the thread that forks.
 typedef struct {
@@ -17,7 +22,11 @@ typedef struct {
     double vectors[8];
     uint64_t arguments[4];
     uint64_t kind;
-    uint64_t state[3];
+    uint64_t state[2];
+    // What the thread continues with in either process.
+    fenv_t environment;
+    sigset_t mask;
+    int error;
 } fork_context;
 
 static_assert(sizeof(fork_context) == FORK_CONTEXT_SIZE);

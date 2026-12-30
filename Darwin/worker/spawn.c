@@ -205,14 +205,14 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
         darwin_client_prefers_jit(worker_process.broker, jit)) {
         worker_taint();
         sigset_t mask;
-        signals_block(&mask);
+        signals_block_async(&mask);
         signals_settle();
         launch_program launch = {
             .jit = *jit,
             .ignored = signals_ignored() & ~options.defaults,
             .suspended = (options.flags & POSIX_SPAWN_START_SUSPENDED) != 0,
+            .pending = signals_pending(),
         };
-        sigpending(&launch.pending);
         payload_state(&launch.state, darwin_self, options.mask);
         launch_fd *fds = malloc(files->file_count * sizeof(*fds));
         payload_ports ports = {};
@@ -242,7 +242,7 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
         }
         payload_ports_free(&ports);
         free(fds);
-        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+        signals_unblock_async(&mask);
         return error;
     }
     if ((error = replace_files(files, options.flags))) {

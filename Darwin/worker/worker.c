@@ -45,6 +45,11 @@ static const struct darwin_locks unlocked = {
     .fd = PTHREAD_MUTEX_INITIALIZER,
     .ports = PTHREAD_MUTEX_INITIALIZER,
     .handoff = PTHREAD_MUTEX_INITIALIZER,
+    .databases = PTHREAD_MUTEX_INITIALIZER,
+    .copies = PTHREAD_MUTEX_INITIALIZER,
+    .removals = PTHREAD_MUTEX_INITIALIZER,
+    .utmpx = PTHREAD_MUTEX_INITIALIZER,
+    .environment = PTHREAD_MUTEX_INITIALIZER,
 };
 struct darwin_locks darwin_locks = unlocked;
 
@@ -64,9 +69,9 @@ static void perform(darwin_assignment *assignment) {
     static darwin_assignment current;
     switch ((loop_action)worker_save(loop)) {
     case LOOP_START: {
+        signals_hold(false);
         current = *assignment;
         process_attach(&current);
-        signals_block(nullptr);
         char *message = nullptr;
         int error;
         if (current.kind == DARWIN_ASSIGNMENT_FORK) {
@@ -87,8 +92,10 @@ static void perform(darwin_assignment *assignment) {
         break;
     }
     case LOOP_REPLACE:
+        signals_hold(true);
         program_replace();
     case LOOP_IDLE:
+        signals_hold(false);
         break;
     }
     program_discard();
@@ -194,9 +201,8 @@ void worker_run(mach_port_t bootstrap, uint64_t base, size_t size) {
 
 static _Atomic bool leaving;
 
-// Leaves the calling thread as the only one that runs.
+// Leaves the calling thread, which is in a critical section, as the only one that runs.
 static void take_over(void) {
-    signals_block(nullptr);
     if (atomic_exchange(&leaving, true)) {
         for (;;) {
             pause();
@@ -208,6 +214,7 @@ static void take_over(void) {
 }
 
 [[noreturn]] static void finish(int status) {
+    signals_block_async(nullptr);
     darwin_objc_discard_replacements();
     take_over();
     signals_pause();
@@ -269,23 +276,22 @@ int worker_exec_move(const launch_program *launch, const launch_fd *fds, const p
 int worker_exec(const darwin_jit_traits *jit) {
     if (!worker_tainted && threads_all_exited() && !darwin_client_prefers_jit(worker_process.broker, jit)) {
         sigset_t mask;
-        signals_block(&mask);
+        signals_block_async(&mask);
         signals_pause();
         if (program_prepare_replace()) {
             thread_self()->mask = mask;
             loop_continue(LOOP_REPLACE);
         }
         signals_resume();
-        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+        signals_unblock_async(&mask);
         worker_taint();
     } else if (!worker_tainted) {
         worker_taint();
     }
     sigset_t mask;
-    signals_block(&mask);
+    signals_block_async(&mask);
     signals_settle();
-    launch_program launch = {.jit = *jit, .ignored = signals_ignored()};
-    sigpending(&launch.pending);
+    launch_program launch = {.jit = *jit, .ignored = signals_ignored(), .pending = signals_pending()};
     launch_fd *fds = nullptr;
     payload_ports ports = {};
     payload_state(&launch.state, darwin_self, mask);
@@ -307,6 +313,6 @@ int worker_exec(const darwin_jit_traits *jit) {
     }
     payload_ports_free(&ports);
     free(fds);
-    pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    signals_unblock_async(&mask);
     return error;
 }

@@ -33,6 +33,8 @@ bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]);
 // Puts the file of such a path where another process finds it as well, until the program ends.
 bool darwin_host_path_publish(const char *host, char published[PATH_MAX]);
 void darwin_host_paths_reset(void);
+void darwin_host_paths_lock(void);
+void darwin_host_paths_unlock(void);
 void darwin_host_paths_fork_child(void);
 // A path in the run directory for a file that no one has made yet.
 bool darwin_temporary_path(const char *name, char host[PATH_MAX]);

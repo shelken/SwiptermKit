@@ -113,7 +113,10 @@ static int shim_mprotect(void *address, size_t size, int protection) {
         return shim_fail(EACCES);
     }
     taint_protection(start, size, executable);
-    if (mprotect(address, size, protection) != 0) {
+    arena_lock();
+    int result = mprotect(address, size, protection);
+    arena_unlock();
+    if (result != 0) {
         return -1;
     }
     return executable && cannot_execute(start, size) ? shim_fail(EACCES) : 0;
@@ -261,7 +264,9 @@ static kern_return_t shim_mach_vm_protect(vm_map_t task, mach_vm_address_t addre
         return KERN_PROTECTION_FAILURE;
     }
     taint_protection(address, (size_t)size, executable);
+    arena_lock();
     kern_return_t result = mach_vm_protect(task, address, size, set_maximum, new_protection);
+    arena_unlock();
     return result == KERN_SUCCESS && executable && cannot_execute(address, (size_t)size) ? KERN_PROTECTION_FAILURE
                                                                                          : result;
 }

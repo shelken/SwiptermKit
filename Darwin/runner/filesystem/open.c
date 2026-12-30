@@ -472,7 +472,6 @@ typedef struct open_database {
     darwin_node node;
 } open_database;
 
-static os_unfair_lock databases_lock = OS_UNFAIR_LOCK_INIT;
 static open_database *databases;
 
 static void database_free(open_database *entry) {
@@ -483,14 +482,14 @@ static void database_free(open_database *entry) {
 }
 
 static int database_close(DB *database) {
-    os_unfair_lock_lock(&databases_lock);
+    pthread_mutex_lock(&darwin_locks.databases);
     open_database **link = &databases;
     while ((*link)->database != database) {
         link = &(*link)->next;
     }
     open_database *entry = *link;
     *link = entry->next;
-    os_unfair_lock_unlock(&databases_lock);
+    pthread_mutex_unlock(&darwin_locks.databases);
     int result = entry->close_database(database);
     darwin_node_ops(&entry->node)->release(&entry->node, entry->writable);
     database_free(entry);
@@ -534,13 +533,19 @@ DB *shim_dbopen(const char *path, int flags, int mode, DBTYPE type, const void *
     entry->database = database;
     entry->close_database = database->close;
     database->close = database_close;
-    os_unfair_lock_lock(&databases_lock);
+    pthread_mutex_lock(&darwin_locks.databases);
     entry->next = databases;
     databases = entry;
-    os_unfair_lock_unlock(&databases_lock);
+    pthread_mutex_unlock(&darwin_locks.databases);
     return database;
 }
 DARWIN_SHIM(dbopen)
+
+#ifdef DARWIN_WORKER
+void darwin_databases_restored(void) {
+    databases = nullptr;
+}
+#endif
 
 static DBM *shim_dbm_open(const char *name, int flags, mode_t mode) {
     char path[PATH_MAX];

@@ -16,6 +16,7 @@ int darwin_fd_reserve(int fd);
 int darwin_fd_replace(int source_fd, int target_fd);
 void darwin_fd_unlimited_enter(void);
 void darwin_fd_unlimited_leave(void);
+void darwin_fd_unlimited_restored(void);
 // Runs what the limit of the program would not permit for such a number, and returns its result.
 int darwin_fd_unlimited(int (^operation)(void));
 int darwin_fd_list(darwin_fd_info **out);

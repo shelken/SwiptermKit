@@ -43,26 +43,25 @@ static int history_append(const struct utmpx *record) {
 
 static struct _utmpx current = {.open = database_open, .lock = database_lock};
 static struct wtmp_reader history = {.fd = -1, .dir = -1};
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void shim_setutxent(void) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_setutxent(&current);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(setutxent)
 
 static void shim_endutxent(void) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_endutxent(&current);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(endutxent)
 
 static struct utmpx *shim_getutxent(void) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx *result = darwin_getutxent(&current);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxent)
@@ -71,19 +70,19 @@ static struct utmpx *shim_getutxid(const struct utmpx *record) {
     if (record->ut_type == EMPTY) {
         return nullptr;
     }
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx temp;
     const struct utmpx *entry = darwin_utmpx_working_copy(record, &temp, 1);
     struct utmpx *result = entry ? darwin_getutxid(&current, entry) : nullptr;
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxid)
 
 static struct utmpx *shim_getutxline(const struct utmpx *line) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx *result = darwin_getutxline(&current, line);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxline)
@@ -93,7 +92,7 @@ static struct utmpx *shim_pututxline(const struct utmpx *record) {
         errno = EINVAL;
         return nullptr;
     }
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx filled = *record;
     int type = record->ut_type & ~(UTMPX_AUTOFILL_MASK | UTMPX_DEAD_IF_CORRESPONDING_MASK);
     if ((record->ut_type & UTMPX_AUTOFILL_MASK) != 0 && (type == USER_PROCESS || type == LOGIN_PROCESS) &&
@@ -115,29 +114,29 @@ static struct utmpx *shim_pututxline(const struct utmpx *record) {
             darwin_utmpx_notify(&darwin_runtime);
         }
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(pututxline)
 
 static void shim_setutxent_wtmp(int forward) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_wtmpx_set(&history, forward);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(setutxent_wtmp)
 
 static void shim_endutxent_wtmp(void) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_wtmpx_end(&history);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(endutxent_wtmp)
 
 static struct utmpx *shim_getutxent_wtmp(void) {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx *result = darwin_wtmpx_get(&history);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxent_wtmp)
@@ -150,7 +149,7 @@ static int database_path(const char *path, bool log) {
             return 0;
         }
     }
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     if (log) {
         darwin_wtmpx_end(&history);
         free(history.file);
@@ -160,7 +159,7 @@ static int database_path(const char *path, bool log) {
         free(current.utfile);
         current.utfile = name;
     }
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return 1;
 }
 

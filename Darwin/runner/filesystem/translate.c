@@ -150,6 +150,14 @@ void darwin_host_paths_reset(void) {
     free(released);
 }
 
+void darwin_host_paths_lock(void) {
+    os_unfair_lock_lock(&leases_lock);
+}
+
+void darwin_host_paths_unlock(void) {
+    os_unfair_lock_unlock(&leases_lock);
+}
+
 void darwin_host_paths_fork_child(void) {
     leases_lock = OS_UNFAIR_LOCK_INIT;
 }

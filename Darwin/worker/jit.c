@@ -421,13 +421,13 @@ void jit_unlock(void) {
 
 // A handler that a signal starts meanwhile might write to such memory.
 static void enter(sigset_t *mask) {
-    signals_block(mask);
+    signals_block_async(mask);
     jit_lock();
 }
 
 static void leave(const sigset_t *mask) {
     jit_unlock();
-    pthread_sigmask(SIG_SETMASK, mask, nullptr);
+    signals_unblock_async(mask);
 }
 
 bool jit_available(void) {
@@ -734,6 +734,7 @@ bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *stat
         (type != TRANSLATION_FAULT && type != PERMISSION_FAULT)) {
         return false;
     }
+    sigset_t mask;
     // XNU sends a process-wide SIGSTOP to the first eligible thread (bsd/kern/kern_sig.c, get_signalthread).
     // That thread cannot stop for debugserver until we reply to its Mach exception.
     if (thread) {
@@ -741,7 +742,7 @@ bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *stat
             return false;
         }
     } else {
-        jit_lock();
+        enter(&mask);
     }
     bool handled = false;
     size_t page = page_of(address);
@@ -755,7 +756,11 @@ bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *stat
             handled = mprotect((void *)address_of(page), DARWIN_PAGE_SIZE, PROT_READ) == 0;
         }
     }
-    jit_unlock();
+    if (thread) {
+        jit_unlock();
+    } else {
+        leave(&mask);
+    }
     return handled;
 }
 

@@ -6,6 +6,7 @@
 #include <os/lock.h>
 #include <pwd.h>
 #include <regex.h>
+#include <xlocale.h>
 
 typedef struct regex_record {
     struct regex_record *next;
@@ -15,6 +16,16 @@ typedef struct regex_record {
     size_t length;
     int flags;
 } regex_record;
+
+enum : size_t {
+    LOCALE_CATEGORIES = 6,
+};
+
+typedef struct locale_record {
+    struct locale_record *next;
+    locale_t locale;
+    char names[LOCALE_CATEGORIES][64];
+} locale_record;
 
 typedef struct {
     int option_index;
@@ -55,6 +66,10 @@ typedef struct {
     getopt_state getopt;
     random_state random;
     regex_record *expressions;
+    locale_record *locales;
+    // The one that the forking thread uses.
+    locale_t thread_locale;
+    bool uses_c_locale;
     char locale[1024];
     char terminal[128];
     char password[_PASSWORD_LEN + 1];
@@ -63,6 +78,9 @@ typedef struct {
 
 void libc_start(char **environment);
 void libc_discard(void);
+void libc_lock(void);
+void libc_unlock(void);
+// Requires libc_lock() to be held by the caller.
 int libc_capture(void **storage);
 void libc_restored(void);
 

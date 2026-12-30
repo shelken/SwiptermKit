@@ -20,6 +20,14 @@ static libc_state *state(void) {
     return &worker_control->libc;
 }
 
+void libc_lock(void) {
+    os_unfair_lock_lock(&state()->lock);
+}
+
+void libc_unlock(void) {
+    os_unfair_lock_unlock(&state()->lock);
+}
+
 // MARK: - Environment
 
 static bool valid_name(const char *name, size_t length) {
@@ -154,6 +162,87 @@ static char *shim_setlocale(int category, const char *locale) {
     return result;
 }
 WORKER_SHIM(setlocale)
+
+static const int locale_masks[LOCALE_CATEGORIES] = {LC_COLLATE_MASK,  LC_CTYPE_MASK,   LC_MESSAGES_MASK,
+                                                    LC_MONETARY_MASK, LC_NUMERIC_MASK, LC_TIME_MASK};
+
+static locale_record *take_locale(locale_t locale) {
+    libc_lock();
+    locale_record **link = &state()->locales;
+    while (*link && (*link)->locale != locale) {
+        link = &(*link)->next;
+    }
+    locale_record *record = *link;
+    if (record) {
+        *link = record->next;
+    }
+    libc_unlock();
+    return record;
+}
+
+static locale_t record_locale(locale_t locale) {
+    if (!locale) {
+        return nullptr;
+    }
+    locale_record *record = take_locale(locale) ?: guest_malloc(sizeof(*record));
+    if (!record) {
+        freelocale(locale);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    record->locale = locale;
+    for (size_t index = 0; index < LOCALE_CATEGORIES; ++index) {
+        strlcpy(record->names[index], querylocale(locale_masks[index], locale), sizeof(record->names[index]));
+    }
+    libc_lock();
+    record->next = state()->locales;
+    state()->locales = record;
+    libc_unlock();
+    return locale;
+}
+
+static locale_t shim_newlocale(int mask, const char *name, locale_t base) {
+    darwin_locale_prepare(name);
+    return record_locale(newlocale(mask, name, base));
+}
+WORKER_SHIM(newlocale)
+
+static locale_t shim_duplocale(locale_t locale) {
+    return record_locale(duplocale(locale));
+}
+WORKER_SHIM(duplocale)
+
+static int shim_freelocale(locale_t locale) {
+    guest_free(take_locale(locale));
+    return freelocale(locale);
+}
+WORKER_SHIM(freelocale)
+
+static void restore_locale(void) {
+    libc_state *libc = state();
+    locale_record *record = take_locale(libc->thread_locale);
+    // The others name objects of the process that forked.
+    while (libc->locales) {
+        locale_record *other = libc->locales;
+        libc->locales = other->next;
+        guest_free(other);
+    }
+    locale_t locale = nullptr;
+    for (size_t index = 0; record && index < LOCALE_CATEGORIES; ++index) {
+        darwin_locale_prepare(record->names[index]);
+        locale_t next = newlocale(locale_masks[index], record->names[index], locale);
+        if (locale) {
+            freelocale(locale);
+        }
+        locale = next;
+    }
+    guest_free(record);
+    if (record_locale(locale)) {
+        uselocale(locale);
+    } else if (libc->uses_c_locale) {
+        uselocale(_c_locale);
+    }
+}
 
 // MARK: - Regular expressions
 
@@ -301,9 +390,9 @@ int libc_capture(void **storage) {
     libc->argc = *_NSGetArgc();
     libc->argv = *_NSGetArgv();
     libc->progname = *_NSGetProgname();
-    os_unfair_lock_lock(&libc->lock);
+    libc->thread_locale = uselocale(nullptr);
+    libc->uses_c_locale = libc->thread_locale == _c_locale;
     int error = capture_environment(libc, storage);
-    os_unfair_lock_unlock(&libc->lock);
     libc->getopt = (getopt_state){.option_index = optind,
                                   .option_errors = opterr,
                                   .option_reset = optreset,
@@ -331,6 +420,7 @@ void libc_restored(void) {
         setlocale(LC_ALL, libc->locale);
     }
     replay_expressions();
+    restore_locale();
 }
 
 // MARK: - Results that the caller frees

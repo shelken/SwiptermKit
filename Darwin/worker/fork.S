@@ -13,6 +13,7 @@
 entry _worker_fork, FORK_PLAIN
 entry _worker_daemon, FORK_DAEMON
 entry _worker_forkpty, FORK_TERMINAL
+entry _worker_raw_fork, FORK_RAW
 
 // The child continues here with a copy of the parent's stack, for which no frame of the runner may be needed.
 fork_enter:

@@ -3,6 +3,7 @@
 #include "broker/protocol.h"
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/host.h"
 #include "runner/loader/image.h"
@@ -32,13 +33,14 @@
 #include <util.h>
 
 extern int worker_fork(void);
+extern int worker_raw_fork(void);
 extern int worker_daemon(int, int);
 extern int worker_forkpty(int *, char *, const struct termios *, const struct winsize *);
 [[noreturn]] extern void worker_fork_resume(uintptr_t context);
 
 WORKER_SHIM_AS(fork, worker_fork)
-WORKER_SHIM_AS(__fork, worker_fork)
-WORKER_SHIM_AS(vfork, worker_fork)
+WORKER_SHIM_AS(__fork, worker_raw_fork)
+WORKER_SHIM_AS(vfork, worker_raw_fork)
 WORKER_SHIM_AS(daemon, worker_daemon)
 WORKER_SHIM_AS(forkpty, worker_forkpty)
 
@@ -59,13 +61,17 @@ static vm_prot_t region_max_protection(const fork_region *region) {
     return region->protection | (region->kind == FORK_REGION_COPY && region->upgradable ? VM_PROT_WRITE : 0);
 }
 
+static bool has_port(const fork_region *region) {
+    return region->kind != FORK_REGION_PROTECT && region->kind != FORK_REGION_ABSENT;
+}
+
 static void add_region(snapshot *snapshot, fork_region region, mach_port_t port) {
     if (snapshot->region_count == snapshot->region_capacity) {
         snapshot->region_capacity = MAX(snapshot->region_capacity * 2, 64);
         snapshot->regions = realloc(snapshot->regions, snapshot->region_capacity * sizeof(*snapshot->regions));
     }
     snapshot->regions[snapshot->region_count++] = region;
-    if (region.kind != FORK_REGION_PROTECT) {
+    if (has_port(&region)) {
         payload_ports ports = {snapshot->ports, snapshot->port_count, snapshot->port_capacity};
         payload_add_port(&ports, port);
         snapshot->ports = ports.items;
@@ -108,6 +114,12 @@ static void take_memory(snapshot *snapshot) {
     size_t first = snapshot->region_count;
     arena_enumerate(^(const arena_region *region) {
         if (snapshot->error) {
+            return;
+        }
+        if (region->inheritance == VM_INHERIT_NONE) {
+            add_region(snapshot,
+                       (fork_region){.kind = FORK_REGION_ABSENT, .address = region->address, .size = region->size},
+                       MACH_PORT_NULL);
             return;
         }
         if (region->protection & VM_PROT_EXECUTE) {
@@ -245,7 +257,52 @@ static void take_memory(snapshot *snapshot) {
 
 // MARK: - Parent
 
-static int copy_process(fork_context *context, const sigset_t *mask, pid_t *process) {
+// What guards the variables of the guest in the order in which they are locked, before the environment and the heap.
+static pthread_mutex_t *const guest_locks[] = {
+    &darwin_locks.host_library, &darwin_locks.missing, &darwin_runtime.directory_lock, &darwin_locks.fd,
+    &darwin_locks.databases,    &darwin_locks.copies,  &darwin_locks.removals,
+};
+
+static int capture(snapshot *snapshot, bool *jit) {
+    for (size_t index = 0; index < sizeof(guest_locks) / sizeof(*guest_locks); ++index) {
+        pthread_mutex_lock(guest_locks[index]);
+    }
+    darwin_host_paths_lock();
+    libc_lock();
+    void *environment = nullptr;
+    int error = libc_capture(&environment);
+    jit_lock();
+    darwin_vfd_lock_mmaps();
+    heap_lock();
+    arena_lock();
+    threads_lock();
+    if (!error) {
+        stdio_capture();
+        threads_capture();
+        take_memory(snapshot);
+        *jit = jit_is_used();
+        error = snapshot->error;
+    }
+    threads_unlock();
+    arena_unlock();
+    heap_unlock();
+    darwin_vfd_unlock_mmaps();
+    jit_unlock();
+    guest_free(environment);
+    libc_unlock();
+    darwin_host_paths_unlock();
+    for (size_t index = sizeof(guest_locks) / sizeof(*guest_locks); index > 0; --index) {
+        pthread_mutex_unlock(guest_locks[index - 1]);
+    }
+    if (snapshot->error_message) {
+        darwin_log("fork: %s\n", snapshot->error_message);
+        free(snapshot->error_message);
+    }
+    return error;
+}
+
+static int copy_process(fork_context *context, pid_t *process) {
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_loader_lock();
     pthread_mutex_lock(&darwin_locks.exec);
     pthread_mutex_lock(&darwin_locks.popen);
@@ -265,7 +322,7 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         slot->priority = darwin_self->priority;
         slot->service = (bool)darwin_self->service;
         slot->dyld_info = darwin_self->dyld_info;
-        payload_state(&launch.state, slot, *mask);
+        payload_state(&launch.state, slot, context->mask);
         error = darwin_vfd_export_transfer(true, &launch.state.transfer);
         if (!error) {
             launch.state.has_virtual_cwd = darwin_vfd_get_cwd(&(darwin_vfd_file){});
@@ -278,27 +335,8 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         error = payload_open_files(&ports, &fds, &launch.state.fd_count, true);
     }
     snapshot snapshot = {.ports = ports.items, .port_count = ports.count, .port_capacity = ports.capacity};
-    void *environment = nullptr;
     if (!error) {
-        error = libc_capture(&environment);
-    }
-    if (!error) {
-        jit_lock();
-        heap_lock();
-        arena_lock();
-        stdio_capture();
-        threads_capture();
-        take_memory(&snapshot);
-        launch.jit = jit_is_used();
-        arena_unlock();
-        heap_unlock();
-        jit_unlock();
-        guest_free(environment);
-        error = snapshot.error;
-        if (snapshot.error_message) {
-            darwin_log("fork: %s\n", snapshot.error_message);
-            free(snapshot.error_message);
-        }
+        error = capture(&snapshot, &launch.jit);
     }
     if (!error) {
         launch.region_count = (uint32_t)snapshot.region_count;
@@ -328,23 +366,28 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
     pthread_mutex_unlock(&darwin_locks.popen);
     pthread_mutex_unlock(&darwin_locks.exec);
     darwin_loader_unlock();
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return error;
 }
 
 static pid_t copy_and_continue(fork_context *context) {
-    thread_current();
-    sigset_t mask;
-    signals_block(&mask);
-    calls_atfork_prepare();
-    pid_t process = -1;
-    int error = copy_process(context, &mask, &process);
-    calls_atfork_parent();
-    pthread_sigmask(SIG_SETMASK, &mask, nullptr);
-    if (error) {
-        errno = error == ECANCELED ? EAGAIN : error;
-        return -1;
+    guest_thread *thread = thread_current();
+    if (context->kind != FORK_RAW) {
+        calls_atfork_prepare();
     }
-    return process;
+    context->error = errno;
+    fegetenv(&context->environment);
+    signals_block_async(&context->mask);
+    pid_t process = -1;
+    // The stack and the record of a thread of the host lie outside of the arena.
+    int error = thread->foreign ? ENOTSUP : darwin_process_limit_check() ?: copy_process(context, &process);
+    thread->mask = context->mask;
+    signals_unblock_async(&context->mask);
+    errno = error == ECANCELED ? EAGAIN : error ?: context->error;
+    if (context->kind != FORK_RAW) {
+        calls_atfork_parent();
+    }
+    return error ? -1 : process;
 }
 
 int fork_parent(fork_context *context);
@@ -360,6 +403,7 @@ int fork_parent(fork_context *context) {
         }
         context->state[0] = (uint64_t)master;
         context->state[1] = (uint64_t)slave;
+        errno = saved;
     }
     pid_t process = copy_and_continue(context);
     if (context->kind == FORK_DAEMON && process > 0) {
@@ -378,9 +422,6 @@ int fork_parent(fork_context *context) {
             }
         }
         errno = error;
-    }
-    if (process >= 0) {
-        errno = saved;
     }
     return process;
 }
@@ -444,7 +485,7 @@ static int map_memory(const fork_region *regions, size_t count, mach_port_t *por
     size_t mapped = 0;
     for (size_t index = 0; index < count; ++index) {
         const fork_region *region = &regions[index];
-        if (region->kind == FORK_REGION_PROTECT) {
+        if (!has_port(region)) {
             continue;
         }
         int error = region->kind == FORK_REGION_CODE ? map_code(region, port, error_message)
@@ -506,6 +547,7 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     heap_restored();
     // It is still the state of the other process.
     darwin_vfd_post_fork_reset();
+    darwin_fd_unlimited_restored();
     error = payload_take_files(ports, fds, launch->state.fd_count, launch->state.has_virtual_cwd, error_message);
     if (!error) {
         error = darwin_error(error_message, "receive", "the open files",
@@ -518,18 +560,19 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     if (error) {
         return error;
     }
+    for (uint32_t index = 0; index < launch->region_count; ++index) {
+        if (regions[index].kind == FORK_REGION_ABSENT) {
+            arena_munmap((void *)regions[index].address, regions[index].size);
+        }
+    }
     stdio_restored();
     libc_restored();
-    guest_thread *thread = (guest_thread *)launch->thread;
-    threads_restored(thread);
+    darwin_databases_restored();
+    threads_restored((guest_thread *)launch->thread);
     if (!inherit_jit(regions, launch->region_count)) {
         return darwin_error(error_message, "restore", "JIT memory", EAGAIN);
     }
     signals_restored();
-    if (thread->alternate.ss_size && !(thread->alternate.ss_flags & SS_DISABLE)) {
-        stack_t stack = {.ss_sp = thread->alternate.ss_sp, .ss_size = thread->alternate.ss_size};
-        sigaltstack(&stack, nullptr);
-    }
     darwin_symbols_init();
     darwin_host_libraries_restored();
     if (launch->tainted) {
@@ -539,6 +582,8 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
         darwin_loader_lock();
     }
     payload_apply_state(&launch->state);
+    const guest_thread *thread = thread_self();
+    pthread_set_qos_class_self_np(thread->qos_class, thread->qos_priority);
     mach_port_t events;
     error = darwin_client_ready(worker_process.broker, nullptr, &events);
     if (error) {
@@ -548,7 +593,6 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     signals_attach(events);
     darwin_ports_start();
     uintptr_t context = launch->context;
-    thread->mask = launch->state.mask;
     darwin_client_assignment_dispose(assignment);
     worker_fork_resume(context);
 }
@@ -556,7 +600,13 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
 int fork_child(fork_context *context);
 
 int fork_child(fork_context *context) {
-    calls_atfork_child();
+    fesetenv(&context->environment);
+    thread_self()->mask = context->mask;
+    signals_unblock_async(&context->mask);
+    errno = context->error;
+    if (context->kind != FORK_RAW) {
+        calls_atfork_child();
+    }
     int result = 0;
     if (context->kind == FORK_DAEMON) {
         bool keep_directory = (int)context->arguments[0], keep_descriptors = (int)context->arguments[1];
@@ -581,10 +631,5 @@ int fork_child(fork_context *context) {
         guest_close((int)context->state[0]);
         guest_login_tty((int)context->state[1]);
     }
-    const guest_thread *thread = thread_self();
-    sigset_t mask = thread ? thread->mask : 0;
-    int saved = errno;
-    pthread_sigmask(SIG_SETMASK, &mask, nullptr);
-    errno = saved;
     return result;
 }

@@ -28,6 +28,11 @@ struct darwin_locks darwin_locks = {
     .fd = PTHREAD_MUTEX_INITIALIZER,
     .ports = PTHREAD_MUTEX_INITIALIZER,
     .handoff = PTHREAD_MUTEX_INITIALIZER,
+    .databases = PTHREAD_MUTEX_INITIALIZER,
+    .copies = PTHREAD_MUTEX_INITIALIZER,
+    .removals = PTHREAD_MUTEX_INITIALIZER,
+    .utmpx = PTHREAD_MUTEX_INITIALIZER,
+    .environment = PTHREAD_MUTEX_INITIALIZER,
 };
 
 static pthread_mutex_t *const fork_locks[] = {
@@ -35,6 +40,7 @@ static pthread_mutex_t *const fork_locks[] = {
     &darwin_locks.exec,         &darwin_locks.popen,   &darwin_locks.command,
     &darwin_locks.xpc,          &darwin_locks.bundles, &darwin_runtime.directory_lock,
     &darwin_locks.images,       &darwin_locks.ports,   &darwin_locks.handoff,
+    &darwin_locks.environment,
 };
 
 static int fork_barrier[2];

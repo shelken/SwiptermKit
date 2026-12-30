@@ -2161,7 +2161,9 @@ int darwin_vfd_export_transfer(bool for_fork, fs_transfer_ref *transfer) {
     *transfer = (fs_transfer_ref){};
     uint8_t excluded = for_fork ? FD_CLOFORK : FD_CLOEXEC;
     os_unfair_lock_lock(&vfd_lock);
-    darwin_vfd_file cwd = cwd_file;
+    const vfd_thread_cwd *thread =
+        for_fork && thread_cwd_active ? thread_cwd_find_locked(pthread_self(), false) : nullptr;
+    darwin_vfd_file cwd = thread ? thread->file : cwd_file;
     size_t capacity = (size_t)(vfd_high + 1);
     fs_transfer_item *items = capacity > 0 ? malloc(capacity * sizeof(*items)) : nullptr;
     fs_client **clients = capacity > 0 ? malloc(capacity * sizeof(*clients)) : nullptr;

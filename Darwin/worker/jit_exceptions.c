@@ -41,6 +41,8 @@ static bool handle(fault_request *request) {
     }
     threads_state *threads = &worker_control->threads;
     thread_t thread = MACH_PORT_NULL;
+    sigset_t mask;
+    signals_block_async(&mask);
     os_unfair_lock_lock(&threads->lock);
     for (const guest_thread *it = threads->first; it && !thread; it = it->next) {
         if (it->id == request->thread && !it->exiting) {
@@ -48,6 +50,7 @@ static bool handle(fault_request *request) {
         }
     }
     os_unfair_lock_unlock(&threads->lock);
+    signals_unblock_async(&mask);
     arm_exception_state64_t exception;
     mach_msg_type_number_t count = ARM_EXCEPTION_STATE64_COUNT;
     if (!thread ||
@@ -58,6 +61,7 @@ static bool handle(fault_request *request) {
 }
 
 static void *receive_faults(void *) {
+    signals_thread_started(true);
     pthread_setname_np("JIT");
     for (;;) {
         fault_request request;

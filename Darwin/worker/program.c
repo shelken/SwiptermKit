@@ -565,7 +565,7 @@ static void announce_ready(void) {
 static bool suspended;
 static sigset_t pending;
 
-// Runs on the stack of the program with all signals blocked.
+// Runs on the stack of the program in a critical section.
 static void run_program(void *context) {
     const sigset_t mask = thread_self()->mask;
     bool replacing = context;
@@ -599,7 +599,7 @@ static void run_program(void *context) {
         if (getrlimit(RLIMIT_NOFILE, &limit) == 0) {
             program_limit_changed(RLIMIT_NOFILE, &limit);
         }
-        guest_sigmask(SIG_SETMASK, &mask, nullptr);
+        signals_unblock_async(&mask);
         darwin_command_proxy();
     }
     int fd_error = darwin_fd_enter() ?: darwin_process_apply(&darwin_guest.attributes);
@@ -613,7 +613,7 @@ static void run_program(void *context) {
         worker_exit(126);
     }
     darwin_ports_start();
-    guest_sigmask(SIG_SETMASK, &mask, nullptr);
+    signals_unblock_async(&mask);
     glue_calls();
 }
 
@@ -636,7 +636,7 @@ static int enter_program(sigset_t mask, sigset_t ignored, bool replacing) {
         darwin_log("%s: cannot map the stack: %s\n", darwin_guest.path, strerror(error));
         return 126;
     }
-    thread_self()->mask = mask;
+    thread_self()->mask = mask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
     worker_switch_stack(thread_self()->stack_top, run_program, replacing ? &worker_process : nullptr);
 }
 

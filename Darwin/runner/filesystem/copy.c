@@ -1,6 +1,7 @@
 #include "runner/filesystem/filesystem.h"
 
 #include "runner/filesystem/vfd.h"
+#include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/descriptors.h"
 #include "shared/volume.h"
@@ -59,22 +60,21 @@ typedef struct copy_record {
     char *attribute;
 } copy_record;
 
-static pthread_mutex_t records_lock = PTHREAD_MUTEX_INITIALIZER;
 static copy_record *records;
 
 static copy_record *record_find(copyfile_state_t state) {
-    pthread_mutex_lock(&records_lock);
+    pthread_mutex_lock(&darwin_locks.copies);
     copy_record *record = records;
     while (record != nullptr && record->state != state) {
         record = record->next;
     }
-    pthread_mutex_unlock(&records_lock);
+    pthread_mutex_unlock(&darwin_locks.copies);
     return record;
 }
 
 static void record_remove(copyfile_state_t state) {
     copy_record *removed = nullptr;
-    pthread_mutex_lock(&records_lock);
+    pthread_mutex_lock(&darwin_locks.copies);
     for (copy_record **link = &records; *link != nullptr; link = &(*link)->next) {
         if ((*link)->state == state) {
             removed = *link;
@@ -82,7 +82,7 @@ static void record_remove(copyfile_state_t state) {
             break;
         }
     }
-    pthread_mutex_unlock(&records_lock);
+    pthread_mutex_unlock(&darwin_locks.copies);
     if (removed != nullptr) {
         free(removed->attribute);
         free(removed);
@@ -93,10 +93,10 @@ static copy_record *record_add(copyfile_state_t state) {
     record_remove(state);
     copy_record *record = calloc(1, sizeof(*record));
     record->state = state;
-    pthread_mutex_lock(&records_lock);
+    pthread_mutex_lock(&darwin_locks.copies);
     record->next = records;
     records = record;
-    pthread_mutex_unlock(&records_lock);
+    pthread_mutex_unlock(&darwin_locks.copies);
     return record;
 }
 

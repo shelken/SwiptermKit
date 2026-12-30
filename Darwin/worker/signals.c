@@ -11,6 +11,7 @@
 #include "worker/shim.h"
 #include "worker/process.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <mach/arm/thread_status.h>
 #include <mach/semaphore.h>
@@ -60,6 +61,123 @@ static bool is_fault(int number) {
     return number == SIGSEGV || number == SIGBUS || number == SIGILL;
 }
 
+// MARK: - Critical sections
+
+static const sigset_t synchronous = sigmask(SIGSEGV) | sigmask(SIGBUS) | sigmask(SIGILL) | sigmask(SIGFPE) |
+                                    sigmask(SIGTRAP) | sigmask(SIGSYS);
+
+// Thread-specific data of the host, since nothing sets up the thread-local variables of the module.
+typedef union {
+    void *value;
+    struct {
+        uint16_t depth;
+        // What `depth` is outside of all sections, which is only non-zero for a helper of the runtime.
+        uint8_t base;
+        // The signal whose crash report the thread writes.
+        uint8_t reporting;
+        // Signals of faults that another process or the program itself sent meanwhile, and which of them were pending
+        // for the thread before.
+        uint16_t deferred;
+        uint16_t pending;
+    };
+} critical_state;
+
+static_assert(sizeof(critical_state) == sizeof(void *) && SIGSYS <= 16);
+
+static pthread_key_t critical_key;
+// Holds the address of the last instruction that may have faulted in a critical section, and how often it came back in
+// the bits above.
+static pthread_key_t suspect_key;
+
+static critical_state critical_load(void) {
+    return (critical_state){.value = pthread_getspecific(critical_key)};
+}
+
+static void critical_store(critical_state critical) {
+    pthread_setspecific(critical_key, critical.value);
+}
+
+static void block_asynchronous(void) {
+    sigset_t asynchronous = ~synchronous;
+    pthread_sigmask(SIG_SETMASK, &asynchronous, nullptr);
+}
+
+static guest_thread *pick_thread(int number);
+
+// All signals must be blocked, and `mask` is what the thread blocks afterwards.
+static void critical_leave(sigset_t mask) {
+    critical_state critical = critical_load();
+    sigset_t deferred = 0, pending = critical.pending;
+    if (--critical.depth == critical.base) {
+        deferred = critical.deferred;
+        critical.deferred = critical.pending = 0;
+    }
+    critical_store(critical);
+    if (deferred) {
+        pthread_setspecific(suspect_key, nullptr);
+    }
+    for (int number = 1; deferred; ++number) {
+        if (!(deferred & sigmask(number))) {
+            continue;
+        }
+        deferred &= ~sigmask(number);
+        mach_port_t target = pthread_mach_thread_np(pthread_self());
+        if (!(pending & sigmask(number)) && (!thread_self() || (mask & sigmask(number)))) {
+            const guest_thread *thread = pick_thread(number);
+            if (thread && (!(thread->mask & sigmask(number)) || (thread->waiting & sigmask(number)))) {
+                target = thread->port;
+            }
+        }
+        __pthread_kill(target, number);
+    }
+}
+
+void signals_block(sigset_t *previous) {
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, previous);
+}
+
+void signals_block_async(sigset_t *previous) {
+    sigset_t mask;
+    signals_block(&mask);
+    critical_state critical = critical_load();
+    if (critical.depth++ == critical.base && (mask & synchronous)) {
+        sigset_t pending = 0;
+        sigpending(&pending);
+        critical.pending = (uint16_t)(pending & synchronous);
+    }
+    critical_store(critical);
+    block_asynchronous();
+    if (previous) {
+        *previous = mask;
+    }
+}
+
+void signals_unblock_async(const sigset_t *mask) {
+    signals_block(nullptr);
+    critical_leave(*mask);
+    pthread_sigmask(SIG_SETMASK, mask, nullptr);
+}
+
+void signals_thread_started(bool helper) {
+    critical_store((critical_state){.depth = 1, .base = helper, .deferred = critical_load().deferred});
+    block_asynchronous();
+}
+
+void signals_hold(bool keep) {
+    signals_block(nullptr);
+    critical_state critical = keep ? critical_load() : (critical_state){};
+    critical_store((critical_state){.depth = 1, .deferred = critical.deferred, .pending = critical.pending});
+    block_asynchronous();
+}
+
+sigset_t signals_pending(void) {
+    sigset_t pending = 0;
+    sigpending(&pending);
+    return pending | critical_load().deferred;
+}
+
 // MARK: - Events
 
 static struct {
@@ -95,6 +213,8 @@ enum : uint32_t {
 
 static guest_thread *pick_thread(int number) {
     threads_state *threads = &worker_control->threads;
+    sigset_t mask;
+    signals_block_async(&mask);
     while (!proxy.stopped && !os_unfair_lock_trylock(&threads->lock)) {
         sched_yield();
     }
@@ -115,6 +235,7 @@ static guest_thread *pick_thread(int number) {
     if (!proxy.stopped) {
         os_unfair_lock_unlock(&threads->lock);
     }
+    signals_unblock_async(&mask);
     return found ?: oldest;
 }
 
@@ -123,6 +244,8 @@ static void suspend_guest(void) {
         return;
     }
     threads_state *threads = &worker_control->threads;
+    sigset_t mask;
+    signals_block_async(&mask);
     while (!os_unfair_lock_trylock(&threads->lock)) {
         sched_yield();
     }
@@ -134,6 +257,7 @@ static void suspend_guest(void) {
     }
     proxy.stopped = true;
     os_unfair_lock_unlock(&threads->lock);
+    signals_unblock_async(&mask);
 }
 
 static void resume_guest(void) {
@@ -146,12 +270,12 @@ static void resume_guest(void) {
 // EVFILT_SIGNAL does not see pthread_kill(2). kill(2) takes the first thread that does not block the signal right now,
 // or any when all do, so the calling thread offers itself and signal_enter passes the signal on.
 static void send_signal(int number) {
-    sigset_t set = sigmask(number);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+    sigset_t set = sigmask(number), previous;
+    pthread_sigmask(SIG_UNBLOCK, &set, &previous);
     proxy.sending = number;
     (kill)((getpid)(), number);
     proxy.sending = 0;
-    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
 }
 
 static void receive_signal(const darwin_event *event) {
@@ -212,6 +336,7 @@ static void receive_event(const darwin_event *event) {
 }
 
 static void *serve(void *) {
+    signals_thread_started(true);
     pthread_setname_np("darwin-signals");
     for (;;) {
         semaphore_wait(proxy.wake);
@@ -237,10 +362,14 @@ int signals_init(void) {
     semaphore_create(mach_task_self(), &proxy.wake, SYNC_POLICY_FIFO, 0);
     semaphore_create(mach_task_self(), &proxy.ended, SYNC_POLICY_FIFO, 0);
     semaphore_create(mach_task_self(), &proxy.unpaused, SYNC_POLICY_FIFO, 0);
+    int error = pthread_key_create(&critical_key, nullptr) ?: pthread_key_create(&suspect_key, nullptr);
+    if (error) {
+        return error;
+    }
     sigset_t previous;
     signals_block(&previous);
     pthread_t thread;
-    int error = pthread_create(&thread, nullptr, serve, nullptr);
+    error = pthread_create(&thread, nullptr, serve, nullptr);
     pthread_sigmask(SIG_SETMASK, &previous, nullptr);
     return error;
 }
@@ -275,7 +404,7 @@ void signals_detach(void) {
 
 void signals_settle(void) {
     sigset_t previous;
-    signals_block(&previous);
+    signals_block_async(&previous);
     mach_port_t events = proxy.events;
     if (events) {
         _Atomic bool done = false;
@@ -288,7 +417,7 @@ void signals_settle(void) {
             }
         }
     }
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    signals_unblock_async(&previous);
 }
 
 static void stop_by_default(int number) {
@@ -334,7 +463,8 @@ static int install_action(int number, bool force) {
         host.sa_sigaction = glue_signal;
         host.sa_mask = action->sa_mask;
         host.sa_flags = action->sa_flags & ~(custom ? SA_RESETHAND : 0);
-        if (!custom || is_fault(number)) {
+        // Those of faults stay blocked only until signal_enter knows what this one is.
+        if (!custom || (synchronous & sigmask(number))) {
             sigfillset(&host.sa_mask);
         }
         if (!custom) {
@@ -415,12 +545,14 @@ void signals_restored(void) {
 void signals_discard(void) {
     sigset_t pending = 0;
     bool have_pending = sigpending(&pending) == 0;
-    struct sigaction ignore = {.sa_handler = SIG_IGN};
+    struct sigaction ignore = {.sa_handler = SIG_IGN}, initial = {.sa_handler = SIG_DFL};
     for (int number = 1; number < NSIG; ++number) {
         if (number == SIGKILL || number == SIGSTOP) {
             continue;
         }
-        if (!have_pending || (pending & sigmask(number))) {
+        if (synchronous & sigmask(number)) {
+            apply_host_action(number, &initial, false);
+        } else if (!have_pending || (pending & sigmask(number))) {
             apply_host_action(number, &ignore, true);
         }
     }
@@ -440,12 +572,6 @@ void signals_start(sigset_t ignored) {
     }
 }
 
-void signals_block(sigset_t *previous) {
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, previous);
-}
-
 int guest_sigaction(int number, const struct sigaction *action, struct sigaction *old) {
     if (number <= 0 || number >= NSIG || (action && (number == SIGKILL || number == SIGSTOP))) {
         errno = EINVAL;
@@ -457,11 +583,11 @@ int guest_sigaction(int number, const struct sigaction *action, struct sigaction
         struct sigaction next = *action;
         next.sa_mask &= ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
         sigset_t mask;
-        signals_block(&mask);
+        signals_block_async(&mask);
         *current = next;
         int result = install(number);
         signals_publish();
-        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+        signals_unblock_async(&mask);
         if (result != 0) {
             return -1;
         }
@@ -499,6 +625,35 @@ static void restore_context(ucontext_t *context) {
     context->uc_sigmask = frame->context.uc_sigmask;
     context->uc_onstack = frame->context.uc_onstack;
     thread->mask = frame->context.uc_sigmask;
+    signals_block(nullptr);
+    critical_leave(context->uc_sigmask);
+}
+
+// mach_o::UnsafeHeader::hasMachOMagic in /usr/lib/dyld dereferences a null header from _dyld_get_image_uuid when
+// libsystem_trace inspects guest os_state handlers unknown to dyld.
+static bool is_header_check(const uint32_t *pc) {
+    if ((pc[0] & 0xffffffe0) != 0xb9400000) {
+        return false;
+    }
+    for (int i = 1; i < 12; ++i) {
+        if (pc[i] == 0xd65f03c0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool recover_null_header(const siginfo_t *info, ucontext_t *context) {
+    _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
+    const uint32_t *pc = (const uint32_t *)arm_thread_state64_get_pc(*state);
+    Dl_info image = {};
+    if (info->si_addr || state->__x[0] || !dladdr(pc, &image) || strcmp(image.dli_fname, "/usr/lib/dyld") != 0 ||
+        !is_header_check(pc)) {
+        return false;
+    }
+    state->__x[0] = 0;
+    arm_thread_state64_set_pc_fptr(*state, (void *)arm_thread_state64_get_lr(*state));
+    return true;
 }
 
 static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context) {
@@ -508,7 +663,7 @@ static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context)
     if (number != SIGSEGV && number != SIGBUS) {
         return false;
     }
-    if (jit_handle_fault((uintptr_t)info->si_addr, context)) {
+    if (jit_handle_fault((uintptr_t)info->si_addr, context) || recover_null_header(info, context)) {
         return true;
     }
     darwin_missing_symbol_check((uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss));
@@ -527,6 +682,18 @@ static bool was_sent(int number, const siginfo_t *info) {
     return !info->si_pid && !(raised & sigmask(number));
 }
 
+// Whether an instruction may have caused the signal. XNU keeps one sender for all signals of a process, so it names
+// none for many that were sent, and one that an interrupt or a page fault delivers comes with the syndrome of that or
+// of any earlier exception (xnu-12377.1.9).
+static bool may_be_fault(int number, const siginfo_t *info, const ucontext_t *context) {
+    enum { SYSTEM_CALL = 0x15, INSTRUCTION_ABORT = 0x20, DATA_ABORT = 0x24 };
+    uint32_t class = context->uc_mcontext->__es.__esr >> 26;
+    if (!(synchronous & sigmask(number)) || number == SIGSYS || class == SYSTEM_CALL || was_sent(number, info)) {
+        return false;
+    }
+    return number == SIGSEGV || number == SIGBUS || (class != INSTRUCTION_ABORT && class != DATA_ABORT);
+}
+
 static void describe(int number, siginfo_t *info) {
     if (!was_sent(number, info)) {
         return;
@@ -541,13 +708,67 @@ static void describe(int number, siginfo_t *info) {
     info->si_status = proxy.received[number].status;
 }
 
-bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *frame) {
-    ucontext_t *interrupted = context;
-    // A debugger that detached sent it.
-    if (number == SIGCONT && !was_sent(number, info)) {
+// Returns false for a signal that the program may see.
+static bool handle_critical(int number, bool sent, const ucontext_t *context) {
+    critical_state critical = critical_load();
+    if (!(synchronous & sigmask(number))) {
         return false;
     }
-    if (!thread_self() && (proxy.sending == number || was_sent(number, info))) {
+    if (critical.reporting && !critical.depth) {
+        if (!sent) {
+            worker_terminate(critical.reporting);
+        }
+        return true;
+    }
+    // A thread that is not one of the program may just not be yet.
+    if (!critical.depth && thread_self()) {
+        return false;
+    }
+    if (sent && critical.depth == critical.base) {
+        return false;
+    }
+    if (!sent) {
+        // Only a fault keeps coming back at once when the thread continues.
+        enum { ADDRESS_BITS = 56, FAULT_RETURNS = 8 };
+        uintptr_t instruction = (uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss);
+        uintptr_t suspect = (uintptr_t)pthread_getspecific(suspect_key);
+        uintptr_t returns = 0;
+        if ((critical.deferred & sigmask(number)) && (suspect & ((1ull << ADDRESS_BITS) - 1)) == instruction) {
+            returns = (suspect >> ADDRESS_BITS) + 1;
+        }
+        if (returns == FAULT_RETURNS) {
+            if (critical.depth) {
+                sigaction(number, &(struct sigaction){.sa_handler = SIG_DFL}, nullptr);
+            }
+            return critical.depth != 0;
+        }
+        pthread_setspecific(suspect_key, (const void *)(returns << ADDRESS_BITS | instruction));
+    }
+    critical.deferred |= (uint16_t)sigmask(number);
+    critical_store(critical);
+    return true;
+}
+
+static void report_crash(int number, const siginfo_t *info, const ucontext_t *context) {
+    critical_state critical = critical_load();
+    critical.reporting = (uint8_t)number;
+    critical_store(critical);
+    pthread_sigmask(SIG_UNBLOCK, &synchronous, nullptr);
+    darwin_crash_report(number, info, context);
+}
+
+bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *frame) {
+    ucontext_t *interrupted = context;
+    bool sent = synchronous & sigmask(number) ? !may_be_fault(number, info, interrupted) : was_sent(number, info);
+    // A debugger that detached sent it.
+    if (number == SIGCONT && !sent) {
+        return false;
+    }
+    sent |= !thread_self() && proxy.sending == number;
+    if (handle_critical(number, sent, interrupted)) {
+        return false;
+    }
+    if (!thread_self() && sent) {
         guest_thread *thread = pick_thread(number);
         if (thread) {
             __pthread_kill(thread->port, number);
@@ -555,15 +776,21 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
         return false;
     }
     if (thread_self() && thread_self()->pending_restore) {
+        block_asynchronous();
         restore_context(interrupted);
         return false;
     }
     int saved = errno;
+    struct sigaction action = state()->actions[number];
+    bool custom = action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN;
+    if (!custom || (synchronous & sigmask(number))) {
+        sigset_t handling = interrupted->uc_sigmask | ~synchronous;
+        pthread_sigmask(SIG_SETMASK, &handling, nullptr);
+    }
     if (handle_fault(number, info, interrupted)) {
         errno = saved;
         return false;
     }
-    struct sigaction action = state()->actions[number];
     if (action.sa_handler == SIG_IGN) {
         return false;
     }
@@ -596,7 +823,7 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
         blocked |= sigmask(number);
     }
     thread_current()->mask = blocked;
-    if (is_fault(number)) {
+    if (synchronous & sigmask(number)) {
         pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
     }
     errno = saved;
@@ -605,13 +832,17 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
 
 void signal_leave(signal_frame *frame) {
     guest_thread *thread = thread_self();
+    // The handler may have changed it.
+    const ucontext_t *interrupted = (const ucontext_t *)frame->arguments[2];
     if (frame->generation == worker_control->fork_generation) {
-        thread->mask = frame->context.uc_sigmask;
+        thread->mask = interrupted->uc_sigmask;
         return;
     }
+    frame->context = *interrupted;
+    frame->machine = *interrupted->uc_mcontext;
     // This is a forked child, for which the kernel made no signal frame.
     sigset_t blocked;
-    signals_block(nullptr);
+    signals_block_async(nullptr);
     proxy.restoring = true;
     sigset_t pending;
     sigpending(&pending);
@@ -620,7 +851,7 @@ void signal_leave(signal_frame *frame) {
     struct sigaction host = {.sa_sigaction = glue_signal, .sa_mask = UINT32_MAX, .sa_flags = SA_SIGINFO};
     apply_host_action(SIGUSR2, &host, true);
     __pthread_kill(thread->port, SIGUSR2);
-    blocked = ~sigmask(SIGUSR2);
+    blocked = ~(synchronous | sigmask(SIGUSR2));
     pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
     __builtin_trap();
 }
@@ -816,6 +1047,6 @@ static int shim_pthread_kill(pthread_t thread, int number) {
     if (number > 0 && number < NSIG) {
         proxy.received[number].sequence = 0;
     }
-    return pthread_kill(thread, number);
+    return pthread_kill(thread_native(thread), number);
 }
 WORKER_SHIM(pthread_kill)

@@ -23,8 +23,16 @@ typedef struct guest_thread {
     _Atomic sigset_t mask;
     _Atomic sigset_t waiting;
     stack_t alternate;
+    char name[64];
+    int cancel_state;
+    int cancel_type;
+    qos_class_t qos_class;
+    int qos_priority;
+    // What the thread was known as in the process that forked, until another thread takes the address.
+    _Atomic(pthread_t) ancestor;
     // Counts the handlers whose signal interrupts system calls.
     uint64_t interruptions;
+    int error;
     // What the runner keeps for each thread.
     _Alignas(16) uint8_t records[8192];
     _Alignas(16) uint8_t shells[PATH_MAX + 32];
@@ -43,6 +51,8 @@ typedef struct guest_thread {
     char *line;
     size_t line_size;
     pthread_t pthread;
+    // The native thread-specific data.
+    void **storage;
     mach_port_t port;
     uint64_t id;
     void *(*entry)(void *);
@@ -72,7 +82,10 @@ typedef struct {
 
 int threads_init(void);
 int threads_start(size_t stack_size);
-// Save the caller's native thread-specific values before copying the guest to another worker.
+void threads_lock(void);
+void threads_unlock(void);
+// Saves the native state of the caller before the guest is copied to another worker. Requires threads_lock() to be
+// held.
 void threads_capture(void);
 // Makes the calling thread, which is the only one, stand for the thread that forked.
 void threads_restored(guest_thread *thread);
@@ -80,6 +93,8 @@ void threads_reset(void);
 // Null in a thread of a host framework that never ran code of the guest.
 guest_thread *thread_self(void);
 guest_thread *thread_current(void);
+// The thread of this process that `thread` stands for, which may come from before a fork.
+pthread_t thread_native(pthread_t thread);
 void threads_suspend(bool suspend);
 bool threads_all_exited(void);
 [[noreturn]] void thread_returned(void *value);

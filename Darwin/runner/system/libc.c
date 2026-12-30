@@ -191,10 +191,10 @@ static char *shim_setlocale(int category, const char *locale) {
     return setlocale(category, locale);
 }
 DARWIN_SHIM(setlocale)
-#endif
 
 static locale_t shim_newlocale(int mask, const char *locale, locale_t base) {
     darwin_locale_prepare(locale);
     return newlocale(mask, locale, base);
 }
 DARWIN_SHIM(newlocale)
+#endif

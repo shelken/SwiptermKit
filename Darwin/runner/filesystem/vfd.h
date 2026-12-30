@@ -23,6 +23,8 @@ void darwin_vfd_attach(darwin_mounts *mounts);
 void darwin_vfd_reset(void);
 void darwin_vfd_post_fork_reset(void);
 void darwin_vfd_post_fork_reset_mmaps(void);
+void darwin_vfd_lock_mmaps(void);
+void darwin_vfd_unlock_mmaps(void);
 #ifndef DARWIN_WORKER
 // From here to darwin_vfd_fork_child, or fs_clients_fork_parent, nobody else can reach the volumes.
 int darwin_vfd_fork_prepare(fs_transfer_ref *transfer);

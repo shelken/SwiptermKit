@@ -39,8 +39,12 @@ static int create_unique(char *name, int suffix, int (^create)(void)) {
 }
 
 static int shim_mkostempsat_np(int dirfd, char *name, int suffix, int flags) {
+    if ((flags & ~(O_APPEND | O_SHLOCK | O_EXLOCK | O_CLOEXEC)) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
     return create_unique(
-        name, suffix, ^{ return darwin_open_at(dirfd, name, O_RDWR | O_CREAT | O_EXCL | (flags & O_CLOEXEC), 0600); });
+        name, suffix, ^{ return darwin_open_at(dirfd, name, O_RDWR | O_CREAT | O_EXCL | flags, 0600); });
 }
 DARWIN_SHIM(mkostempsat_np)
 
@@ -58,6 +62,19 @@ static int shim_mkstemp(char *name) {
     return shim_mkostemps(name, 0, 0);
 }
 DARWIN_SHIM(mkstemp)
+
+static int shim_mkstemp_dprotected_np(char *name, int protection_class, int protection_flags) {
+    int fd = shim_mkstemp(name);
+    if (fd >= 0 && darwin_fd_protect(fd, protection_class, protection_flags) != 0) {
+        int saved = errno;
+        shim_unlink(name);
+        shim_close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+DARWIN_SHIM(mkstemp_dprotected_np)
 
 static int shim_mkostemp(char *name, int flags) {
     return shim_mkostemps(name, 0, flags);

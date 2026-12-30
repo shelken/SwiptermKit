@@ -262,7 +262,7 @@ static struct dirent *vfd_dir_readdir(vfd_dir *d) {
     }
 }
 
-int darwin_closedir(DIR *dir) {
+static int directory_free(DIR *dir, bool keep) {
     if (!dir) {
         errno = EINVAL;
         return -1;
@@ -279,10 +279,14 @@ int darwin_closedir(DIR *dir) {
         link = &(*link)->next;
     }
     os_unfair_lock_unlock(&vfd_dir_lock);
+    int fd = dir->__dd_fd;
     if (!found) {
-        return closedir(dir);
+        if (keep && (dir->__dd_fd = darwin_fd_private(fcntl(fd, F_DUPFD_CLOEXEC, 0))) < 0) {
+            dir->__dd_fd = fd;
+            return -1;
+        }
+        return closedir(dir) != 0 ? -1 : keep ? fd : 0;
     }
-    int fd = found->base.__dd_fd;
     for (vfd_dir_pos *p = found->positions; p;) {
         vfd_dir_pos *next = p->next;
         free(p);
@@ -290,8 +294,17 @@ int darwin_closedir(DIR *dir) {
     }
     free(found->base.__dd_buf);
     free(found);
-    return darwin_vfd_close(fd);
+    return keep ? fd : darwin_vfd_close(fd);
 }
+
+int darwin_closedir(DIR *dir) {
+    return directory_free(dir, false);
+}
+
+static int shim_fdclosedir(DIR *dir) {
+    return directory_free(dir, true);
+}
+DARWIN_SHIM(fdclosedir)
 
 static int shim_closedir(DIR *dir) {
     return darwin_closedir(dir);
@@ -541,6 +554,75 @@ ssize_t shim___getdirentries64(int fd, char *buffer, size_t size, off_t *base) {
 }
 DARWIN_SHIM(__getdirentries64)
 
+// What the statistics of dirstat_np(3) consist of.
+typedef struct {
+    off_t total_size;
+    uint64_t descendants;
+} directory_statistics;
+
+typedef struct {
+    uint64_t *files;
+    size_t count;
+    size_t capacity;
+} linked_files;
+
+// Whether the file is new to the set.
+static bool linked_files_add(linked_files *set, uint64_t file) {
+    if (set->count * 2 >= set->capacity) {
+        linked_files grown = {.capacity = set->capacity == 0 ? 64 : set->capacity * 2};
+        grown.files = calloc(grown.capacity, sizeof(*grown.files));
+        if (grown.files == nullptr) {
+            return true;
+        }
+        for (size_t i = 0; i < set->capacity; ++i) {
+            if (set->files[i] != 0) {
+                linked_files_add(&grown, set->files[i]);
+            }
+        }
+        free(set->files);
+        *set = grown;
+    }
+    size_t slot = file % set->capacity;
+    while (set->files[slot] != 0 && set->files[slot] != file) {
+        slot = (slot + 1) % set->capacity;
+    }
+    if (set->files[slot] == file) {
+        return false;
+    }
+    set->files[slot] = file;
+    ++set->count;
+    return true;
+}
+
+// Counts a file with several links once, and passes over directories that cannot be read. Takes the descriptor.
+static void directory_measure(int fd, directory_statistics *statistics, linked_files *linked) {
+    struct stat parent;
+    DIR *listing = shim_fstat(fd, &parent) == 0 ? darwin_fdopendir(fd) : nullptr;
+    if (listing == nullptr) {
+        shim_close(fd);
+        return;
+    }
+    for (struct dirent *entry; (entry = shim_readdir(listing)) != nullptr;) {
+        struct stat info;
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
+            shim_fstatat(fd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        ++statistics->descendants;
+        if (!S_ISDIR(info.st_mode)) {
+            if (info.st_nlink == 1 || linked_files_add(linked, info.st_ino)) {
+                statistics->total_size += info.st_blocks * 512;
+            }
+        } else if (info.st_dev == parent.st_dev) {
+            int child = darwin_open_at(fd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (child >= 0) {
+                directory_measure(child, statistics, linked);
+            }
+        }
+    }
+    darwin_closedir(listing);
+}
+
 static int shim_dirstatat_np(int dirfd, const char *path, int flags, void *stats, size_t size) {
     int fd = darwin_open_at(dirfd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0) {
@@ -548,7 +630,20 @@ static int shim_dirstatat_np(int dirfd, const char *path, int flags, void *stats
     }
     int result = -1;
     if (darwin_vfd_is_virtual(fd)) {
-        errno = ENOTSUP;
+        // DIRSTAT_FAST_ONLY, for volumes that keep the statistics.
+        if ((flags & 1) != 0) {
+            shim_close(fd);
+            errno = ENOTSUP;
+            return -1;
+        }
+        int saved = errno;
+        directory_statistics statistics = {};
+        linked_files linked = {};
+        directory_measure(fd, &statistics, &linked);
+        free(linked.files);
+        memcpy(stats, &statistics, MIN(size, sizeof(statistics)));
+        errno = saved;
+        return 0;
     } else {
         int (*measure)(int, const char *, int, void *, size_t) = dlsym(RTLD_DEFAULT, "dirstatat_np");
         if (measure != nullptr) {

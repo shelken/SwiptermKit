@@ -2432,6 +2432,22 @@ static ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
 }
 DARWIN_SHIM(writev)
 
+// The guard is only a check.
+static ssize_t shim_guarded_write_np(int fd, const void *, const void *buffer, size_t size) {
+    return shim_write(fd, buffer, size);
+}
+DARWIN_SHIM(guarded_write_np)
+
+static ssize_t shim_guarded_pwrite_np(int fd, const void *, const void *buffer, size_t size, off_t offset) {
+    return shim_pwrite(fd, buffer, size, offset);
+}
+DARWIN_SHIM(guarded_pwrite_np)
+
+static ssize_t shim_guarded_writev_np(int fd, const void *, const struct iovec *vectors, int count) {
+    return shim_writev(fd, vectors, count);
+}
+DARWIN_SHIM(guarded_writev_np)
+
 static ssize_t shim_preadv(int fd, const struct iovec *vectors, int count, off_t offset) {
     if (darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_preadv(fd, vectors, count, offset);

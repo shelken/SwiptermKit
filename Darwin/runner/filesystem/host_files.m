@@ -1,15 +1,20 @@
 #include "runner/filesystem/host_files.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/volume.h"
 
 #include <aio.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -139,6 +144,34 @@ static int shim_aio_write(struct aiocb *request) {
 }
 DARWIN_SHIM(aio_write)
 
+static int shim_aio_readv(struct aiocb *request) {
+    static int (*fn)(struct aiocb *);
+    if (fn == nullptr) {
+        fn = (int (*)(struct aiocb *))dlsym(RTLD_DEFAULT, "aio_readv");
+    }
+    if (fn == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    darwin_vfd_use_host(request->aio_fildes);
+    return fn(request);
+}
+DARWIN_SHIM(aio_readv)
+
+static int shim_aio_writev(struct aiocb *request) {
+    static int (*fn)(struct aiocb *);
+    if (fn == nullptr) {
+        fn = (int (*)(struct aiocb *))dlsym(RTLD_DEFAULT, "aio_writev");
+    }
+    if (fn == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    darwin_vfd_use_host(request->aio_fildes);
+    return fn(request);
+}
+DARWIN_SHIM(aio_writev)
+
 static int shim_aio_fsync(int operation, struct aiocb *request) {
     darwin_vfd_use_host(request->aio_fildes);
     return aio_fsync(operation, request);
@@ -172,6 +205,56 @@ static void shim_xpc_dictionary_set_fd(xpc_object_t dictionary, const char *key,
     xpc_dictionary_set_fd(dictionary, key, fd);
 }
 DARWIN_SHIM(xpc_dictionary_set_fd)
+
+typedef xpc_object_t (*xpc_file_transfer_fd_fn)(int, void (^)(int)) __attribute__((ns_returns_retained));
+typedef xpc_object_t (*xpc_file_transfer_path_fn)(const char *, void (^)(int)) __attribute__((ns_returns_retained));
+
+static xpc_object_t shim_xpc_file_transfer_create_with_fd(int fd, void (^callback)(int error))
+    __attribute__((ns_returns_retained)) {
+    static xpc_file_transfer_fd_fn create_with_fd;
+    if (create_with_fd == nullptr) {
+        create_with_fd = (xpc_file_transfer_fd_fn)dlsym(RTLD_DEFAULT, "xpc_file_transfer_create_with_fd");
+    }
+    if (create_with_fd == nullptr) {
+        return nil;
+    }
+    darwin_vfd_use_host(fd);
+    return create_with_fd(fd, callback);
+}
+DARWIN_SHIM(xpc_file_transfer_create_with_fd)
+
+static xpc_object_t shim_xpc_file_transfer_create_with_path(const char *path, void (^callback)(int error))
+    __attribute__((ns_returns_retained)) {
+    static xpc_file_transfer_path_fn create_with_path;
+    if (create_with_path == nullptr) {
+        create_with_path = (xpc_file_transfer_path_fn)dlsym(RTLD_DEFAULT, "xpc_file_transfer_create_with_path");
+    }
+    if (create_with_path == nullptr) {
+        return nil;
+    }
+    char host[PATH_MAX];
+    const char *target = path;
+    if (path != nullptr) {
+        const char *guest = darwin_host_path_alias(path) ?: path;
+        DARWIN_NODE(node);
+        if (darwin_node_resolve_at(AT_FDCWD, guest, true, &node) && node.exists) {
+            if (darwin_node_ops(&node)->host_path(&node, host) == 0) {
+                target = host;
+            } else {
+                char alias[PATH_MAX], published[PATH_MAX];
+                if (darwin_node_translate(&node, "", alias) && darwin_host_path_publish(alias, published)) {
+                    strlcpy(host, published, sizeof(host));
+                    target = host;
+                }
+            }
+        } else {
+            snprintf(host, sizeof(host), "%s/missing", darwin_runtime.run_path);
+            target = host;
+        }
+    }
+    return create_with_path(target, callback);
+}
+DARWIN_SHIM(xpc_file_transfer_create_with_path)
 
 static int shim_fileport_makeport(int fd, mach_port_t *port) {
     darwin_vfd_use_host(fd);

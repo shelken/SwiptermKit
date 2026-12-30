@@ -91,7 +91,7 @@ struct dirent *guest_readdir(DIR *directory) {
     }
 }
 
-int guest_closedir(DIR *directory) {
+static int directory_free(DIR *directory) {
     if (!directory) {
         errno = EINVAL;
         return -1;
@@ -104,9 +104,15 @@ int guest_closedir(DIR *directory) {
     }
     guest_free(directory->__dd_buf);
     guest_free(directory);
-    return guest_close(fd);
+    return fd;
+}
+
+int guest_closedir(DIR *directory) {
+    int fd = directory_free(directory);
+    return fd < 0 ? -1 : guest_close(fd);
 }
 WORKER_SHIM_AS(closedir, guest_closedir)
+WORKER_SHIM_AS(fdclosedir, directory_free)
 
 static void restart(DIR *directory, off_t block) {
     if (darwin_vfd_is_virtual(directory->__dd_fd)) {

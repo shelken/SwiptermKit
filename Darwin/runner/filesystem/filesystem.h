@@ -4,10 +4,13 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <sys/mount.h>
 
 int darwin_open_at(int dirfd, const char *path, int flags, mode_t mode);
+// Gives the file that was opened a protection class, as open_dprotected_np(2) takes it with its flags.
+int darwin_fd_protect(int fd, int protection_class, int protection_flags);
 int darwin_node_statfs(const darwin_node *node, struct statfs *info);
 int darwin_fd_statfs(int fd, struct statfs *info);
 // The volumes without host files, of which it returns the number.
@@ -59,6 +62,13 @@ int shim_setxattr(const char *path, const char *name, const void *value, size_t 
 int shim_removexattr(const char *path, const char *name, int options);
 int shim_fsetxattr(int fd, const char *name, const void *value, size_t size, uint32_t position, int options);
 int shim_fremovexattr(int fd, const char *name, int options);
+int shim_mkpath_np(const char *path, mode_t mode);
+int shim_renamex_np(const char *from, const char *to, unsigned flags);
+ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object);
+int shim_kqueue(void);
+ssize_t darwin_image_get_filesec(const darwin_node *node, uint64_t ino, void *buffer, size_t size);
+int darwin_image_set_filesec(const darwin_node *node, const void *security, size_t size);
+int darwin_node_copy_filesec(const darwin_node *from, int from_fd, const darwin_node *to, int to_fd);
 
 static inline void darwin_close_keep_errno(int fd) {
     int saved = errno;

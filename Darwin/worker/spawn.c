@@ -1,6 +1,7 @@
 #include "worker/spawn.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/kqueue.h"
 #include "runner/filesystem/vfd.h"
 #include "shared/fs_client.h"
 #include "worker/control.h"
@@ -126,7 +127,7 @@ static int replace_files(const darwin_spawn_files *files, short flags) {
     for (; count < files->file_count && !error; ++count) {
         const darwin_spawn_file *file = &files->files[count];
         copies[count] = -1;
-        if (!passes(file, flags)) {
+        if (!passes(file, flags) || darwin_kqueue_contains(file->source)) {
             continue;
         }
         if (darwin_vfd_is_virtual(file->source)) {

@@ -584,6 +584,7 @@ int guest_login_tty(int fd) {
         return -1;
     }
     for (int target = 0; target < 3; ++target) {
+        darwin_kqueue_forget(target);
         guest_dup2(fd, target);
     }
     if (fd > STDERR_FILENO) {

@@ -298,11 +298,10 @@ int darwin_fd_created_from(int fd, int source, bool allow_lift) {
         return -1;
     }
     udp_replace(fd, source);
+    darwin_kqueue_copied(source, fd);
 #ifdef DARWIN_WORKER
     terminal_inherit(source, fd);
     stdio_reopened(fd);
-#else
-    (void)source;
 #endif
     return fd;
 }
@@ -373,28 +372,41 @@ int shim_dup(int fd) {
 }
 DARWIN_SHIM(dup)
 
-int shim_dup2(int fd, int target) {
-    bool listener = fd != target && darwin_ports_tracked(target);
-    if (!darwin_fd_visible(fd) || !darwin_fd_visible(target)) {
+static int duplicate(int source, int target, bool cloexec) {
+    bool listener = source != target && darwin_ports_tracked(target);
+    if (!darwin_fd_visible(source) || !darwin_fd_visible(target)) {
         return -1;
     }
-    int vfd_res = darwin_vfd_dup2(fd, target, false);
-    if (vfd_res != -2) {
-        if (listener) {
-            darwin_ports_update();
+    int result = darwin_vfd_dup2(source, target, cloexec);
+    if (result == -2) {
+        if (source != target) {
+            if (fcntl(source, F_GETFD) < 0) {
+                return -1;
+            }
+            darwin_kqueue_forget(target);
         }
-        return vfd_res;
+        pthread_mutex_lock(&darwin_locks.fd);
+        result = dup2(source, target);
+        if (result >= 0 && cloexec && fcntl(target, F_SETFD, FD_CLOEXEC) < 0) {
+            darwin_close(target);
+            result = -1;
+        }
+        pthread_mutex_unlock(&darwin_locks.fd);
+        if (result >= 0) {
+            darwin_kqueue_copied(source, target);
+        }
     }
-    if (fd != target) {
-        darwin_kqueue_forget(target);
+    if (result >= 0) {
+        udp_replace(target, source);
     }
-    pthread_mutex_lock(&darwin_locks.fd);
-    int result = dup2(fd, target);
-    pthread_mutex_unlock(&darwin_locks.fd);
     if (listener) {
         darwin_ports_update();
     }
     return result;
+}
+
+int shim_dup2(int fd, int target) {
+    return duplicate(fd, target, false);
 }
 DARWIN_SHIM(dup2)
 
@@ -403,29 +415,7 @@ static int shim_dup3(int source, int target, int flags) {
         errno = EINVAL;
         return -1;
     }
-    bool listener = darwin_ports_tracked(target);
-    if (!darwin_fd_visible(source) || !darwin_fd_visible(target)) {
-        return -1;
-    }
-    int vfd_res = darwin_vfd_dup2(source, target, (flags & O_CLOEXEC) != 0);
-    if (vfd_res != -2) {
-        if (listener) {
-            darwin_ports_update();
-        }
-        return vfd_res;
-    }
-    darwin_kqueue_forget(target);
-    pthread_mutex_lock(&darwin_locks.fd);
-    int result = dup2(source, target);
-    if (result >= 0 && flags && fcntl(target, F_SETFD, FD_CLOEXEC) < 0) {
-        darwin_close(target);
-        result = -1;
-    }
-    pthread_mutex_unlock(&darwin_locks.fd);
-    if (listener) {
-        darwin_ports_update();
-    }
-    return result;
+    return duplicate(source, target, flags & O_CLOEXEC);
 }
 DARWIN_SHIM(dup3)
 
@@ -482,8 +472,8 @@ static int shim_socketpair(int domain, int type, int protocol, int fds[2]) {
 }
 DARWIN_SHIM(socketpair)
 
-static int shim_kqueue(void) {
-    return darwin_fd_created(kqueue());
+int shim_kqueue(void) {
+    return darwin_kqueue_created(darwin_fd_created(kqueue()));
 }
 DARWIN_SHIM(kqueue)
 

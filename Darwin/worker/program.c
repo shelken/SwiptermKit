@@ -722,7 +722,7 @@ void program_close_files(bool only_close_on_exec) {
 void program_discard(void) {
     static char *none[] = {nullptr};
     static char empty[] = "";
-    darwin_kqueue_reset();
+    darwin_kqueue_close_all();
     terminals_reset();
     stdio_discard();
     libc_discard();

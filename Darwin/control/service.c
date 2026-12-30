@@ -1,4 +1,5 @@
 #include "control/backend.h"
+#include "control/files.h"
 #include "control/launchd.h"
 #include "shared/directory.h"
 #include "shared/log.h"
@@ -8,11 +9,13 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <paths.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *plist_string(xpc_object_t plist, const char *key) {
@@ -87,7 +90,9 @@ static void add_time_zone(xpc_object_t environment) {
 static const char **service_environment(darwin_container *container, const service_options *options, const char *user,
                                         uid_t uid) {
     xpc_object_t environment = xpc_dictionary_create_empty();
-    xpc_dictionary_set_string(environment, "PATH", _PATH_STDPATH);
+    const char *default_path =
+        options->config ? plist_string(options->config, "PathEnvironmentVariable") : nullptr;
+    xpc_dictionary_set_string(environment, "PATH", default_path ?: _PATH_STDPATH);
     xpc_dictionary_set_string(environment, "USER", user);
     xpc_dictionary_set_string(environment, "LOGNAME", user);
     char home[DARWIN_PATH_MAX], shell[DARWIN_PATH_MAX];
@@ -108,7 +113,30 @@ static const char **service_environment(darwin_container *container, const servi
     return strings;
 }
 
-static bool service_program(darwin_container *container, const char *name, char path[DARWIN_PATH_MAX]) {
+// Finds what a job calls `path` after it changed its root directory.
+static bool resolve_in(darwin_container *container, const char *root, const char *path, darwin_node *node) {
+    char full[DARWIN_PATH_MAX];
+    if (snprintf(full, sizeof(full), "%s/%s", root, path) >= (int)sizeof(full)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return darwin_namespace_resolve(container, full, true, node);
+}
+
+static int service_root(darwin_container *container, const char *path, char root[DARWIN_PATH_MAX]) {
+    DARWIN_NODE(node);
+    if (!darwin_namespace_resolve(container, path, true, &node)) {
+        return errno;
+    }
+    if (!node.exists) {
+        return ENOENT;
+    }
+    strlcpy(root, node.guest, DARWIN_PATH_MAX);
+    return S_ISDIR(node.host.st_mode) ? 0 : ENOTDIR;
+}
+
+static bool service_program(darwin_container *container, const char *root, const char *name,
+                            char path[DARWIN_PATH_MAX]) {
     if (*name == '/') {
         return strlcpy(path, name, DARWIN_PATH_MAX) < DARWIN_PATH_MAX;
     }
@@ -116,30 +144,51 @@ static bool service_program(darwin_container *container, const char *name, char 
     for (const char *directory; (directory = strsep(&cursor, ":"));) {
         DARWIN_NODE(node);
         if (snprintf(path, DARWIN_PATH_MAX, "%s/%s", directory, name) < DARWIN_PATH_MAX &&
-            darwin_namespace_resolve(container, path, true, &node) && node.exists) {
+            resolve_in(container, root, path, &node) && node.exists) {
             return true;
         }
     }
     return false;
 }
 
-static mode_t service_umask(xpc_object_t plist) {
+static mode_t service_umask(xpc_object_t plist, xpc_object_t config) {
     const char *string = xpc_dictionary_get_string(plist, "Umask");
     if (string) {
         return (mode_t)strtoul(string, nullptr, 0) & ACCESSPERMS;
     }
     xpc_object_t value = xpc_dictionary_get_value(plist, "Umask");
-    return value ? (mode_t)xpc_int64_get_value(value) & ACCESSPERMS : 022;
+    if (value) {
+        return (mode_t)xpc_int64_get_value(value) & ACCESSPERMS;
+    }
+    xpc_object_t configured = config ? xpc_dictionary_get_value(config, "Umask") : nullptr;
+    return configured ? (mode_t)xpc_int64_get_value(configured) & ACCESSPERMS : 022;
 }
 
-static darwin_program_attributes service_attributes(xpc_object_t plist) {
+static darwin_program_attributes service_attributes(const service_options *options) {
+    xpc_object_t plist = options->plist;
+    // The property lists of Apple use the second name.
+    const char *type = plist_string(plist, "ProcessType") ?: plist_string(plist, "POSIXSpawnType");
     darwin_program_attributes attributes = {
         .present = true,
-        .umask = service_umask(plist),
+        .umask = service_umask(plist, options->config),
         .priority = (int)xpc_dictionary_get_int64(plist, "Nice"),
+        .background = !strcmp(type ?: "", "Background"),
+        .low_priority_io = xpc_dictionary_get_bool(plist, "LowPriorityIO"),
+        .low_priority_background_io = xpc_dictionary_get_bool(plist, "LowPriorityBackgroundIO"),
+        .ignores_termination = xpc_dictionary_get_bool(plist, "EnableTransactions"),
+        .suspended = xpc_dictionary_get_bool(plist, "WaitForDebugger") || options->suspended,
     };
 
-    // XNU counts all processes of the user of the host against RLIMIT_NPROC.
+    if (options->limits) {
+        for (int resource = 0; resource < RLIM_NLIMITS; ++resource) {
+            if (options->limits_set & (1u << resource)) {
+                attributes.soft |= 1u << resource;
+                attributes.hard |= 1u << resource;
+                attributes.limits[resource] = options->limits[resource];
+            }
+        }
+    }
+
     static const struct {
         const char *name;
         int resource;
@@ -150,7 +199,9 @@ static darwin_program_attributes service_attributes(xpc_object_t plist) {
         {"FileSize", RLIMIT_FSIZE},
         {"MemoryLock", RLIMIT_MEMLOCK},
         {"NumberOfFiles", RLIMIT_NOFILE},
+        {"NumberOfProcesses", RLIMIT_NPROC},
         {"ResidentSetSize", RLIMIT_RSS},
+        {"Stack", RLIMIT_STACK},
     };
 
     xpc_object_t soft = xpc_dictionary_get_dictionary(plist, "SoftResourceLimits");
@@ -169,10 +220,75 @@ static darwin_program_attributes service_attributes(xpc_object_t plist) {
     return attributes;
 }
 
-static int open_standard_file(darwin_container *container, const char *path, int target, const darwin_cred *cred,
-                              mode_t mask, int *host_out, fs_transfer_ref *transfer) {
+// Appends the paths that match what remains of `pattern` below `path`, which is empty or ends with a slash.
+static void glob_append(darwin_container *container, const char *root, const char *path, const char *pattern,
+                        xpc_object_t matches) {
+    size_t length = strcspn(pattern, "/");
+    const char *rest = pattern + length + strspn(pattern + length, "/");
+    char component[NAME_MAX + 1], next[DARWIN_PATH_MAX];
+    if (length >= sizeof(component)) {
+        return;
+    }
+    strlcpy(component, pattern, length + 1);
+    bool final = !pattern[length];
     DARWIN_NODE(node);
-    if (!darwin_namespace_resolve(container, path, true, &node)) {
+    if (!component[strcspn(component, "*?[\\")]) {
+        if (snprintf(next, sizeof(next), "%s%s%s", path, component, final ? "" : "/") >= (int)sizeof(next)) {
+            return;
+        }
+        if (*rest) {
+            glob_append(container, root, next, rest, matches);
+        } else if (resolve_in(container, root, next, &node) && node.exists) {
+            xpc_array_set_string(matches, XPC_ARRAY_APPEND, next);
+        }
+        return;
+    }
+    char **names;
+    size_t count;
+    if (!resolve_in(container, root, path, &node) || !node.exists || !S_ISDIR(node.host.st_mode) ||
+        darwin_node_names(&node, &names, &count) != 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (fnmatch(component, names[i], FNM_PERIOD) == 0 &&
+            snprintf(next, sizeof(next), "%s%s%s", path, names[i], final ? "" : "/") < (int)sizeof(next)) {
+            glob_append(container, root, next, rest, matches);
+        }
+    }
+    darwin_names_free(names, count);
+}
+
+// Returns the arguments of the job, with the paths that they match if it asks for that.
+static xpc_object_t copy_arguments(darwin_container *container, const char *root, uid_t uid, xpc_object_t plist) {
+    xpc_object_t arguments = xpc_dictionary_get_array(plist, "ProgramArguments");
+    if (!arguments || !xpc_dictionary_get_bool(plist, "EnableGlobbing")) {
+        return arguments ? xpc_retain(arguments) : xpc_array_create_empty();
+    }
+    xpc_object_t result = xpc_array_create_empty();
+    for (size_t i = 0; i < xpc_array_get_count(arguments); ++i) {
+        const char *argument = xpc_array_get_string(arguments, i) ?: "";
+        char pattern[DARWIN_PATH_MAX], home[DARWIN_PATH_MAX];
+        bool own = argument[0] == '~' && (!argument[1] || argument[1] == '/') &&
+                   darwin_users_home(container, uid, home, nullptr) == 0;
+        if (snprintf(pattern, sizeof(pattern), "%s%s", own ? home : "", argument + own) >= (int)sizeof(pattern)) {
+            strlcpy(pattern, argument, sizeof(pattern));
+        }
+        size_t count = xpc_array_get_count(result);
+        if (pattern[strcspn(pattern, "*?[")]) {
+            bool absolute = *pattern == '/';
+            glob_append(container, root, absolute ? "/" : "", pattern + strspn(pattern, "/"), result);
+        }
+        if (xpc_array_get_count(result) == count) {
+            xpc_array_set_string(result, XPC_ARRAY_APPEND, pattern);
+        }
+    }
+    return result;
+}
+
+static int open_standard_file(darwin_container *container, const char *root, const char *path, int target,
+                              const darwin_cred *cred, mode_t mask, int *host_out, fs_transfer_ref *transfer) {
+    DARWIN_NODE(node);
+    if (!resolve_in(container, root, path, &node)) {
         return errno;
     }
     bool output = target != STDIN_FILENO;
@@ -199,7 +315,7 @@ static int open_standard_file(darwin_container *container, const char *path, int
 static int service_spawn(darwin_container *container, const service_options *options, uid_t *uid, pid_t *pid,
                          char **error_message) {
     xpc_object_t plist = options->plist;
-    char user[256], path[DARWIN_PATH_MAX];
+    char user[256], path[DARWIN_PATH_MAX], root[DARWIN_PATH_MAX] = "", directory[DARWIN_PATH_MAX];
     const char *name = options->uid == LAUNCH_SYSTEM ? plist_string(plist, "UserName") : nullptr;
     int error = 0;
     if (name) {
@@ -230,19 +346,31 @@ static int service_spawn(darwin_container *container, const service_options *opt
             return darwin_error(error_message, "find the group", group, error);
         }
     }
-    xpc_object_t arguments = xpc_dictionary_get_array(plist, "ProgramArguments");
-    size_t count = arguments ? xpc_array_get_count(arguments) : 0;
+    if (name && xpc_dictionary_get_value(plist, "InitGroups") && !xpc_dictionary_get_bool(plist, "InitGroups")) {
+        cred.ngroups = 1;
+    }
+    const char *new_root = plist_string(plist, "RootDirectory");
+    if (new_root && (error = service_root(container, new_root, root))) {
+        return darwin_error(error_message, "change the root directory to", new_root, error);
+    }
+    if (snprintf(directory, sizeof(directory), "%s/%s", root, plist_string(plist, "WorkingDirectory") ?: "") >=
+        (int)sizeof(directory)) {
+        return ENAMETOOLONG;
+    }
+    xpc_object_t arguments = copy_arguments(container, root, cred.uid, plist);
+    size_t count = xpc_array_get_count(arguments);
     const char *program = plist_string(plist, "Program") ?: count ? xpc_array_get_string(arguments, 0) : nullptr;
-    if (!program || !service_program(container, program, path)) {
-        return darwin_error(error_message, "find", program ?: options->label, ENOENT);
+    if (!program || !service_program(container, root, program, path)) {
+        error = darwin_error(error_message, "find", program ?: options->label, ENOENT);
+        xpc_release(arguments);
+        return error;
     }
     const char **argv = calloc(count + 2, sizeof(*argv));
     argv[0] = program;
     for (size_t i = 0; i < count; ++i) {
         argv[i] = xpc_array_get_string(arguments, i) ?: "";
     }
-    darwin_program_attributes attributes = service_attributes(plist);
-    const char *directory = plist_string(plist, "WorkingDirectory");
+    darwin_program_attributes attributes = service_attributes(options);
     swipterm_darwin_spawn_options spawn = {
         .user = user,
         .path = path,
@@ -266,14 +394,14 @@ static int service_spawn(darwin_container *container, const service_options *opt
             continue;
         }
         spawn.stdio[i] = -1;
-        error = open_standard_file(container, file, i, &cred, attributes.umask, &spawn.stdio[i], &transfer);
+        error = open_standard_file(container, root, file, i, &cred, attributes.umask, &spawn.stdio[i], &transfer);
         if (error == ENOENT && i == STDIN_FILENO) {
             error = 0;
         }
         darwin_error(error_message, "open", file, error);
     }
     if (!error) {
-        error = darwin_spawn_service(container, &spawn, &cred, &attributes, transfer, pid, error_message);
+        error = darwin_spawn_service(container, &spawn, &cred, root, &attributes, transfer, pid, error_message);
     } else {
         darwin_spawn_transfer_abort(container, transfer);
     }
@@ -284,6 +412,7 @@ static int service_spawn(darwin_container *container, const service_options *opt
     }
     darwin_strings_free((const char **)spawn.envp);
     free(argv);
+    xpc_release(arguments);
     return error;
 }
 
@@ -313,15 +442,39 @@ int darwin_service_kill(const service_process *process, int signal) {
     return kill(process->pid, signal) == 0 ? 0 : errno;
 }
 
+static bool transaction_idle(const service_process *process) {
+    if (!process->job || !xpc_dictionary_get_bool(process->job->plist, "EnableTransactions")) {
+        return false;
+    }
+    const darwin_slot *slot = darwin_member(process->server->container->registry, process->pid);
+    return slot != nullptr && atomic_load(&slot->transactions) == 0;
+}
+
 void darwin_service_stop(service_process *process, int64_t timeout) {
+    if (transaction_idle(process)) {
+        darwin_service_kill(process, SIGKILL);
+        return;
+    }
     darwin_service_kill(process, SIGTERM);
     if (process->deadline || timeout <= 0) {
         return;
     }
+    bool tracks = process->job && xpc_dictionary_get_bool(process->job->plist, "EnableTransactions");
     process->deadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, process->server->queue);
-    dispatch_source_set_timer(process->deadline, dispatch_time(DISPATCH_TIME_NOW, timeout * (int64_t)NSEC_PER_SEC),
-                              DISPATCH_TIME_FOREVER, 0);
-    dispatch_source_set_event_handler(process->deadline, ^{ darwin_service_kill(process, SIGKILL); });
+    if (tracks) {
+        uint64_t limit = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)timeout * NSEC_PER_SEC;
+        uint64_t poll = 50 * NSEC_PER_MSEC;
+        dispatch_source_set_timer(process->deadline, dispatch_time(DISPATCH_TIME_NOW, (int64_t)poll), poll, 0);
+        dispatch_source_set_event_handler(process->deadline, ^{
+            if (transaction_idle(process) || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= limit) {
+                darwin_service_kill(process, SIGKILL);
+            }
+        });
+    } else {
+        dispatch_source_set_timer(process->deadline, dispatch_time(DISPATCH_TIME_NOW, timeout * (int64_t)NSEC_PER_SEC),
+                                  DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_event_handler(process->deadline, ^{ darwin_service_kill(process, SIGKILL); });
+    }
     dispatch_activate(process->deadline);
 }
 

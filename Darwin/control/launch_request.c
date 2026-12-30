@@ -44,9 +44,39 @@ static int bootstrap(launch_request *request) {
     if (!plist) {
         return EINVAL;
     }
+    const char *path = xpc_dictionary_get_string(request->message, "path");
+    const char *bundle = xpc_dictionary_get_string(request->message, "bundle");
+    bool deferred = xpc_dictionary_get_bool(request->message, "deferred");
+    bool force = xpc_dictionary_get_bool(request->message, "force");
+    if (bundle) {
+        const char *label = xpc_dictionary_get_string(plist, "Label");
+        xpc_object_t arguments = xpc_dictionary_get_array(plist, "ProgramArguments");
+        if (!label || !*label ||
+            (!xpc_dictionary_get_string(plist, "Program") && (!arguments || !xpc_array_get_count(arguments)))) {
+            return EINVAL;
+        }
+        if (launch_domain_registered(request->domain, label)) {
+            return EEXIST;
+        }
+        if (deferred) {
+            return launch_domain_register(request->domain, label, bundle, path, plist, true);
+        }
+        launch_job *job;
+        int error = launch_job_load(request->domain, path, plist, force, &job);
+        if (error) {
+            return error;
+        }
+        error = launch_domain_register(request->domain, label, bundle, path, plist, false);
+        if (error) {
+            launch_job_remove(job);
+            return error;
+        }
+        job->manager = request->manager ? strdup(request->manager) : nullptr;
+        launch_job_activate(job);
+        return 0;
+    }
     launch_job *job;
-    int error = launch_job_load(request->domain, xpc_dictionary_get_string(request->message, "path"), plist,
-                                xpc_dictionary_get_bool(request->message, "force"), &job);
+    int error = launch_job_load(request->domain, path, plist, force, &job);
     if (!error) {
         job->manager = request->manager ? strdup(request->manager) : nullptr;
         launch_job_activate(job);
@@ -55,14 +85,92 @@ static int bootstrap(launch_request *request) {
 }
 
 static int bootout(launch_request *request) {
+    const char *label = xpc_dictionary_get_string(request->message, "label");
+    if (!label) {
+        return EINVAL;
+    }
+    bool unregister = xpc_dictionary_get_bool(request->message, "unregister");
     bool wait = xpc_dictionary_get_bool(request->message, "wait");
+    launch_job *job = launch_job_find(request->domain, label);
+    bool permitted = !request->cred->uid || request->cred->uid == request->uid;
+    if (job && !permitted && (!job->manager || !request->manager || strcmp(job->manager, request->manager))) {
+        return EPERM;
+    }
+    bool registered = unregister && launch_domain_registered(request->domain, label);
+    if (!job && !registered) {
+        if (request->uid == request->cred->uid && xpc_dictionary_get_bool(request->message, "user-service")) {
+            bool found = false;
+            for (service_process *process = request->server->processes; process; process = process->next) {
+                if (process->uid == request->uid && process->key && !strncmp(process->key, "user/", 5) &&
+                    !strcmp(process->label, label)) {
+                    darwin_service_stop(process, 5);
+                    found = true;
+                }
+            }
+            return found ? 0 : ESRCH;
+        }
+        return LAUNCH_ERROR_NOT_FOUND;
+    }
+    if (registered) {
+        int error = launch_domain_unregister(request->domain, label);
+        if (error) {
+            return error;
+        }
+    }
+    if (!job) {
+        return 0;
+    }
+    request->job = job;
     if (wait) {
         defer(request);
     }
-    if (!request->job->removed) {
-        launch_job_remove(request->job);
+    if (!job->removed) {
+        launch_job_remove(job);
     }
     return wait ? DEFERRED : 0;
+}
+
+static int debug_job(launch_request *request) {
+    xpc_object_t overrides = xpc_dictionary_get_dictionary(request->message, "overrides");
+    if (!overrides) {
+        return EINVAL;
+    }
+    if (request->job->debug) {
+        xpc_release(request->job->debug);
+    }
+    request->job->debug = xpc_retain(overrides);
+    return 0;
+}
+
+static int handle_limits(launch_request *request) {
+    xpc_object_t limits = xpc_dictionary_get_value(request->message, "limits");
+    if (!limits) {
+        launch_limits_describe(request->server, request->reply);
+        return 0;
+    }
+    if (request->cred->uid != 0) {
+        return EPERM;
+    }
+    return launch_limits_set(request->server, limits);
+}
+
+static int handle_config(launch_request *request) {
+    if (request->cred->uid != 0) {
+        return EPERM;
+    }
+    return launch_config_set(request->server, request->uid == LAUNCH_SYSTEM,
+                             xpc_dictionary_get_string(request->message, "parameter"),
+                             xpc_dictionary_get_string(request->message, "value"));
+}
+
+static int describe_registration(launch_request *request) {
+    const char *label = xpc_dictionary_get_string(request->message, "label");
+    if (!label) {
+        return EINVAL;
+    }
+    xpc_dictionary_set_bool(request->reply, "registered", launch_domain_registered(request->domain, label));
+    xpc_dictionary_set_bool(request->reply, "disabled", xpc_dictionary_get_bool(request->domain->disabled, label));
+    return 0;
 }
 
 static int set_disabled(launch_request *request, bool disabled) {
@@ -80,7 +188,9 @@ static int disable(launch_request *request) {
 
 static int kickstart(launch_request *request) {
     launch_job *job = request->job;
-    if (job->process && xpc_dictionary_get_bool(request->message, "kill")) {
+    bool restarts = job->process && xpc_dictionary_get_bool(request->message, "kill");
+    job->suspended = (restarts || !job->process) && xpc_dictionary_get_bool(request->message, "suspended");
+    if (restarts) {
         defer(request);
         job->relaunch = true;
         darwin_service_stop(job->process, launch_job_exit_timeout(job));
@@ -215,13 +325,26 @@ static int check_in(launch_request *request) {
     return error;
 }
 
+static int receive_events(launch_request *request) {
+    const char *stream = xpc_dictionary_get_string(request->message, "stream");
+    if (!stream) {
+        return EINVAL;
+    }
+    launch_job *job = own_job(request);
+    if (!job || !job->process || job->process->pid != request->pid) {
+        return ESRCH;
+    }
+    launch_events_subscribe(job, stream, request->connection);
+    return 0;
+}
+
 static int perform(launch_request *request, const launch_verb *verb) {
     if (verb->own) {
         return verb->handle(request);
     }
     const darwin_cred *cred = request->cred;
     bool permitted = !cred->uid || cred->uid == request->uid;
-    bool manages = request->manager && (verb->job || verb->handle == bootstrap);
+    bool manages = request->manager && (verb->job || verb->handle == bootstrap || verb->handle == bootout);
     if (verb->modifies && !permitted && !manages) {
         return EPERM;
     }
@@ -256,7 +379,11 @@ bool darwin_launch_request(darwin_services *server, pid_t pid, const darwin_cred
                            xpc_object_t message, xpc_object_t reply) {
     static const launch_verb verbs[] = {
         {.name = "bootstrap", .handle = bootstrap, .modifies = true},
-        {.name = "bootout", .handle = bootout, .modifies = true, .job = true},
+        {.name = "bootout", .handle = bootout, .modifies = true},
+        {.name = "debug", .handle = debug_job, .modifies = true, .job = true},
+        {.name = "limits", .handle = handle_limits},
+        {.name = "config", .handle = handle_config, .modifies = true},
+        {.name = "registration", .handle = describe_registration},
         {.name = "enable", .handle = enable, .modifies = true},
         {.name = "disable", .handle = disable, .modifies = true},
         {.name = "kickstart", .handle = kickstart, .modifies = true, .job = true},
@@ -269,6 +396,7 @@ bool darwin_launch_request(darwin_services *server, pid_t pid, const darwin_cred
         {.name = "setenv", .handle = set_environment, .modifies = true},
         {.name = "activate", .handle = activate, .own = true},
         {.name = "checkin", .handle = check_in, .own = true},
+        {.name = "events", .handle = receive_events, .own = true},
     };
     const char *name = xpc_dictionary_get_string(message, "launchd");
     launch_request request = {

@@ -7,6 +7,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <xpc/xpc.h>
 
 typedef struct darwin_services darwin_services;
@@ -35,6 +36,12 @@ struct darwin_services {
     pthread_mutex_t command_lock;
     command *commands;
     darwin_handoff *handoff;
+    // Receives the distributed notifications for LaunchEvents, or NULL.
+    dispatch_source_t distributed;
+    struct rlimit limits[RLIM_NLIMITS];
+    uint32_t limits_set;
+    xpc_object_t system_config;
+    xpc_object_t user_config;
     _Atomic uint32_t inetd_count;
 };
 
@@ -58,10 +65,10 @@ void darwin_services_shutdown(darwin_container *container);
 void darwin_services_free(darwin_container *container);
 void darwin_services_stop(darwin_container *container);
 
-// Takes over `transfer`.
+// Takes over `transfer`. `root` is what chroot(2) would set, or the empty string.
 int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options,
-                         const darwin_cred *cred, const darwin_program_attributes *attributes, fs_transfer_ref transfer,
-                         pid_t *pid_out, char **error_message);
+                         const darwin_cred *cred, const char *root, const darwin_program_attributes *attributes,
+                         fs_transfer_ref transfer, pid_t *pid_out, char **error_message);
 
 bool darwin_command_receive(client *peer, ipc_packet *packet);
 void darwin_command_disconnect(client *peer);

@@ -1,3 +1,5 @@
+#define __APPLE_USE_RFC_3542
+
 #include "control/launchd.h"
 #include "shared/container.h"
 #include "shared/log.h"
@@ -5,6 +7,7 @@
 #include "shared/socket_address.h"
 #include "shared/volume.h"
 
+#include <dns_sd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -61,7 +64,7 @@ static void replace_sockets(launch_job *job) {
     launch_job_settle(job);
 }
 
-static void socket_add(launch_job *job, const char *name, const char *path, int fd, bool listens) {
+static void socket_add(launch_job *job, const char *name, const char *path, int fd, bool listens, bool native_udp) {
     launch_socket *socket = calloc(1, sizeof(*socket));
     socket->job = job;
     socket->name = strdup(name);
@@ -70,7 +73,17 @@ static void socket_add(launch_job *job, const char *name, const char *path, int 
     socket->suspended = true;
     socket->next = job->sockets;
     job->sockets = socket;
-    socket->network = darwin_port_describe(job->domain->server->container, fd, &socket->listener);
+    if (native_udp) {
+        socket->listener.udp = true;
+        struct sockaddr_storage local;
+        socklen_t length = sizeof(local);
+        if (getsockname(fd, (struct sockaddr *)&local, &length) == 0) {
+            socket->listener.port = ntohs(local.ss_family == AF_INET ? ((struct sockaddr_in *)&local)->sin_port
+                                                                     : ((struct sockaddr_in6 *)&local)->sin6_port);
+        }
+    } else if (listens && !path) {
+        socket->network = darwin_port_describe(job->domain->server->container, fd, &socket->listener);
+    }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     socket->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, job->domain->server->queue);
     if (accepts_connections(job)) {
@@ -188,7 +201,7 @@ static int open_file(launch_job *job, const char *name, xpc_object_t options, co
         close(fd);
         return error;
     }
-    socket_add(job, name, listens ? path : nullptr, fd, listens);
+    socket_add(job, name, listens ? path : nullptr, fd, listens, false);
     return 0;
 }
 
@@ -216,6 +229,26 @@ static int open_secure(launch_job *job, const char *name, xpc_object_t options, 
     return error;
 }
 
+static int multicast_join(int fd, const char *group, const struct addrinfo *address) {
+    struct addrinfo hints = {.ai_family = address->ai_family, .ai_socktype = address->ai_socktype};
+    struct addrinfo *groups;
+    if (getaddrinfo(group, nullptr, &hints, &groups)) {
+        return EINVAL;
+    }
+    int result;
+    if (address->ai_family == AF_INET6) {
+        const struct sockaddr_in6 *target = (const struct sockaddr_in6 *)groups->ai_addr;
+        struct ipv6_mreq request = {.ipv6mr_multiaddr = target->sin6_addr, .ipv6mr_interface = target->sin6_scope_id};
+        result = setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &request, sizeof(request));
+    } else {
+        struct ip_mreq request = {.imr_multiaddr = ((const struct sockaddr_in *)groups->ai_addr)->sin_addr};
+        result = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &request, sizeof(request));
+    }
+    int error = result ? errno : 0;
+    freeaddrinfo(groups);
+    return error;
+}
+
 static int open_address(launch_job *job, const char *name, xpc_object_t options, const struct addrinfo *address) {
     int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
     if (fd < 0) {
@@ -227,22 +260,112 @@ static int open_address(launch_job *job, const char *name, xpc_object_t options,
     struct sockaddr *device = (struct sockaddr *)&target;
     bool listens = passive(options);
     int enabled = 1;
+    const char *group =
+        address->ai_socktype == SOCK_DGRAM ? xpc_dictionary_get_string(options, "MulticastGroup") : nullptr;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
     if (address->ai_family == AF_INET6 && !equals(options, "SockFamily", "IPv4v6")) {
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled));
     }
+    if (address->ai_socktype == SOCK_DGRAM && xpc_dictionary_get_bool(options, "ReceivePacketInfo")) {
+        if (address->ai_family == AF_INET6) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &enabled, sizeof(enabled));
+        } else {
+            setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &enabled, sizeof(enabled));
+        }
+    }
     if (!listens) {
         darwin_port_to_device(container, fd, device, address->ai_addrlen);
     }
-    if ((listens ? darwin_port_bind(container, fd, device, address->ai_addrlen)
+    bool native_udp = group != nullptr;
+    if ((listens ? darwin_port_bind(container, fd, device, address->ai_addrlen, &native_udp)
                  : connect(fd, device, address->ai_addrlen)) != 0 ||
         (listens && address->ai_socktype != SOCK_DGRAM && listen(fd, SOMAXCONN) != 0)) {
         int error = errno;
         close(fd);
         return error;
     }
-    socket_add(job, name, nullptr, fd, listens);
+    int error = group ? multicast_join(fd, group, address) : 0;
+    if (error) {
+        close(fd);
+        return error;
+    }
+    socket_add(job, name, nullptr, fd, listens, listens && native_udp);
     return 0;
+}
+
+static void DNSSD_API announced(DNSServiceRef, DNSServiceFlags, DNSServiceErrorType error, const char *, const char *type,
+                                const char *, void *) {
+    if (error) {
+        darwin_log("launchd: Bonjour: %s: %d\n", type, error);
+    }
+}
+
+static void announce(launch_socket *socket, const char *service) {
+    darwin_services *server = socket->job->domain->server;
+    char type[128];
+    snprintf(type, sizeof(type), "_%s._%s", service, socket->listener.udp ? "udp" : "tcp");
+    uint16_t port = htons(socket->announced_port);
+    DNSServiceRef reference;
+    DNSServiceErrorType error = DNSServiceRegister(&reference, 0, kDNSServiceInterfaceIndexAny, nullptr, type, nullptr,
+                                                   nullptr, port, 0, nullptr, announced, nullptr);
+    if (error) {
+        darwin_log("launchd: %s: Bonjour: %s: %d\n", socket->job->label, type, error);
+        return;
+    }
+    DNSServiceSetDispatchQueue(reference, server->queue);
+    socket->services = realloc(socket->services, (socket->service_count + 1) * sizeof(*socket->services));
+    socket->services[socket->service_count++] = reference;
+}
+
+static void announce_port(launch_socket *socket, uint16_t port) {
+    if (socket->announced_port == port) {
+        return;
+    }
+    for (size_t i = 0; i < socket->service_count; ++i) {
+        DNSServiceRefDeallocate(socket->services[i]);
+    }
+    free(socket->services);
+    socket->services = nullptr;
+    socket->service_count = 0;
+    socket->announced_port = port;
+    if (!port) {
+        return;
+    }
+    xpc_object_t names = socket->bonjour;
+    if (xpc_get_type(names) == XPC_TYPE_STRING) {
+        announce(socket, xpc_string_get_string_ptr(names));
+    } else if (xpc_get_type(names) == XPC_TYPE_ARRAY) {
+        for (size_t i = 0; i < xpc_array_get_count(names); ++i) {
+            const char *name = xpc_array_get_string(names, i);
+            if (name) {
+                announce(socket, name);
+            }
+        }
+    }
+}
+
+void swipterm_darwin_set_bindings(darwin_container *container, const swipterm_darwin_binding *bindings, size_t count) {
+    darwin_services *server = container->services;
+    dispatch_sync(server->queue, ^{
+        for (const launch_domain *domain = server->domains; domain; domain = domain->next) {
+            for (const launch_job *job = domain->jobs; job; job = job->next) {
+                for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
+                    if (!socket->network || !socket->bonjour) {
+                        continue;
+                    }
+                    uint16_t port = 0;
+                    for (size_t i = 0; i < count; ++i) {
+                        if (bindings[i].udp == socket->listener.udp &&
+                            bindings[i].guest_port == socket->listener.port) {
+                            port = bindings[i].host_port;
+                            break;
+                        }
+                    }
+                    announce_port(socket, port);
+                }
+            }
+        }
+    });
 }
 
 static int open_network(launch_job *job, const char *name, xpc_object_t options) {
@@ -263,12 +386,28 @@ static int open_network(launch_job *job, const char *name, xpc_object_t options)
     if (!service || getaddrinfo(xpc_dictionary_get_string(options, "SockNodeName"), service, &hints, &addresses)) {
         return EINVAL;
     }
+    const launch_socket *previous = job->sockets;
     int result = 0;
     for (const struct addrinfo *address = addresses; address; address = address->ai_next) {
         int error = open_address(job, name, options, address);
         result = result ?: error;
     }
     freeaddrinfo(addresses);
+    xpc_object_t names = xpc_dictionary_get_value(options, "Bonjour");
+    // The sockets of both address families are one service.
+    if (names && job->sockets != previous && passive(options)) {
+        launch_socket *socket = job->sockets;
+        if (xpc_get_type(names) == XPC_TYPE_BOOL) {
+            if (xpc_bool_get_value(names)) {
+                socket->bonjour = xpc_string_create(service);
+            }
+        } else {
+            socket->bonjour = xpc_retain(names);
+        }
+        if (socket->bonjour && !socket->network) {
+            announce_port(socket, socket->listener.port);
+        }
+    }
     return result;
 }
 
@@ -331,6 +470,10 @@ void launch_sockets_close(launch_job *job) {
         if (socket->lost) {
             dispatch_source_cancel(socket->lost);
             dispatch_release(socket->lost);
+        }
+        if (socket->bonjour) {
+            announce_port(socket, 0);
+            xpc_release(socket->bonjour);
         }
         if (socket->path) {
             DARWIN_NODE(node);

@@ -500,6 +500,7 @@ static int init_files(char **error_message) {
 
 static int prepare_program(char **error_message) {
     darwin_self->dyld_info = 0;
+    darwin_self->transactions = 0;
     darwin_cred_init();
     int error = darwin_error(error_message, "read", "the program",
                              darwin_program_read(&darwin_runtime, darwin_self, &darwin_guest))

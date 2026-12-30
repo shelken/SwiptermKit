@@ -1,5 +1,4 @@
 // The interface to launchd before launch_activate_socket(3), whose values are XPC objects.
-#include "runner/filesystem/descriptors.h"
 #include "runner/services/jobs.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
@@ -161,7 +160,7 @@ static xpc_object_t shim_launch_msg(xpc_object_t message) XPC_RETURNS_RETAINED {
 DARWIN_SHIM(launch_msg)
 
 static int shim_launch_data_get_fd(xpc_object_t descriptor) {
-    int fd = darwin_fd_created(xpc_fd_dup(descriptor));
+    int fd = darwin_launch_socket(xpc_fd_dup(descriptor));
     if (fd >= 0) {
         darwin_ports_start();
     }

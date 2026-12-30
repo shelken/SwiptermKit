@@ -52,6 +52,7 @@ static pid_t host_pid(pid_t pid) {
 #define proc_list_uptrs(pid, ...) proc_list_uptrs(host_pid(pid), __VA_ARGS__)
 #define getpriority(which, who) getpriority(which, (id_t)host_pid((pid_t)(who)))
 #define setpriority(which, who, value) (worker_taint(), setpriority(which, (id_t)host_pid((pid_t)(who)), value))
+#define setiopolicy_np(type, scope, policy) (worker_taint(), setiopolicy_np(type, scope, policy))
 #endif
 
 static bool member(pid_t pid) {
@@ -217,6 +218,11 @@ int shim_nice(int increment) {
     return shim_getpriority(PRIO_PROCESS, 0);
 }
 DARWIN_SHIM(nice)
+
+int shim_setiopolicy_np(int type, int scope, int policy) {
+    return setiopolicy_np(type, scope, policy);
+}
+DARWIN_SHIM(setiopolicy_np)
 #endif
 
 int darwin_process_apply(const darwin_program_attributes *attributes) {
@@ -244,6 +250,21 @@ int darwin_process_apply(const darwin_program_attributes *attributes) {
         if (shim_setrlimit(resource, &limit) != 0) {
             return errno;
         }
+    }
+    if (attributes->low_priority_io) {
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
+    }
+    if (attributes->low_priority_background_io) {
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_DARWIN_BG, IOPOL_THROTTLE);
+    }
+    if (attributes->background) {
+        shim_setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
+    }
+    if (attributes->ignores_termination) {
+        sigaction(SIGTERM, &(struct sigaction){.sa_handler = SIG_IGN}, nullptr);
+    }
+    if (attributes->suspended) {
+        kill(getpid(), SIGSTOP);
     }
     return 0;
 }

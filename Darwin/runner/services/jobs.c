@@ -6,8 +6,10 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
+#include "shared/credentials.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
+#include "shared/ports.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -295,6 +297,17 @@ xpc_object_t darwin_launchd_request(xpc_object_t request) {
 }
 DARWIN_SHIM_AS(swipterm_launchd_request, darwin_launchd_request)
 
+int darwin_launch_socket(int fd) {
+    fd = darwin_fd_created(fd);
+    if (fd >= 0 && darwin_port_socket_proto(fd) == DARWIN_PORT_UDP) {
+        int reuse = 0;
+        socklen_t size = sizeof(reuse);
+        getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, &size);
+        darwin_udp_mark(fd, reuse ? DARWIN_UDP_NATIVE : DARWIN_UDP_SOCKET);
+    }
+    return fd;
+}
+
 static int shim_launch_activate_socket(const char *name, int **descriptors, size_t *count) {
     *descriptors = nullptr;
     *count = 0;
@@ -310,7 +323,7 @@ static int shim_launch_activate_socket(const char *name, int **descriptors, size
     size_t available = xpc_array_get_count(sockets);
     *descriptors = calloc(available, sizeof(**descriptors));
     for (size_t i = 0; i < available; ++i) {
-        int fd = darwin_fd_created(xpc_array_dup_fd(sockets, i));
+        int fd = darwin_launch_socket(xpc_array_dup_fd(sockets, i));
         if (fd >= 0) {
             (*descriptors)[(*count)++] = fd;
         }
@@ -343,10 +356,6 @@ xpc_object_t darwin_xpc_job(const char *name, uid_t uid, darwin_xpc_scope scope,
 }
 
 xpc_object_t darwin_xpc_lookup(xpc_connection_t broker, xpc_object_t request) {
-    bool service = xpc_dictionary_get_value(request, "service") != nullptr;
-    if (!service && xpc_dictionary_get_bool(request, "bundle")) {
-        return nullptr;
-    }
     xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
     if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && !xpc_dictionary_get_value(reply, "endpoint") &&
         !xpc_dictionary_get_bool(reply, "declared")) {
@@ -380,3 +389,19 @@ static char *shim_launch_version_for_user_service_4coresim(const char *name) {
     return result;
 }
 DARWIN_SHIM(launch_version_for_user_service_4coresim)
+
+static int shim_launch_bootout_user_service_4coresim(const char *name) {
+    xpc_object_t request = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(request, "launchd", "bootout");
+    xpc_dictionary_set_int64(request, "domain", darwin_cred_current()->uid);
+    xpc_dictionary_set_string(request, "label", name);
+    xpc_dictionary_set_bool(request, "user-service", true);
+    xpc_object_t reply = darwin_launchd_request(request);
+    xpc_release(request);
+    if (!reply) {
+        return errno;
+    }
+    xpc_release(reply);
+    return 0;
+}
+DARWIN_SHIM(launch_bootout_user_service_4coresim)

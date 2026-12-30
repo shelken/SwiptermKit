@@ -15,6 +15,14 @@ typedef struct {
     uint32_t soft;
     uint32_t hard;
     struct rlimit limits[RLIM_NLIMITS];
+    // Runs with the priority of PRIO_DARWIN_BG.
+    bool background;
+    bool low_priority_io;
+    bool low_priority_background_io;
+    // Ignores SIGTERM.
+    bool ignores_termination;
+    // Stops before the program starts, until a debugger continues it.
+    bool suspended;
 } darwin_program_attributes;
 
 typedef struct {

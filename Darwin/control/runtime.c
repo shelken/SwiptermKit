@@ -428,13 +428,14 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
 }
 
 static int spawn_container(darwin_container *container, const swipterm_darwin_spawn_options *options,
-                           const darwin_cred *cred, const darwin_program_attributes *attributes,
+                           const darwin_cred *cred, const char *root, const darwin_program_attributes *attributes,
                            fs_transfer_ref transfer, pid_t *pid_out, char **error_message) {
     darwin_slot *slot = darwin_slot_claim(container, cred);
     darwin_program program = {
         .path = (char *)options->path,
         .argv = (char **)options->argv,
         .envp = (char **)options->envp,
+        .root = (char *)root,
         .session = options->session,
     };
     if (attributes) {
@@ -483,13 +484,13 @@ int swipterm_darwin_spawn(darwin_container *container, const swipterm_darwin_spa
     if (environment) {
         session.envp = environment;
     }
-    error = spawn_container(container, &session, &cred, nullptr, (fs_transfer_ref){}, pid_out, error_message);
+    error = spawn_container(container, &session, &cred, nullptr, nullptr, (fs_transfer_ref){}, pid_out, error_message);
     darwin_strings_free(environment);
     return error;
 }
 
 int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options,
-                         const darwin_cred *cred, const darwin_program_attributes *attributes, fs_transfer_ref transfer,
-                         pid_t *pid_out, char **error_message) {
-    return spawn_container(container, options, cred, attributes, transfer, pid_out, error_message);
+                         const darwin_cred *cred, const char *root, const darwin_program_attributes *attributes,
+                         fs_transfer_ref transfer, pid_t *pid_out, char **error_message) {
+    return spawn_container(container, options, cred, root, attributes, transfer, pid_out, error_message);
 }

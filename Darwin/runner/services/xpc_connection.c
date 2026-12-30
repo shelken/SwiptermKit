@@ -2,6 +2,7 @@
 
 #include "runner/runtime.h"
 #include "runner/services/jobs.h"
+#include "runner/services/transactions.h"
 #include "runner/shim.h"
 
 #include <Block.h>

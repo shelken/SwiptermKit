@@ -62,6 +62,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
     }
     darwin_self = &darwin_runtime.registry->slots[index];
     darwin_self->dyld_info = 0;
+    darwin_self->transactions = 0;
     darwin_cred_init();
     code = darwin_program_read(&darwin_runtime, darwin_self, &darwin_guest);
     if (code) {

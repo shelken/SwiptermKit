@@ -80,7 +80,7 @@ static bool matches(broker_peer *listener, broker_peer *peer) {
         return false;
     }
     if (listener->service) {
-        return listener->service == peer->service;
+        return listener->service == peer->service && !(listener->service->key && listener->service->deadline);
     }
     return !xpc_dictionary_get_bool(peer->pending, "isolated");
 }
@@ -104,6 +104,9 @@ static service_process *start_bundled(darwin_services *server, broker_peer *peer
                                             .uid = uid,
                                             .plist = definition,
                                             .environment = domain ? domain->environment : nullptr,
+                                            .config = uid == LAUNCH_SYSTEM ? server->system_config : server->user_config,
+                                            .limits = server->limits,
+                                            .limits_set = server->limits_set,
                                             .owner_pid = strncmp(key, "pid/", 4) ? 0 : peer->pid,
                                             .socket = -1,
                                         });
@@ -121,12 +124,12 @@ static service_process *running(darwin_services *server, const char *key, launch
 
 static void lookup(darwin_services *server, broker_peer *peer) {
     xpc_object_t request = peer->pending;
-    xpc_object_t service = xpc_dictionary_get_dictionary(request, "service");
+    launch_job *job = darwin_launch_providing(server, (uid_t)xpc_dictionary_get_int64(request, "uid"),
+                                              xpc_dictionary_get_bool(request, "bundle") ||
+                                                  xpc_dictionary_get_bool(request, "privileged"),
+                                              xpc_dictionary_get_string(request, "lookup"));
+    xpc_object_t service = job ? nullptr : xpc_dictionary_get_dictionary(request, "service");
     const char *key = service ? xpc_dictionary_get_string(service, "key") : nullptr;
-    launch_job *job = key ? nullptr
-                          : darwin_launch_providing(server, (uid_t)xpc_dictionary_get_int64(request, "uid"),
-                                                    xpc_dictionary_get_bool(request, "privileged"),
-                                                    xpc_dictionary_get_string(request, "lookup"));
     const uint8_t *uuid = xpc_dictionary_get_uuid(request, "instance");
     uuid_string_t instance;
     if (uuid) {
@@ -134,6 +137,14 @@ static void lookup(darwin_services *server, broker_peer *peer) {
     }
     peer->declared = key || job;
     peer->service = peer->declared ? running(server, key, job, uuid ? instance : nullptr) : nullptr;
+    if (key && peer->service && peer->service->deadline) {
+        if (xpc_dictionary_get_bool(request, "probe") || xpc_dictionary_get_bool(request, "non_launching")) {
+            resolve(peer, nullptr);
+        } else {
+            peer->retry_on_exit = true;
+        }
+        return;
+    }
     for (broker_peer *listener = server->peers; listener; listener = listener->next) {
         if (matches(listener, peer) && member(server, listener)) {
             resolve(peer, listener);
@@ -221,7 +232,8 @@ static void receive(darwin_services *server, broker_peer *peer, xpc_object_t req
         register_crash_port(peer, reply);
     } else if (label && darwin_slot_read(slot, pid, &cred)) {
         for (service_process *process = server->processes; process; process = process->next) {
-            if (process->uid == cred.uid && process->version && *process->version && !strcmp(process->label, label)) {
+            if (process->uid == cred.uid && !process->deadline && process->version && *process->version &&
+                !strcmp(process->label, label)) {
                 xpc_dictionary_set_string(reply, "version", process->version);
                 break;
             }

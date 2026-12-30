@@ -38,11 +38,10 @@ static size_t vector_size(char **values, uint32_t *count) {
     return size;
 }
 
-static void serialize_program(const darwin_program *program, const program_header *header, void *buffer) {
+static size_t serialize_program(const darwin_program *program, program_header *header, void *buffer) {
     const char *exec_path = program->exec_path ?: "";
     const char *sandbox = program->sandbox ?: "";
     const char *root = program->root ?: "";
-    memcpy(buffer, header, sizeof(*header));
     char *cursor = (char *)buffer + sizeof(*header);
     cursor = stpcpy(cursor, program->path) + 1;
     cursor = stpcpy(cursor, exec_path) + 1;
@@ -51,9 +50,13 @@ static void serialize_program(const darwin_program *program, const program_heade
     for (uint32_t i = 0; i < header->argc; ++i) {
         cursor = stpcpy(cursor, program->argv[i]) + 1;
     }
-    for (uint32_t i = 0; i < header->envc; ++i) {
-        cursor = stpcpy(cursor, program->envp[i]) + 1;
+    uint32_t envc = 0;
+    for (char *variable; envc < header->envc && (variable = program->envp[envc]); ++envc) {
+        cursor = stpcpy(cursor, variable) + 1;
     }
+    header->envc = envc;
+    memcpy(buffer, header, sizeof(*header));
+    return (size_t)(cursor - (char *)buffer);
 }
 
 static void write_inline_bytes(darwin_program_slot *entry, const void *data, size_t size) {
@@ -167,8 +170,7 @@ int darwin_program_write(darwin_container *container, darwin_slot *slot, const d
         uint32_t seq = (atomic_load_explicit(&entry->sequence, memory_order_relaxed) + 1) | 1;
         atomic_store_explicit(&entry->sequence, seq, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
-        serialize_program(program, &header, entry->data);
-        entry->size = (uint32_t)size;
+        entry->size = (uint32_t)serialize_program(program, &header, entry->data);
         atomic_store_explicit(&entry->sequence, seq + 1, memory_order_release);
         set_name(slot, program->path);
         return 0;
@@ -177,7 +179,7 @@ int darwin_program_write(darwin_container *container, darwin_slot *slot, const d
     if (!buffer) {
         return ENOMEM;
     }
-    serialize_program(program, &header, buffer);
+    size = serialize_program(program, &header, buffer);
     char path[PATH_MAX], temp[PATH_MAX];
     program_path(container, slot, path);
     snprintf(temp, sizeof(temp), "%s.XXXXXX", path);

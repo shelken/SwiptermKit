@@ -2,14 +2,18 @@
 
 #include "control/files.h"
 #include "shared/container.h"
+#include "shared/identity.h"
 #include "shared/log.h"
 #include "shared/plist.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <sysexits.h>
 #include <time.h>
@@ -129,16 +133,66 @@ static void waiters_answer(launch_job *job) {
     }
 }
 
+static xpc_object_t apply_debug(xpc_object_t base, xpc_object_t overrides) {
+    if (!overrides) {
+        return xpc_retain(base);
+    }
+    xpc_object_t merged = xpc_dictionary_create_empty();
+    xpc_dictionary_apply(base, ^bool(const char *key, xpc_object_t value) {
+        xpc_dictionary_set_value(merged, key, value);
+        return true;
+    });
+    static const char *const keys[] = {"Program",          "ProgramArguments", "WaitForDebugger",
+                                       "StandardInPath",   "StandardOutPath",  "StandardErrorPath"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
+        xpc_object_t value = xpc_dictionary_get_value(overrides, keys[i]);
+        if (value) {
+            xpc_dictionary_set_value(merged, keys[i], value);
+        }
+    }
+    xpc_object_t extra = xpc_dictionary_get_dictionary(overrides, "EnvironmentVariables");
+    if (extra) {
+        xpc_object_t env = xpc_dictionary_create_empty();
+        xpc_object_t existing = xpc_dictionary_get_dictionary(base, "EnvironmentVariables");
+        if (existing) {
+            xpc_dictionary_apply(existing, ^bool(const char *key, xpc_object_t value) {
+                xpc_dictionary_set_value(env, key, value);
+                return true;
+            });
+        }
+        xpc_dictionary_apply(extra, ^bool(const char *key, xpc_object_t value) {
+            xpc_dictionary_set_value(env, key, value);
+            return true;
+        });
+        xpc_dictionary_set_value(merged, "EnvironmentVariables", env);
+        xpc_release(env);
+    }
+    return merged;
+}
+
 static service_process *start(launch_job *job, const char *instance, int socket) {
-    return darwin_service_start(job->domain->server, &(service_options){
-                                                         .label = job->label,
-                                                         .instance = instance,
-                                                         .uid = job->domain->uid,
-                                                         .plist = job->plist,
-                                                         .environment = job->domain->environment,
-                                                         .job = job,
-                                                         .socket = socket,
-                                                     });
+    darwin_services *server = job->domain->server;
+    xpc_object_t plist = !instance && job->debug ? apply_debug(job->plist, job->debug) : xpc_retain(job->plist);
+    if (!instance && job->debug) {
+        xpc_release(job->debug);
+        job->debug = nullptr;
+    }
+    service_process *process = darwin_service_start(
+        server, &(service_options){
+                    .label = job->label,
+                    .instance = instance,
+                    .uid = job->domain->uid,
+                    .plist = plist,
+                    .environment = job->domain->environment,
+                    .config = job->domain->uid == LAUNCH_SYSTEM ? server->system_config : server->user_config,
+                    .limits = server->limits,
+                    .limits_set = server->limits_set,
+                    .job = job,
+                    .socket = socket,
+                    .suspended = !instance && job->suspended,
+                });
+    xpc_release(plist);
+    return process;
 }
 
 void launch_job_start(launch_job *job, const char *reason) {
@@ -153,6 +207,7 @@ void launch_job_start(launch_job *job, const char *reason) {
     job->started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     job->reason = reason;
     job->process = start(job, nullptr, listener ? job->sockets->fd : -1);
+    job->suspended = false;
     if (!job->process) {
         job->exited = true;
         job->status = W_EXITCODE(EX_CONFIG, 0);
@@ -192,6 +247,8 @@ void launch_job_settle(launch_job *job) {
         launch_job_schedule(job, "keepalive");
     } else if (launch_queue_pending(job)) {
         launch_job_schedule(job, "queue directory");
+    } else if (launch_events_pending(job)) {
+        launch_job_schedule(job, "launch event");
     }
     if (!job->process && !job->delay && !spent(job)) {
         launch_sockets_resume(job);
@@ -208,9 +265,13 @@ static void domain_settle(launch_domain *domain) {
 static void job_free(launch_job *job) {
     delay_cancel(job);
     launch_triggers_stop(job);
+    launch_events_stop(job);
     launch_sockets_close(job);
     waiters_answer(job);
     xpc_release(job->plist);
+    if (job->debug) {
+        xpc_release(job->debug);
+    }
     free(job->label);
     free(job->manager);
     free(job->path);
@@ -241,6 +302,7 @@ void launch_job_remove(launch_job *job) {
     job->removed = true;
     delay_cancel(job);
     launch_triggers_stop(job);
+    launch_events_stop(job);
     launch_sockets_close(job);
     if (!job_running(job)) {
         job_unlink(job);
@@ -257,6 +319,7 @@ void darwin_launch_ended(launch_job *job, bool main, int status) {
     if (main) {
         job->exited = true;
         job->status = status;
+        launch_events_unsubscribe(job);
         for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
             socket->activated = false;
         }
@@ -286,6 +349,7 @@ void launch_job_activate(launch_job *job) {
     job->active = true;
     launch_sockets_open(job);
     launch_triggers_start(job);
+    launch_events_start(job);
     if (starts_at_load(job)) {
         launch_job_schedule(job, "speculative");
     } else {
@@ -325,12 +389,81 @@ launch_job *darwin_launch_providing(darwin_services *server, uid_t uid, bool pri
 
 // MARK: - Domains
 
-static void disabled_path(uid_t uid, char path[DARWIN_PATH_MAX]) {
+static void state_path(const char *stem, uid_t uid, char path[DARWIN_PATH_MAX]) {
     if (uid == LAUNCH_SYSTEM) {
-        strlcpy(path, LAUNCH_STATE_PATH "/disabled.plist", DARWIN_PATH_MAX);
+        snprintf(path, DARWIN_PATH_MAX, LAUNCH_STATE_PATH "/%s.plist", stem);
     } else {
-        snprintf(path, DARWIN_PATH_MAX, LAUNCH_STATE_PATH "/disabled.%u.plist", uid);
+        snprintf(path, DARWIN_PATH_MAX, LAUNCH_STATE_PATH "/%s.%u.plist", stem, uid);
     }
+}
+
+static CFTypeRef cf_from_xpc(xpc_object_t object) {
+    xpc_type_t type = xpc_get_type(object);
+    if (type == XPC_TYPE_BOOL) {
+        return CFRetain(xpc_bool_get_value(object) ? kCFBooleanTrue : kCFBooleanFalse);
+    }
+    if (type == XPC_TYPE_INT64) {
+        int64_t value = xpc_int64_get_value(object);
+        return CFNumberCreate(nullptr, kCFNumberSInt64Type, &value);
+    }
+    if (type == XPC_TYPE_UINT64) {
+        int64_t value = (int64_t)xpc_uint64_get_value(object);
+        return CFNumberCreate(nullptr, kCFNumberSInt64Type, &value);
+    }
+    if (type == XPC_TYPE_DOUBLE) {
+        double value = xpc_double_get_value(object);
+        return CFNumberCreate(nullptr, kCFNumberDoubleType, &value);
+    }
+    if (type == XPC_TYPE_STRING) {
+        return CFStringCreateWithCString(nullptr, xpc_string_get_string_ptr(object), kCFStringEncodingUTF8);
+    }
+    if (type == XPC_TYPE_DATA) {
+        return CFDataCreate(nullptr, xpc_data_get_bytes_ptr(object), (CFIndex)xpc_data_get_length(object));
+    }
+    if (type == XPC_TYPE_ARRAY) {
+        CFMutableArrayRef array = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
+        for (size_t i = 0; i < xpc_array_get_count(object); ++i) {
+            CFTypeRef item = cf_from_xpc(xpc_array_get_value(object, i));
+            if (item) {
+                CFArrayAppendValue(array, item);
+                CFRelease(item);
+            }
+        }
+        return array;
+    }
+    if (type == XPC_TYPE_DICTIONARY) {
+        CFMutableDictionaryRef dict =
+            CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        xpc_dictionary_apply(object, ^bool(const char *name, xpc_object_t value) {
+            CFTypeRef item = cf_from_xpc(value);
+            if (item) {
+                CFStringRef key = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
+                CFDictionarySetValue(dict, key, item);
+                CFRelease(key);
+                CFRelease(item);
+            }
+            return true;
+        });
+        return dict;
+    }
+    return nullptr;
+}
+
+static int plist_write(darwin_container *container, const char *directory, const char *path, xpc_object_t object) {
+    CFTypeRef plist = cf_from_xpc(object);
+    if (!plist) {
+        return EINVAL;
+    }
+    CFDataRef data = CFPropertyListCreateData(nullptr, plist, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
+    CFRelease(plist);
+    if (!data) {
+        return EINVAL;
+    }
+    int error =
+        swipterm_darwin_make_directory(container, directory, 0755, true)
+            ?: swipterm_darwin_write_file(container, path, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data), 0644);
+    CFRelease(data);
+    return error;
 }
 
 static xpc_object_t plist_read(darwin_container *container, const char *path) {
@@ -352,12 +485,14 @@ launch_domain *launch_domain_open(darwin_services *server, uid_t uid) {
     if (domain) {
         return domain;
     }
-    char path[DARWIN_PATH_MAX];
-    disabled_path(uid, path);
+    char path[DARWIN_PATH_MAX], reg_path[DARWIN_PATH_MAX];
+    state_path("disabled", uid, path);
+    state_path("registrations", uid, reg_path);
     domain = calloc(1, sizeof(*domain));
     domain->server = server;
     domain->uid = uid;
     domain->disabled = plist_read(server->container, path) ?: xpc_dictionary_create_empty();
+    domain->registrations = plist_read(server->container, reg_path) ?: xpc_dictionary_create_empty();
     domain->environment = xpc_dictionary_create_empty();
     domain->next = server->domains;
     server->domains = domain;
@@ -366,24 +501,185 @@ launch_domain *launch_domain_open(darwin_services *server, uid_t uid) {
 
 int launch_domain_disable(launch_domain *domain, const char *label, bool disabled) {
     xpc_dictionary_set_bool(domain->disabled, label, disabled);
-    CFMutableDictionaryRef settings =
-        CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    xpc_dictionary_apply(domain->disabled, ^bool(const char *name, xpc_object_t value) {
-        CFStringRef key = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
-        CFDictionarySetValue(settings, key, xpc_bool_get_value(value) ? kCFBooleanTrue : kCFBooleanFalse);
-        CFRelease(key);
+    char path[DARWIN_PATH_MAX];
+    state_path("disabled", domain->uid, path);
+    return plist_write(domain->server->container, LAUNCH_STATE_PATH, path, domain->disabled);
+}
+
+bool launch_domain_registered(const launch_domain *domain, const char *label) {
+    return xpc_dictionary_get_value(domain->registrations, label) != nullptr;
+}
+
+int launch_domain_register(launch_domain *domain, const char *label, const char *bundle, const char *path,
+                           xpc_object_t plist, bool deferred) {
+    xpc_object_t entry = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(entry, "bundle", bundle);
+    if (path) {
+        xpc_dictionary_set_string(entry, "path", path);
+    }
+    xpc_dictionary_set_value(entry, "definition", plist);
+    xpc_dictionary_set_bool(entry, "deferred", deferred);
+    xpc_dictionary_set_value(domain->registrations, label, entry);
+    xpc_release(entry);
+    char reg_path[DARWIN_PATH_MAX];
+    state_path("registrations", domain->uid, reg_path);
+    return plist_write(domain->server->container, LAUNCH_STATE_PATH, reg_path, domain->registrations);
+}
+
+int launch_domain_unregister(launch_domain *domain, const char *label) {
+    xpc_dictionary_set_value(domain->registrations, label, nullptr);
+    char reg_path[DARWIN_PATH_MAX];
+    state_path("registrations", domain->uid, reg_path);
+    return plist_write(domain->server->container, LAUNCH_STATE_PATH, reg_path, domain->registrations);
+}
+
+static const struct {
+    const char *name;
+    int resource;
+} launch_limits[] = {
+    {"cpu", RLIMIT_CPU},
+    {"filesize", RLIMIT_FSIZE},
+    {"data", RLIMIT_DATA},
+    {"stack", RLIMIT_STACK},
+    {"core", RLIMIT_CORE},
+    {"rss", RLIMIT_RSS},
+    {"memlock", RLIMIT_MEMLOCK},
+    {"maxproc", RLIMIT_NPROC},
+    {"maxfiles", RLIMIT_NOFILE},
+};
+
+void launch_limits_describe(const darwin_services *server, xpc_object_t reply) {
+    xpc_object_t limits = xpc_dictionary_create_empty();
+    for (size_t i = 0; i < sizeof(launch_limits) / sizeof(*launch_limits); ++i) {
+        const struct rlimit *limit = &server->limits[launch_limits[i].resource];
+        xpc_object_t pair = xpc_array_create_empty();
+        xpc_array_set_int64(pair, XPC_ARRAY_APPEND, (int64_t)limit->rlim_cur);
+        xpc_array_set_int64(pair, XPC_ARRAY_APPEND, (int64_t)limit->rlim_max);
+        xpc_dictionary_set_value(limits, launch_limits[i].name, pair);
+        xpc_release(pair);
+    }
+    xpc_dictionary_set_value(reply, "limits", limits);
+    xpc_release(limits);
+}
+
+static int limit_resource(const char *name) {
+    for (size_t i = 0; i < sizeof(launch_limits) / sizeof(*launch_limits); ++i) {
+        if (!strcmp(launch_limits[i].name, name)) {
+            return launch_limits[i].resource;
+        }
+    }
+    return -1;
+}
+
+int launch_limits_set(darwin_services *server, xpc_object_t limits) {
+    if (!limits || xpc_get_type(limits) != XPC_TYPE_DICTIONARY) {
+        return EINVAL;
+    }
+    struct rlimit pending[RLIM_NLIMITS];
+    struct rlimit *target = pending;
+    memcpy(pending, server->limits, sizeof(pending));
+    __block uint32_t mask = 0;
+    __block int error = 0;
+    xpc_dictionary_apply(limits, ^bool(const char *name, xpc_object_t value) {
+        int resource = limit_resource(name);
+        if (resource < 0 || xpc_get_type(value) != XPC_TYPE_ARRAY || xpc_array_get_count(value) != 2 ||
+            xpc_get_type(xpc_array_get_value(value, 0)) != XPC_TYPE_INT64 ||
+            xpc_get_type(xpc_array_get_value(value, 1)) != XPC_TYPE_INT64) {
+            error = EINVAL;
+            return false;
+        }
+        int64_t soft = xpc_array_get_int64(value, 0);
+        int64_t hard = xpc_array_get_int64(value, 1);
+        if (soft < 0 || hard < 0 || (rlim_t)soft > (rlim_t)hard) {
+            error = EINVAL;
+            return false;
+        }
+        target[resource] = (struct rlimit){(rlim_t)soft, (rlim_t)hard};
+        mask |= 1u << resource;
         return true;
     });
-    CFDataRef data = CFPropertyListCreateData(nullptr, settings, kCFPropertyListXMLFormat_v1_0, 0, nullptr);
-    CFRelease(settings);
-    char path[DARWIN_PATH_MAX];
-    disabled_path(domain->uid, path);
-    darwin_container *container = domain->server->container;
-    int error =
-        swipterm_darwin_make_directory(container, LAUNCH_STATE_PATH, 0755, true)
-            ?: swipterm_darwin_write_file(container, path, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data), 0644);
-    CFRelease(data);
-    return error;
+    if (error) {
+        return error;
+    }
+    memcpy(server->limits, pending, sizeof(pending));
+    server->limits_set |= mask;
+    return 0;
+}
+
+int launch_config_set(darwin_services *server, bool system, const char *parameter, const char *value) {
+    if (!parameter || !value) {
+        return EINVAL;
+    }
+    xpc_object_t config = system ? server->system_config : server->user_config;
+    if (!strcmp(parameter, "umask")) {
+        char *end;
+        unsigned long mask = strtoul(value, &end, 8);
+        if (end == value || *end || mask > ACCESSPERMS) {
+            return EINVAL;
+        }
+        xpc_dictionary_set_int64(config, "Umask", (int64_t)mask);
+    } else if (!strcmp(parameter, "path")) {
+        if (*value) {
+            xpc_dictionary_set_string(config, "PathEnvironmentVariable", value);
+        } else {
+            xpc_dictionary_set_value(config, "PathEnvironmentVariable", nullptr);
+        }
+    } else {
+        return EINVAL;
+    }
+    const char *path =
+        system ? LAUNCH_STATE_PATH "/config/system.plist" : LAUNCH_STATE_PATH "/config/user.plist";
+    return plist_write(server->container, LAUNCH_STATE_PATH "/config", path, config);
+}
+
+static bool loads_in_session(xpc_object_t plist) {
+    xpc_object_t types = xpc_dictionary_get_value(plist, "LimitLoadToSessionType");
+    if (!types) {
+        return true;
+    }
+    static const char *const sessions[] = {"Aqua", "Background"};
+    bool list = xpc_get_type(types) == XPC_TYPE_ARRAY;
+    for (size_t i = 0; i < (list ? xpc_array_get_count(types) : 1); ++i) {
+        const char *type = list ? xpc_array_get_string(types, i) : xpc_string_get_string_ptr(types);
+        for (size_t j = 0; type && j < sizeof(sessions) / sizeof(*sessions); ++j) {
+            if (!strcmp(type, sessions[j])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool hardware_is(const char *key, xpc_object_t wanted) {
+    if (xpc_get_type(wanted) == XPC_TYPE_STRING) {
+        const char *string = xpc_string_get_string_ptr(wanted);
+        const darwin_identity *identity = darwin_identity_current();
+        return !strcmp(key, "model") ? !strcmp(string, identity->model)
+                                     : !strcmp(key, "machine") && !strcmp(string, identity->machine);
+    }
+    char name[128];
+    int64_t value = 0;
+    size_t size = sizeof(value);
+    snprintf(name, sizeof(name), "hw.%s", key);
+    return xpc_get_type(wanted) == XPC_TYPE_INT64 && sysctlbyname(name, &value, &size, nullptr, 0) == 0 &&
+           value == xpc_int64_get_value(wanted);
+}
+
+static bool hardware_listed(const char *key, xpc_object_t values) {
+    if (xpc_get_type(values) != XPC_TYPE_ARRAY) {
+        return hardware_is(key, values);
+    }
+    return !xpc_array_apply(values, ^bool(size_t, xpc_object_t value) { return !hardware_is(key, value); });
+}
+
+static bool loads_on_hardware(xpc_object_t plist) {
+    xpc_object_t only = xpc_dictionary_get_dictionary(plist, "LimitLoadToHardware");
+    xpc_object_t except = xpc_dictionary_get_dictionary(plist, "LimitLoadFromHardware");
+    return (!only || xpc_dictionary_apply(only, ^bool(const char *key, xpc_object_t values) {
+        return hardware_listed(key, values);
+    })) && (!except || xpc_dictionary_apply(except, ^bool(const char *key, xpc_object_t values) {
+        return !hardware_listed(key, values);
+    }));
 }
 
 int launch_job_load(launch_domain *domain, const char *path, xpc_object_t plist, bool force, launch_job **out) {
@@ -392,6 +688,12 @@ int launch_job_load(launch_domain *domain, const char *path, xpc_object_t plist,
     if (!label || !*label ||
         (!xpc_dictionary_get_string(plist, "Program") && (!arguments || !xpc_array_get_count(arguments)))) {
         return EINVAL;
+    }
+    if (domain->uid != LAUNCH_SYSTEM && !loads_in_session(plist)) {
+        return LAUNCH_ERROR_SESSION;
+    }
+    if (!loads_on_hardware(plist)) {
+        return LAUNCH_ERROR_HARDWARE;
     }
     bool disabled = xpc_dictionary_get_bool(plist, "Disabled");
     condition(domain->disabled, label, &disabled);
@@ -413,24 +715,6 @@ int launch_job_load(launch_domain *domain, const char *path, xpc_object_t plist,
     return 0;
 }
 
-static bool loads_in_session(xpc_object_t plist) {
-    xpc_object_t types = xpc_dictionary_get_value(plist, "LimitLoadToSessionType");
-    if (!types) {
-        return true;
-    }
-    static const char *const sessions[] = {"Aqua", "Background"};
-    bool list = xpc_get_type(types) == XPC_TYPE_ARRAY;
-    for (size_t i = 0; i < (list ? xpc_array_get_count(types) : 1); ++i) {
-        const char *type = list ? xpc_array_get_string(types, i) : xpc_string_get_string_ptr(types);
-        for (size_t j = 0; type && j < sizeof(sessions) / sizeof(*sessions); ++j) {
-            if (!strcmp(type, sessions[j])) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 static void directory_load_file(launch_domain *domain, const char *directory, const char *name) {
     static const char suffix[] = ".plist";
     size_t length = strlen(name);
@@ -441,8 +725,8 @@ static void directory_load_file(launch_domain *domain, const char *directory, co
     snprintf(path, sizeof(path), "%s/%s", directory, name);
     xpc_object_t plist = plist_read(domain->server->container, path);
     launch_job *job;
-    int error = !plist ? EINVAL : loads_in_session(plist) ? launch_job_load(domain, path, plist, false, &job) : 0;
-    if (error && error != LAUNCH_ERROR_DISABLED) {
+    int error = plist ? launch_job_load(domain, path, plist, false, &job) : EINVAL;
+    if (error && error != LAUNCH_ERROR_DISABLED && error != LAUNCH_ERROR_SESSION && error != LAUNCH_ERROR_HARDWARE) {
         darwin_log("launchd: %s: %s\n", path, strerror(error));
     }
     if (plist) {
@@ -462,6 +746,30 @@ static void directory_load(launch_domain *domain, const char *directory) {
         directory_load_file(domain, directory, names[i]);
     }
     darwin_names_free(names, count);
+}
+
+static void registrations_load(launch_domain *domain) {
+    xpc_dictionary_apply(domain->registrations, ^bool(const char *label, xpc_object_t entry) {
+        if (xpc_get_type(entry) != XPC_TYPE_DICTIONARY) {
+            return true;
+        }
+        const char *bundle = xpc_dictionary_get_string(entry, "bundle");
+        xpc_object_t plist = xpc_dictionary_get_dictionary(entry, "definition");
+        if (!bundle || !plist) {
+            return true;
+        }
+        DARWIN_NODE(node);
+        if (!darwin_namespace_resolve(domain->server->container, bundle, true, &node) || !node.exists) {
+            return true;
+        }
+        launch_job *job;
+        int error = launch_job_load(domain, xpc_dictionary_get_string(entry, "path"), plist, false, &job);
+        if (error && error != LAUNCH_ERROR_DISABLED && error != LAUNCH_ERROR_SESSION &&
+            error != LAUNCH_ERROR_HARDWARE && error != EEXIST) {
+            darwin_log("launchd: %s: %s\n", label, strerror(error));
+        }
+        return true;
+    });
 }
 
 static void domain_activate(launch_domain *domain) {
@@ -492,6 +800,7 @@ void swipterm_darwin_start_services(darwin_container *container, const char *use
         directory_load(domain, "/Library/LaunchAgents");
         directory_load(domain, "/System/Library/LaunchAgents");
         directory_load(domain, "/Library/Apple/System/Library/LaunchAgents");
+        registrations_load(domain);
         domain_activate(domain);
     });
 }
@@ -514,14 +823,38 @@ void darwin_launch_mounted(darwin_container *container) {
 
 void darwin_launchd_start(darwin_services *server) {
     server->login = LAUNCH_SYSTEM;
+    for (size_t i = 0; i < sizeof(launch_limits) / sizeof(*launch_limits); ++i) {
+        int resource = launch_limits[i].resource;
+        if (getrlimit(resource, &server->limits[resource]) != 0) {
+            server->limits[resource] = (struct rlimit){RLIM_INFINITY, RLIM_INFINITY};
+        }
+    }
+    rlim_t max_files = (rlim_t)server->container->registry->max_files;
+    server->limits[RLIMIT_NOFILE].rlim_max = MIN(server->limits[RLIMIT_NOFILE].rlim_max, max_files);
+    server->limits[RLIMIT_NOFILE].rlim_cur =
+        MIN(server->limits[RLIMIT_NOFILE].rlim_cur, server->limits[RLIMIT_NOFILE].rlim_max);
+    server->system_config =
+        plist_read(server->container, LAUNCH_STATE_PATH "/config/system.plist") ?: xpc_dictionary_create_empty();
+    server->user_config =
+        plist_read(server->container, LAUNCH_STATE_PATH "/config/user.plist") ?: xpc_dictionary_create_empty();
     launch_domain *domain = launch_domain_open(server, LAUNCH_SYSTEM);
     directory_load(domain, "/Library/LaunchDaemons");
     directory_load(domain, "/System/Library/LaunchDaemons");
     directory_load(domain, "/Library/Apple/System/Library/LaunchDaemons");
+    registrations_load(domain);
 }
 
 void darwin_launchd_stop(darwin_services *server) {
     darwin_services_kill(server);
+    launch_events_shutdown(server);
+    if (server->system_config) {
+        xpc_release(server->system_config);
+        server->system_config = nullptr;
+    }
+    if (server->user_config) {
+        xpc_release(server->user_config);
+        server->user_config = nullptr;
+    }
     while (server->domains) {
         launch_domain *domain = server->domains;
         server->domains = domain->next;
@@ -531,6 +864,7 @@ void darwin_launchd_stop(darwin_services *server) {
             job_free(job);
         }
         xpc_release(domain->disabled);
+        xpc_release(domain->registrations);
         xpc_release(domain->environment);
         free(domain);
     }

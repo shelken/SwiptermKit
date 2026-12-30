@@ -25,5 +25,6 @@ xpc_object_t darwin_xpc_lookup(xpc_connection_t broker, xpc_object_t request);
 
 // Performs a request of the interfaces of launchd. Returns the reply, or NULL after setting errno.
 xpc_object_t darwin_launchd_request(xpc_object_t request) XPC_RETURNS_RETAINED;
+int darwin_launch_socket(int fd);
 
 void darwin_xpc_images_added(darwin_image *const *images, size_t count);

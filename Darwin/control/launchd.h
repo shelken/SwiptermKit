@@ -5,8 +5,10 @@
 #include "shared/program.h"
 
 typedef struct launch_domain launch_domain;
+typedef struct launch_event launch_event;
 typedef struct launch_job launch_job;
 typedef struct launch_socket launch_socket;
+typedef struct launch_subscriber launch_subscriber;
 typedef struct launch_waiter launch_waiter;
 typedef struct launch_watch launch_watch;
 
@@ -20,6 +22,8 @@ enum {
     LAUNCH_ERROR_NO_DOMAIN = 112,
     LAUNCH_ERROR_NOT_FOUND = 113,
     LAUNCH_ERROR_DISABLED = 119,
+    LAUNCH_ERROR_SESSION = 134,
+    LAUNCH_ERROR_HARDWARE = 138,
 };
 
 // All of this belongs to the queue of the services.
@@ -50,10 +54,15 @@ typedef struct {
     uid_t uid;
     xpc_object_t plist;
     xpc_object_t environment;
+    xpc_object_t config;
+    const struct rlimit *limits;
+    uint32_t limits_set;
     launch_job *job;
     pid_t owner_pid;
     // The standard descriptors of an inetd service, or -1.
     int socket;
+    // Waits for a debugger before it runs.
+    bool suspended;
 } service_options;
 
 service_process *darwin_service_start(darwin_services *server, const service_options *options);
@@ -67,6 +76,7 @@ struct launch_domain {
     uid_t uid;
     // The settings of launchctl(1) enable and disable, which replace those of the jobs.
     xpc_object_t disabled;
+    xpc_object_t registrations;
     xpc_object_t environment;
     launch_job *jobs;
     launch_domain *next;
@@ -87,11 +97,15 @@ struct launch_job {
     // What the program that submitted the job calls itself as a manager of jobs, or NULL.
     char *manager;
     xpc_object_t plist;
+    // One-shot overrides from launchctl(1) debug for the next invocation.
+    xpc_object_t debug;
     service_process *process;
     // Whether conditions other than a message may start it.
     bool active;
     bool removed;
     bool relaunch;
+    // Whether the next process waits for a debugger.
+    bool suspended;
     bool exited;
     int status;
     unsigned runs;
@@ -102,6 +116,8 @@ struct launch_job {
     dispatch_source_t calendar;
     launch_socket *sockets;
     launch_watch *watches;
+    launch_event *events;
+    launch_subscriber *subscribers;
     launch_waiter *waiters;
     launch_job *next;
 };
@@ -114,10 +130,14 @@ struct launch_socket {
     int fd;
     bool suspended;
     bool activated;
-    // Whether `listener` describes the socket.
+    // Whether the socket participates in port forwarding.
     bool network;
     ipc_listener listener;
     dispatch_source_t source;
+    xpc_object_t bonjour;
+    uint16_t announced_port;
+    struct _DNSServiceRef_t **services;
+    size_t service_count;
     // Fires when the host takes a listener away. NULL for a socket that does not listen.
     dispatch_source_t lost;
     launch_socket *next;
@@ -141,6 +161,13 @@ launch_domain *launch_domain_find(const darwin_services *server, uid_t uid);
 // Creates the domain unless it exists.
 launch_domain *launch_domain_open(darwin_services *server, uid_t uid);
 int launch_domain_disable(launch_domain *domain, const char *label, bool disabled);
+int launch_domain_register(launch_domain *domain, const char *label, const char *bundle, const char *path,
+                           xpc_object_t plist, bool deferred);
+int launch_domain_unregister(launch_domain *domain, const char *label);
+bool launch_domain_registered(const launch_domain *domain, const char *label);
+int launch_config_set(darwin_services *server, bool system, const char *parameter, const char *value);
+void launch_limits_describe(const darwin_services *server, xpc_object_t reply);
+int launch_limits_set(darwin_services *server, xpc_object_t limits);
 launch_job *launch_job_find(const launch_domain *domain, const char *label);
 // Refuses a disabled job unless `force` is set.
 int launch_job_load(launch_domain *domain, const char *path, xpc_object_t plist, bool force, launch_job **out);
@@ -158,6 +185,14 @@ void launch_triggers_start(launch_job *job);
 void launch_triggers_stop(launch_job *job);
 bool launch_path_exists(launch_job *job, const char *path);
 bool launch_queue_pending(launch_job *job);
+
+void launch_events_start(launch_job *job);
+void launch_events_stop(launch_job *job);
+bool launch_events_pending(const launch_job *job);
+// Sends the events of the stream to the process of the job from now on.
+void launch_events_subscribe(launch_job *job, const char *stream, xpc_connection_t connection);
+void launch_events_unsubscribe(launch_job *job);
+void launch_events_shutdown(darwin_services *server);
 
 void launch_sockets_open(launch_job *job);
 void launch_sockets_close(launch_job *job);

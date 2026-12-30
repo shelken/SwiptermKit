@@ -2,11 +2,16 @@
 #include "runner/loader/macho.h"
 #include "runner/loader/signature.h"
 #include "runner/state.h"
+#ifndef DARWIN_WORKER
+#include "shared/fs_client.h"
+#include "shared/volume.h"
+#endif
 #include "shared/log.h"
 
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/param.h>
@@ -57,7 +62,57 @@ static int map_slice_data(const darwin_mapping *mapping, uint8_t *address, const
     return initprot != (PROT_READ | PROT_WRITE) && mprotect(address, length, initprot) != 0 ? errno : 0;
 }
 
-static int map_file(const darwin_image *image, const darwin_mapping *mapping, uint8_t *address,
+#ifndef DARWIN_WORKER
+typedef struct darwin_image_pin {
+    struct darwin_image_pin *next;
+    fs_client *client;
+    apfs_extent extent;
+} darwin_image_pin;
+
+static bool map_pinned_data(darwin_image *image, const darwin_vfd_file *file, uint8_t *address,
+                            const struct segment_command_64 *segment) {
+    fs_client *client = file->client;
+    int fd = fs_client_image_ro_fd(client);
+    uint64_t start = (image->slice - image->file) + segment->fileoff;
+    size_t full_pages = segment->filesize / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE;
+    if (fd < 0 || full_pages == 0 || start % DARWIN_PAGE_SIZE != 0 || fs_client_read_only(client) ||
+        fs_client_materialized(client, file->ino)) {
+        return false;
+    }
+    apfs_extent extent;
+    size_t count;
+    if (fs_client_map_extents(client, file->ino, start, start + full_pages, &extent, 1, &count) != 0 || count == 0) {
+        return false;
+    }
+    apfs_stat st;
+    darwin_image_pin *pin = nullptr;
+    if (extent.logical_offset != start || extent.length != full_pages ||
+        fs_client_getattr(client, file->ino, &st) != 0 || st.size != image->file_size ||
+        st.mod_ns != darwin_image_time(image->mtime) || st.change_ns != darwin_image_time(image->ctime)) {
+        goto fallback;
+    }
+    size_t tail = segment->filesize - full_pages;
+    if (tail != 0 &&
+        map_slice_data(nullptr, address + full_pages, image->file + start + full_pages, tail, segment->initprot) != 0) {
+        goto fallback;
+    }
+    pin = malloc(sizeof(*pin));
+    if (pin == nullptr || mmap(address, full_pages, segment->initprot, MAP_PRIVATE | MAP_FIXED, fd,
+                               (off_t)(extent.phys_block * APFS_BLOCK_SIZE)) == MAP_FAILED) {
+        goto fallback;
+    }
+    *pin = (darwin_image_pin){.next = image->segment_pins, .client = client, .extent = extent};
+    image->segment_pins = pin;
+    return true;
+
+fallback:
+    free(pin);
+    fs_client_unmap_extent(client, &extent);
+    return false;
+}
+#endif
+
+static int map_file(darwin_image *image, const darwin_mapping *mapping, uint8_t *address,
                     const struct segment_command_64 *segment, bool is_code) {
     if (segment->filesize == 0) {
         return 0;
@@ -83,8 +138,11 @@ static int map_file(const darwin_image *image, const darwin_mapping *mapping, ui
                ? errno
                : 0;
 #else
-    (void)is_code;
-    if (darwin_vfd_is_virtual(mapping->fd)) {
+    darwin_vfd_file file;
+    if (darwin_vfd_get_file(mapping->fd, &file)) {
+        if (!is_code && map_pinned_data(image, &file, address, segment)) {
+            return 0;
+        }
         return map_slice_data(mapping, address, image->slice + segment->fileoff, segment->filesize, segment->initprot);
     }
     off_t offset = mapping->slice_offset + (off_t)segment->fileoff;
@@ -121,7 +179,7 @@ static int map_copy(const darwin_image *image, const darwin_mapping *mapping, ui
     return mprotect(address, size, segment->initprot) == 0 ? 0 : errno;
 }
 
-static int map_data(const darwin_image *image, const darwin_mapping *mapping, uint8_t *address,
+static int map_data(darwin_image *image, const darwin_mapping *mapping, uint8_t *address,
                     const struct segment_command_64 *segment) {
     int error = map_file(image, mapping, address, segment, false);
     if (error == 0) {
@@ -132,6 +190,22 @@ static int map_data(const darwin_image *image, const darwin_mapping *mapping, ui
         memset(address + segment->filesize, 0, end - segment->filesize);
     }
     return error;
+}
+
+void darwin_image_unmap(darwin_image *image) {
+#ifdef DARWIN_WORKER
+    arena_release_image(image->base, image->size);
+#else
+    int result = munmap((void *)image->base, image->size);
+    while (image->segment_pins != nullptr) {
+        darwin_image_pin *pin = image->segment_pins;
+        image->segment_pins = pin->next;
+        if (result == 0) {
+            fs_client_unmap_extent(pin->client, &pin->extent);
+        }
+        free(pin);
+    }
+#endif
 }
 
 static int map_segments(darwin_image *image, const darwin_mapping *mapping, bool from_file, char **error_message) {

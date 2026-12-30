@@ -36,6 +36,7 @@ int darwin_check_executable(int fd, void *page, size_t length, size_t file_size,
 int darwin_image_read(darwin_image *image, int fd);
 bool darwin_image_parse(darwin_image *image, char **error_message);
 int darwin_image_map(darwin_image *image, int fd, char **error_message);
+void darwin_image_unmap(darwin_image *image);
 
 typedef struct {
     int fd;

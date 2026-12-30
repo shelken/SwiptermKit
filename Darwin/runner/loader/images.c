@@ -10,7 +10,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 darwin_image *darwin_main_image;
 darwin_image_list darwin_images;
@@ -208,11 +207,7 @@ void darwin_image_discard(darwin_image *image) {
     free(image->identifier);
     free(image->team_identifier);
     if (image->base != 0) {
-#ifdef DARWIN_WORKER
-        arena_release_image(image->base, image->size);
-#else
-        munmap((void *)image->base, image->size);
-#endif
+        darwin_image_unmap(image);
     }
     if (image->file != nullptr) {
         darwin_fd_unmap(image->file, image->file_size);

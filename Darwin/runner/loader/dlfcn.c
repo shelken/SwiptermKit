@@ -297,18 +297,18 @@ static bool lookup_handle(void *handle, darwin_image *caller, const char *symbol
         return caller != nullptr && darwin_tree_lookup(caller, symbol, handle == RTLD_SELF, address);
     }
     if (handle == RTLD_MAIN_ONLY) {
-        return darwin_image_lookup(darwin_main_image, symbol, address);
+        return darwin_image_lookup(darwin_main_image, symbol, address, nullptr);
     }
     darwin_host_library *host = darwin_host_library_for_handle(handle);
     if (host != nullptr) {
-        return darwin_host_library_lookup(host, symbol, false, address);
+        return darwin_host_library_lookup(host, symbol, false, address, nullptr);
     }
     darwin_image *image = darwin_image_for_handle(handle);
     if (image == nullptr) {
         return false;
     }
     return image == handle ? darwin_tree_lookup(image, symbol, true, address)
-                           : darwin_image_lookup(image, symbol, address);
+                           : darwin_image_lookup(image, symbol, address, nullptr);
 }
 
 static void *shim_dlsym(void *handle, const char *name) {

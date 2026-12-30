@@ -371,6 +371,7 @@ bool darwin_image_parse(darwin_image *image, char **error_message) {
         }
         case LC_DYLD_INFO:
         case LC_DYLD_INFO_ONLY: {
+            image->has_opcode_fixups = true;
             image->dyld_info = (const void *)command;
             if (image->dyld_info->export_size != 0) {
                 image->exports = image->slice + image->dyld_info->export_off;

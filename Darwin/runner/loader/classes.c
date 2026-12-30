@@ -57,7 +57,7 @@ static Class loaded_class(const char *library, const char *name) {
     char symbol[strlen(name) + sizeof(class_prefix)];
     snprintf(symbol, sizeof(symbol), "%s%s", class_prefix, name);
     uintptr_t address;
-    if (!darwin_image_lookup(image, symbol, &address)) {
+    if (!darwin_image_lookup(image, symbol, &address, nullptr)) {
         return Nil;
     }
     // iOS 17 requires an already realized superclass in objc_allocateClassPair.

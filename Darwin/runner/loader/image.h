@@ -76,6 +76,7 @@ struct darwin_image {
     uint32_t minimum_version;
     uint32_t sdk_version;
     bool macos;
+    bool has_opcode_fixups;
     // Whether it belongs to the system volume.
     bool system;
     darwin_class_fixup *class_fixups;

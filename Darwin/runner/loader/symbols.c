@@ -22,6 +22,7 @@
 #include <mach-o/ldsyms.h>
 #include <mach-o/nlist.h>
 #include <os/lock.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,7 +71,7 @@ static bool image_export(darwin_image *image, const char *name, uintptr_t *addre
         uint64_t ordinal = darwin_read_uleb(&info, end);
         const char *imported = *info != '\0' ? (const char *)info : name;
         return ordinal != 0 && ordinal <= image->dep_count &&
-               darwin_dep_lookup(&image->deps[ordinal - 1], imported, address);
+               darwin_dep_lookup(&image->deps[ordinal - 1], imported, address, weak);
     }
     if (weak != nullptr) {
         *weak = (flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION) != 0;
@@ -87,25 +88,25 @@ static bool image_export(darwin_image *image, const char *name, uintptr_t *addre
     return true;
 }
 
-bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address) {
-    if (image_export(image, name, address, nullptr)) {
+bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address, bool *weak) {
+    if (image_export(image, name, address, weak)) {
         return true;
     }
     for (uint32_t index = 0; index < image->dep_count; ++index) {
-        if (image->deps[index].reexport && darwin_dep_lookup(&image->deps[index], name, address)) {
+        if (image->deps[index].reexport && darwin_dep_lookup(&image->deps[index], name, address, weak)) {
             return true;
         }
     }
     return false;
 }
 
-bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address) {
+bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address, bool *weak) {
     switch (dep->kind) {
     case DARWIN_DEP_IMAGE:
-        return darwin_image_lookup(dep->image, name, address);
+        return darwin_image_lookup(dep->image, name, address, weak);
     case DARWIN_DEP_HOST:
     case DARWIN_DEP_PRIVATE_HOST:
-        return darwin_host_library_lookup(dep->host, name, false, address);
+        return darwin_host_library_lookup(dep->host, name, false, address, weak);
     case DARWIN_DEP_MISSING:
         return false;
     }
@@ -167,8 +168,9 @@ static bool tree_search(darwin_image *image, const char *name, bool self, darwin
         if (dep->upward && !dep->reexport) {
             continue;
         }
-        if (dep->kind == DARWIN_DEP_IMAGE ? tree_search(dep->image, name, true, searched, address)
-                                          : dep->kind == DARWIN_DEP_HOST && darwin_dep_lookup(dep, name, address)) {
+        if (dep->kind == DARWIN_DEP_IMAGE
+                ? tree_search(dep->image, name, true, searched, address)
+                : dep->kind == DARWIN_DEP_HOST && darwin_dep_lookup(dep, name, address, nullptr)) {
             return true;
         }
     }
@@ -208,8 +210,7 @@ static void shims_load(void) {
     pthread_once(&once, shims_load_once);
 }
 
-bool darwin_shim_lookup(const char *name, uintptr_t *address) {
-    shims_load();
+static bool shim_find(const char *name, uintptr_t *address) {
 #ifdef DARWIN_WORKER
     if (worker_symbol(name, address)) {
         return true;
@@ -221,6 +222,24 @@ bool darwin_shim_lookup(const char *name, uintptr_t *address) {
         *address = (uintptr_t)found->address;
     }
     return found != nullptr;
+}
+
+bool darwin_shim_lookup(const char *name, uintptr_t *address) {
+    shims_load();
+    if (shim_find(name, address)) {
+        return true;
+    }
+    static const char prefix[] = "__", suffix[] = "_nocancel";
+    size_t length = strlen(name), affixes = sizeof(prefix) + sizeof(suffix) - 2;
+    // __sigsuspend_nocancel takes the mask itself instead of a pointer to it.
+    if (length <= affixes || strncmp(name, prefix, sizeof(prefix) - 1) != 0 ||
+        strcmp(name + length - (sizeof(suffix) - 1), suffix) != 0 || strcmp(name, "__sigsuspend_nocancel") == 0) {
+        return false;
+    }
+    char plain[64];
+    return snprintf(plain, sizeof(plain), "%.*s", (int)(length - affixes), name + sizeof(prefix) - 1) <
+               (int)sizeof(plain) &&
+           shim_find(plain, address);
 }
 
 typedef enum {
@@ -321,6 +340,7 @@ static bool shim_has_host_state(const char *base) {
            strcmp(unprefixed, "bootstrap_look_up2") == 0 || strcmp(unprefixed, "bootstrap_look_up3") == 0 ||
            strcmp(unprefixed, "bootstrap_look_up_per_user") == 0 ||
            strcmp(unprefixed, "container_xpc_connection_is_shared") == 0 ||
+           strcmp(unprefixed, "launch_bootout_user_service_4coresim") == 0 ||
            strcmp(unprefixed, "launch_version_for_user_service_4coresim") == 0 ||
            strcmp(unprefixed, "swipterm_crash_reporting") == 0 ||
            strcmp(unprefixed, "swipterm_distributed_listen") == 0 ||
@@ -423,10 +443,60 @@ static lookup_result library_lookup(darwin_host_library *library, const char *na
     return LOOKUP_HOST;
 }
 
-bool darwin_host_library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address) {
+static bool host_weak_definition(uintptr_t address, const char *name) {
+    Dl_info owner;
+    if (!dladdr((const void *)address, &owner)) {
+        return false;
+    }
+    const struct mach_header_64 *header = owner.dli_fbase;
+    if ((header->flags & MH_WEAK_DEFINES) == 0) {
+        return false;
+    }
+    const struct segment_command_64 *linkedit = nullptr;
+    uint32_t offset = 0, size = 0;
+    for (darwin_commands commands = darwin_image_commands(header); darwin_next_command(&commands);) {
+        const struct load_command *command = commands.command;
+        if (command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const void *)command;
+            if (strncmp(segment->segname, SEG_LINKEDIT, sizeof(segment->segname)) == 0) {
+                linkedit = segment;
+            }
+        } else if (command->cmd == LC_DYLD_EXPORTS_TRIE) {
+            const struct linkedit_data_command *trie = (const void *)command;
+            offset = trie->dataoff;
+            size = trie->datasize;
+        } else if (command->cmd == LC_DYLD_INFO || command->cmd == LC_DYLD_INFO_ONLY) {
+            const struct dyld_info_command *info = (const void *)command;
+            if (info->export_size != 0) {
+                offset = info->export_off;
+                size = info->export_size;
+            }
+        }
+    }
+    if (linkedit == nullptr || size == 0) {
+        return false;
+    }
+    unsigned long length;
+    const uint8_t *exports = getsegmentdata(header, SEG_LINKEDIT, &length) + (offset - linkedit->fileoff);
+    const uint8_t *end = exports + size;
+    const uint8_t *info = trie_find(exports, end, name);
+    if (info == nullptr && owner.dli_saddr == (const void *)address && owner.dli_sname != nullptr) {
+        char symbol[strlen(owner.dli_sname) + 2];
+        symbol[0] = '_';
+        strcpy(symbol + 1, owner.dli_sname);
+        info = trie_find(exports, end, symbol);
+    }
+    return info != nullptr && (darwin_read_uleb(&info, end) & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION) != 0;
+}
+
+bool darwin_host_library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address,
+                                bool *weak) {
     lookup_result result = library_lookup(library, name, flat, address);
     if (result == LOOKUP_MISS) {
         return false;
+    }
+    if (weak != nullptr) {
+        *weak = result == LOOKUP_HOST && host_weak_definition(*address, name);
     }
 #ifdef DARWIN_WORKER
     if (result == LOOKUP_HOST) {
@@ -438,36 +508,51 @@ bool darwin_host_library_lookup(darwin_host_library *library, const char *name, 
     return true;
 }
 
+static bool dylib_in_dyld_cache(const darwin_image *image) {
+    return (image->header->flags & MH_DYLIB_IN_CACHE) != 0 || (image->system && image->header->filetype == MH_DYLIB);
+}
+
 static bool load_order_search(darwin_image *caller, const char *name, bool coalesced, uintptr_t *address) {
+    // dyld ignores strong cache definitions when coalescing opcode fixups from outside the cache (rdar://75956202).
+    bool weak_opcode_client = coalesced && caller->has_opcode_fixups && !dylib_in_dyld_cache(caller);
     // dyld searches each image shallowly in load order, including explicit aliases.
     size_t count = caller != nullptr ? darwin_images.count : darwin_images_published;
     darwin_host_library *host = TAILQ_FIRST(&darwin_mapped_hosts);
     bool found = false;
     for (size_t i = 0; i < count || host != nullptr;) {
+        uintptr_t definition;
+        bool weak = true;
+        bool cached;
         if (host != nullptr && (i == count || host->load_order < darwin_images.items[i]->load_order)) {
-            if (!found && !host->local && darwin_host_library_lookup(host, name, true, address)) {
-                found = true;
-            }
+            darwin_host_library *library = host;
             host = TAILQ_NEXT(host, mapping);
+            if (found || library->local ||
+                !darwin_host_library_lookup(library, name, true, &definition, weak_opcode_client ? &weak : nullptr)) {
+                continue;
+            }
+            cached = true;
         } else {
             darwin_image *image = darwin_images.items[i++];
-            uintptr_t definition;
-            bool weak = true;
             if (coalesced ? image->local || (image->header->flags & MH_WEAK_DEFINES) == 0
                           : image->local && image != caller) {
                 continue;
             }
-            if (image_export(image, name, &definition, &weak) && (!found || !weak)) {
-                *address = definition;
-                found = true;
-                if (!weak) {
-                    return true;
-                }
+            if (!image_export(image, name, &definition, coalesced ? &weak : nullptr)) {
+                continue;
             }
+            cached = dylib_in_dyld_cache(image);
         }
-        if (found && !coalesced) {
+        if (weak_opcode_client && !weak && cached) {
+            continue;
+        }
+        if (found && weak) {
+            continue;
+        }
+        *address = definition;
+        if (!coalesced || !weak) {
             return true;
         }
+        found = true;
     }
     return found;
 }

@@ -101,13 +101,13 @@ static void resolve_bind(darwin_image *image, int64_t ordinal, const char *name,
     if (ordinal > 0 && (uint64_t)ordinal <= image->dep_count) {
         darwin_dep *dep = &image->deps[ordinal - 1];
         library = dep->name;
-        found = darwin_dep_lookup(dep, name, &address);
+        found = darwin_dep_lookup(dep, name, &address, nullptr);
         // As with dyld, every symbol of a weakly linked library that is missing binds to 0.
         weak_import = weak_import || (dep->weak && dep->kind == DARWIN_DEP_MISSING);
     } else if (ordinal == BIND_SPECIAL_DYLIB_SELF) {
-        found = darwin_image_lookup(image, name, &address);
+        found = darwin_image_lookup(image, name, &address, nullptr);
     } else if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE) {
-        found = darwin_image_lookup(darwin_main_image, name, &address);
+        found = darwin_image_lookup(darwin_main_image, name, &address, nullptr);
     } else if (ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
         found = darwin_weak_lookup(image, name, &address);
     } else {

@@ -106,7 +106,7 @@ ifeq ($(SDK),iphoneos)
 	@codesign --force --sign - --timestamp=none --entitlements runner.entitlements $@
 endif
 
-$(BUILD)/darwin_worker: extension/tests/worker.c $(BOOTSTRAP_LIB) include/darwin_worker.h \
+$(BUILD)/darwin_worker: ../Tools/darwin_run/darwin_worker.c $(BOOTSTRAP_LIB) include/darwin_worker.h \
 	$(if $(filter iphoneos,$(SDK)),runner.entitlements)
 	@$(CC) -std=gnu2x -Wall -Wextra -Werror -O2 -Iinclude $< $(BOOTSTRAP_LIB) -lobjc -o $@
 ifeq ($(SDK),iphoneos)

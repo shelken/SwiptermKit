@@ -3,6 +3,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/kqueue.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/process/limits.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
@@ -484,6 +485,9 @@ int shim_getrlimit(int resource, struct rlimit *limit) {
         *limit = (struct rlimit){main_stack_size, main_stack_size};
         return 0;
     }
+    if (resource == RLIMIT_NPROC) {
+        return darwin_process_limit_get(limit);
+    }
     if (resource != RLIMIT_NOFILE) {
         return getrlimit(resource, limit);
     }
@@ -500,21 +504,8 @@ int shim_getdtablesize(void) {
 DARWIN_SHIM(getdtablesize)
 
 int shim_setrlimit(int resource, const struct rlimit *limit) {
-    if (resource == RLIMIT_NPROC && darwin_cred_current()->uid == 0) {
-        // XNU lowers what the superuser asks for to the maximum of the system instead of failing.
-        struct rlimit host;
-        if (getrlimit(RLIMIT_NPROC, &host)) {
-            return -1;
-        }
-        host.rlim_cur = MIN(limit->rlim_cur, host.rlim_max);
-        host.rlim_max = MIN(limit->rlim_max, host.rlim_max);
-        int status = setrlimit(RLIMIT_NPROC, &host);
-#ifdef DARWIN_WORKER
-        if (status == 0) {
-            program_limit_changed(RLIMIT_NPROC, &host);
-        }
-#endif
-        return status;
+    if (resource == RLIMIT_NPROC) {
+        return darwin_process_limit_set(limit);
     }
 #ifdef DARWIN_WORKER
     struct rlimit current;

@@ -9,6 +9,7 @@
 #include "runner/loader/image.h"
 #include "runner/loader/symbols.h"
 #include "runner/process/credentials.h"
+#include "runner/process/limits.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/system/ports.h"
@@ -321,6 +322,8 @@ static int copy_process(fork_context *context, pid_t *process) {
         slot->quarantine = darwin_self->quarantine;
         slot->priority = darwin_self->priority;
         slot->service = (bool)darwin_self->service;
+        slot->process_limits[0] = (uint32_t)darwin_self->process_limits[0];
+        slot->process_limits[1] = (uint32_t)darwin_self->process_limits[1];
         slot->dyld_info = darwin_self->dyld_info;
         payload_state(&launch.state, slot, context->mask);
         error = darwin_vfd_export_transfer(true, &launch.state.transfer);

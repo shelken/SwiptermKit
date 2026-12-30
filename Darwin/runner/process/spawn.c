@@ -3,6 +3,7 @@
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/process/executable.h"
+#include "runner/process/limits.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "runner/system/environment.h"
@@ -25,6 +26,10 @@
 
 static int run_program(const darwin_launch *request, bool replace, bool spawn, pid_t *pid,
                        const darwin_spawn_files *files, const posix_spawnattr_t *attributes) {
+    int limited = replace ? 0 : darwin_process_limit_check();
+    if (limited) {
+        return limited;
+    }
     darwin_slot *slot = replace ? darwin_self : darwin_slot_claim(&darwin_runtime, &request->cred);
     if (!slot) {
         return errno;
@@ -82,6 +87,8 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
                 slot->quarantine = darwin_self->quarantine;
                 slot->priority = darwin_self->priority;
                 slot->service = (bool)darwin_self->service;
+                slot->process_limits[0] = (uint32_t)darwin_self->process_limits[0];
+                slot->process_limits[1] = (uint32_t)darwin_self->process_limits[1];
             }
 #ifdef DARWIN_WORKER
             pthread_mutex_unlock(&darwin_locks.fd);

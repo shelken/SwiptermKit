@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 15
+#define DARWIN_REGISTRY_VERSION 16
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
@@ -39,12 +39,18 @@ typedef struct {
     _Atomic int32_t priority;
     // Whether launchd started it, or a process that it descends from.
     _Atomic bool service;
+    // Those of launchd that the process has begun and not ended.
+    _Atomic uint32_t transactions;
+    // The soft and the hard limit of RLIMIT_NPROC, or DARWIN_NO_LIMIT.
+    _Atomic uint32_t process_limits[2];
     _Atomic uint32_t credentials[sizeof(darwin_cred) / sizeof(uint32_t)];
     // The part of what a process of the runner used that is in `usage` of the registry.
     _Atomic uint64_t counted_ticks;
     _Atomic uint64_t counted_energy;
     char name[DARWIN_PROCESS_NAME_SIZE];
 } darwin_slot;
+
+enum : uint32_t { DARWIN_NO_LIMIT = UINT32_MAX };
 
 enum : uint8_t {
     DARWIN_PORT_TCP = 1 << 0,

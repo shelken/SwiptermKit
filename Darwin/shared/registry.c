@@ -207,6 +207,8 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         slot->counted_ticks = 0;
         slot->counted_energy = 0;
         slot->service = false;
+        slot->transactions = 0;
+        slot->process_limits[0] = slot->process_limits[1] = DARWIN_NO_LIMIT;
         darwin_program_slot *program = &container->registry->programs[i];
         uint32_t seq = (atomic_load_explicit(&program->sequence, memory_order_relaxed) + 1) | 1;
         atomic_store_explicit(&program->sequence, seq, memory_order_relaxed);

@@ -4,6 +4,7 @@
 #include "runner/filesystem/mounts.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/image.h"
+#include "runner/process/limits.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
@@ -92,6 +93,8 @@ static void fork_child(void) {
     slot->responsible = darwin_responsible_pid(darwin_self);
     slot->quarantine = darwin_self->quarantine;
     slot->service = (bool)darwin_self->service;
+    slot->process_limits[0] = (uint32_t)darwin_self->process_limits[0];
+    slot->process_limits[1] = (uint32_t)darwin_self->process_limits[1];
     slot->dyld_info = darwin_self->dyld_info;
     darwin_self = slot;
     if (darwin_slot_publish(slot, getpid())) {
@@ -111,15 +114,20 @@ int darwin_fork_init(void) {
     return pthread_atfork(fork_prepare, fork_parent, fork_child);
 }
 
-DARWIN_SHIM_AS(__fork, fork)
-DARWIN_SHIM_AS(vfork, fork)
+static pid_t shim_fork(void) {
+    int error = darwin_process_limit_check();
+    return error ? shim_fail(error) : fork();
+}
+DARWIN_SHIM(fork)
+DARWIN_SHIM_AS(__fork, shim_fork)
+DARWIN_SHIM_AS(vfork, shim_fork)
 
 static int shim_daemon(int keep_directory, int keep_descriptors) {
     struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
     if (sigaction(SIGHUP, &ignore, &previous)) {
         return -1;
     }
-    pid_t pid = fork();
+    pid_t pid = shim_fork();
     if (pid > 0) {
         _exit(0);
     }

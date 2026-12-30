@@ -327,6 +327,14 @@ struct pty {
     bool literal;
     bool discarding;
     bool write_blocked;
+    bool exclusive;
+    // The modes of TIOCPKT and TIOCUCNTL, and what the master reads ahead of the output in them.
+    bool packet;
+    bool user_control;
+    uint8_t notices;
+    uint8_t user_command;
+    // Whether ^S and ^Q control the output, according to the notices.
+    bool flow_characters;
     size_t column;
     size_t line_column;
     uint32_t revoked_gen;
@@ -471,6 +479,7 @@ void ptys_destroy(darwin_broker *broker);
 pty *pty_find(darwin_broker *broker, uint32_t id);
 void pty_attach(darwin_broker *broker, pty *pty, process *process);
 void pty_revoke(darwin_broker *broker, pty *pty);
+void pty_set_stopped(pty *pty, bool stopped);
 void pty_flush(pty *pty, bool input, bool output);
 
 void line_input(darwin_broker *broker, pty *pty, const uint8_t *bytes, size_t size);

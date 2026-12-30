@@ -1,5 +1,6 @@
 #include "broker/state.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ttydefaults.h>
@@ -184,13 +185,22 @@ static bool edit(darwin_broker *broker, pty *pty, uint8_t character) {
     if ((flags & IEXTEN) && matches(pty, VWERASE, character)) {
         size_t tail = queue->tail;
         bool word = false;
+        bool alternative = flags & ALTWERASE;
+        size_t erased = 0;
+        bool letters = false;
         while (tail > queue->committed) {
             uint8_t last = queue->items[tail - 1] & INPUT_CHARACTER;
             bool blank = last == ' ' || last == '\t';
-            if (blank && word) {
+            bool letter = isalnum(last) || last == '_';
+            // The last character of the word goes whatever it is.
+            if (word && (blank || (alternative && erased > 1 && letter != letters))) {
                 break;
             }
-            word |= !blank;
+            if (!blank) {
+                word = true;
+                letters = letter;
+                ++erased;
+            }
             --tail;
         }
         erase(pty, tail, character);
@@ -238,15 +248,19 @@ static void input(darwin_broker *broker, pty *pty, uint8_t character) {
     tcflag_t input_flags = pty->termios.c_iflag;
     input_queue *queue = &pty->input;
     bool canonical = flags & ICANON;
+    // Then the other side of the master takes care of the special characters.
+    bool external = flags & EXTPROC;
+    tcflag_t controls = external ? 0 : flags;
+    tcflag_t mapping = external ? 0 : input_flags;
     uint16_t item = 0;
     if (input_flags & ISTRIP) {
         character &= 0x7f;
     }
-    if (pty->literal) {
+    if (pty->literal && !external) {
         pty->literal = false;
         item = INPUT_QUOTED;
     } else {
-        if (flags & IEXTEN) {
+        if (controls & IEXTEN) {
             if (matches(pty, VLNEXT, character)) {
                 if (flags & ECHO) {
                     if (flags & ECHOE) {
@@ -266,32 +280,33 @@ static void input(darwin_broker *broker, pty *pty, uint8_t character) {
                 return;
             }
         }
-        if ((flags & ISIG) && interrupt(broker, pty, character)) {
+        if ((controls & ISIG) && interrupt(broker, pty, character)) {
             goto restart;
         }
-        if (input_flags & IXON) {
+        if (mapping & IXON) {
             bool start = matches(pty, VSTART, character);
             if (matches(pty, VSTOP, character) && !(start && pty->stopped)) {
-                pty->stopped = true;
+                pty_set_stopped(pty, true);
                 return;
             }
             if (start) {
-                pty->stopped = pty->discarding = false;
+                pty_set_stopped(pty, false);
+                pty->discarding = false;
                 return;
             }
         }
         if (character == '\r') {
-            if (input_flags & IGNCR) {
+            if (mapping & IGNCR) {
                 return;
             }
-            if (input_flags & ICRNL) {
+            if (mapping & ICRNL) {
                 character = '\n';
             }
-        } else if (character == '\n' && (input_flags & INLCR)) {
+        } else if (character == '\n' && (mapping & INLCR)) {
             character = '\r';
         }
         if (canonical) {
-            if (edit(broker, pty, character)) {
+            if (!external && edit(broker, pty, character)) {
                 goto restart;
             }
             if (matches(pty, VEOF, character)) {
@@ -310,6 +325,10 @@ static void input(darwin_broker *broker, pty *pty, uint8_t character) {
     if (queue->tail == queue->committed) {
         pty->line_column = pty->column;
     }
+    if (character == 0xff && (input_flags & (PARMRK | ISTRIP)) == PARMRK &&
+        (input_flags & (IGNBRK | IGNPAR)) != (IGNBRK | IGNPAR)) {
+        push_input(queue, INPUT_QUOTED | character);
+    }
     push_input(queue, item | character);
     echo(pty, character);
     if ((item & INPUT_EOF) && (flags & ECHO)) {
@@ -320,7 +339,7 @@ static void input(darwin_broker *broker, pty *pty, uint8_t character) {
     }
 restart:
     if (pty->stopped && ((input_flags & IXANY) || pty->termios.c_cc[VSTART] == pty->termios.c_cc[VSTOP])) {
-        pty->stopped = false;
+        pty_set_stopped(pty, false);
     }
     if (!pty->stopped) {
         pty->discarding = false;

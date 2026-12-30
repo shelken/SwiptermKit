@@ -540,9 +540,9 @@ int darwin_client_pty_open_master(mach_port_t broker, const struct termios *term
     return call_handle(broker, BROKER_PTY_OPEN_MASTER, &options, sizeof(options), fd_out, handle);
 }
 
-int darwin_client_pty_open_slave(mach_port_t broker, uint32_t pty, bool no_controlling, int *fd_out,
+int darwin_client_pty_open_slave(mach_port_t broker, uint32_t pty, bool no_controlling, bool privileged, int *fd_out,
                                  darwin_pty_handle *handle) {
-    broker_pty_open_slave options = {.pty = pty, .no_controlling = no_controlling};
+    broker_pty_open_slave options = {.pty = pty, .no_controlling = no_controlling, .privileged = privileged};
     return call_handle(broker, BROKER_PTY_OPEN_SLAVE, &options, sizeof(options), fd_out, handle);
 }
 

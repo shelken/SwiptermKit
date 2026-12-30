@@ -1,5 +1,6 @@
 #include "worker/terminal.h"
 
+#include "broker/message.h"
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/kqueue.h"
@@ -357,7 +358,8 @@ static bool parse_slave(const char *path, uint32_t *pty) {
 static int open_slave(uint32_t pty, int flags) {
     int fd;
     darwin_pty_handle handle;
-    int error = darwin_client_pty_open_slave(worker_process.broker, pty, (flags & O_NOCTTY) != 0, &fd, &handle);
+    int error = darwin_client_pty_open_slave(worker_process.broker, pty, (flags & O_NOCTTY) != 0,
+                                             darwin_cred_current()->uid == 0, &fd, &handle);
     return error ? shim_fail(error) : adopt(fd, &handle, flags);
 }
 
@@ -629,6 +631,28 @@ ssize_t guest_read(int fd, void *buffer, size_t size) {
 }
 WORKER_SHIM_AS(read, guest_read)
 
+// The bytes of a read in packet mode belong together, so one read fills all of the vectors.
+static ssize_t read_vectors(const darwin_pty_handle *handle, int fd, const struct iovec *vectors, int count) {
+    size_t size = 0;
+    for (int index = 0; index < count; ++index) {
+        size += MIN(vectors[index].iov_len, (size_t)SSIZE_MAX - size);
+    }
+    size = MIN(size, (size_t)BROKER_READ_MAX);
+    uint8_t *bytes = malloc(size);
+    if (!bytes) {
+        return shim_fail(ENOMEM);
+    }
+    ssize_t result = read_terminal(handle, fd, bytes, size);
+    size_t offset = 0;
+    for (int index = 0; result > 0 && offset < (size_t)result; ++index) {
+        size_t length = MIN(vectors[index].iov_len, (size_t)result - offset);
+        memcpy(vectors[index].iov_base, bytes + offset, length);
+        offset += length;
+    }
+    free(bytes);
+    return result;
+}
+
 static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
     if (darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_readv(fd, vectors, count);
@@ -637,13 +661,7 @@ static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
     if (count <= 0 || !enter(fd, &handle)) {
         return readv(fd, vectors, count);
     }
-    ssize_t result = 0;
-    for (int index = 0; index < count; ++index) {
-        if (vectors[index].iov_len) {
-            result = read_terminal(&handle, fd, vectors[index].iov_base, vectors[index].iov_len);
-            break;
-        }
-    }
+    ssize_t result = read_vectors(&handle, fd, vectors, count);
     terminal_leave();
     return result;
 }
@@ -816,15 +834,62 @@ static int terminal_control(const darwin_pty_handle *handle, unsigned long reque
         [[fallthrough]];
     case TIOCPTYUNLK:
         return handle->endpoint.master ? 0 : shim_fail(ENOTTY);
-    case TIOCSETD:
+    case TIOCSTI:
+        if (darwin_cred_current()->uid && (handle->endpoint.master || worker_process.pty != handle->endpoint.pty)) {
+            return shim_fail(EACCES);
+        }
+        options.action = DARWIN_PTY_TYPE;
+        options.argument = *(const uint8_t *)argument;
+        return control(handle, &options);
+    case TIOCSIG:
+        if (!handle->endpoint.master) {
+            return shim_fail(ENOTTY);
+        }
+        options.action = DARWIN_PTY_SIGNAL;
+        options.argument = (int)(intptr_t)argument;
+        return options.argument > 0 && options.argument < NSIG ? control(handle, &options) : shim_fail(EINVAL);
     case TIOCEXCL:
     case TIOCNXCL:
+        options.action = DARWIN_PTY_SET_EXCLUSIVE;
+        options.argument = request == TIOCEXCL;
+        return control(handle, &options);
+    case TIOCSETD:
+        // A pseudo terminal has no other line discipline here.
+        return *(const int *)argument == TTYDISC ? 0 : shim_fail(ENXIO);
+    case TIOCPKT:
+    case TIOCUCNTL:
+        if (!handle->endpoint.master) {
+            return shim_fail(ENOTTY);
+        }
+        options.action = request == TIOCPKT ? DARWIN_PTY_SET_PACKET : DARWIN_PTY_SET_USER_CONTROL;
+        options.argument = *(const int *)argument != 0;
+        return control(handle, &options);
+    case TIOCEXT:
+        options.action = DARWIN_PTY_SET_EXTERNAL;
+        options.argument = *(const int *)argument != 0;
+        return control(handle, &options);
+    case TIOCGDRAINWAIT:
+        *(int *)argument = (int)page->drain_wait;
+        return 0;
+    case TIOCSDRAINWAIT:
+        if (darwin_cred_current()->uid) {
+            return shim_fail(EPERM);
+        }
+        if (*(const int *)argument < 0) {
+            return shim_fail(EINVAL);
+        }
+        options.action = DARWIN_PTY_SET_DRAIN_WAIT;
+        options.argument = *(const int *)argument;
+        return control(handle, &options);
     case TIOCSBRK:
     case TIOCCBRK:
-    case TIOCSDTR:
-    case TIOCCDTR:
         return 0;
     default:
+        if ((request & ~0xfful) == UIOCCMD(0)) {
+            options.action = DARWIN_PTY_USER_COMMAND;
+            options.argument = request & 0xff;
+            return control(handle, &options);
+        }
         return shim_fail(ENOTTY);
     }
 }

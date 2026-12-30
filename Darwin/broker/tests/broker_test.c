@@ -456,9 +456,9 @@ static int program_openpty(void) {
     pid_t session;
     CHECK(!darwin_client_pty_open_master(guest.broker, nullptr, nullptr, &master_fd, &master));
     CHECK(darwin_client_pty_read(guest.broker, &master, master_fd, text, sizeof(text), true, false, &size) == EAGAIN);
-    CHECK(darwin_client_pty_open_slave(guest.broker, 0, true, &first_fd, &first) == ENXIO);
-    CHECK(!darwin_client_pty_open_slave(guest.broker, master.endpoint.pty, true, &first_fd, &first));
-    CHECK(!darwin_client_pty_open_slave(guest.broker, master.endpoint.pty, true, &second_fd, &second));
+    CHECK(darwin_client_pty_open_slave(guest.broker, 0, true, false, &first_fd, &first) == ENXIO);
+    CHECK(!darwin_client_pty_open_slave(guest.broker, master.endpoint.pty, true, false, &first_fd, &first));
+    CHECK(!darwin_client_pty_open_slave(guest.broker, master.endpoint.pty, true, false, &second_fd, &second));
     CHECK(first.endpoint.endpoint != second.endpoint.endpoint);
     int copy = dup(first_fd);
     CHECK(!darwin_client_pty_identify(guest.broker, copy, &found) &&
@@ -476,7 +476,7 @@ static int program_openpty(void) {
     close(first_fd);
     CHECK(kernel_readable(master_fd, 1000));
     CHECK(read_master(&master, master_fd, text, sizeof(text)) == 0);
-    CHECK(!darwin_client_pty_open_slave(guest.broker, master.endpoint.pty, true, &first_fd, &first));
+    CHECK(!darwin_client_pty_open_slave(guest.broker, master.endpoint.pty, true, false, &first_fd, &first));
     CHECK(!darwin_client_pty_readable(guest.broker, &master, master_fd));
 
     pid_t child;

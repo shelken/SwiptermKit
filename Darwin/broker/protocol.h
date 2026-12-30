@@ -132,6 +132,7 @@ typedef struct {
 typedef struct {
     uint32_t pty;
     bool no_controlling;
+    bool privileged;
 } broker_pty_open_slave;
 
 typedef struct {

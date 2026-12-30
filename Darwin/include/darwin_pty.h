@@ -29,6 +29,8 @@ typedef struct {
     _Atomic uint32_t master_epoch;
     // The permissions of the slave device.
     _Atomic uint32_t mode;
+    // How many seconds draining takes at most, or 0.
+    _Atomic uint32_t drain_wait;
 } darwin_pty_page;
 
 // Host side of a terminal whose master is not a descriptor.
@@ -72,6 +74,19 @@ typedef enum : uint32_t {
     DARWIN_PTY_DRAIN,
     DARWIN_PTY_FLUSH,
     DARWIN_PTY_FLOW,
+    // Of TIOCSTI: the argument is a character that the slave gets as if it was typed.
+    DARWIN_PTY_TYPE,
+    // Of TIOCSIG: the argument is a signal for the foreground process group.
+    DARWIN_PTY_SIGNAL,
+    // Of TIOCEXCL and TIOCNXCL: the argument tells which.
+    DARWIN_PTY_SET_EXCLUSIVE,
+    // Of TIOCPKT, TIOCUCNTL, TIOCEXT and TIOCSDRAINWAIT: the argument is the value.
+    DARWIN_PTY_SET_PACKET,
+    DARWIN_PTY_SET_USER_CONTROL,
+    DARWIN_PTY_SET_EXTERNAL,
+    DARWIN_PTY_SET_DRAIN_WAIT,
+    // Of UIOCCMD: the argument is the command.
+    DARWIN_PTY_USER_COMMAND,
 } darwin_pty_action;
 
 typedef struct {
@@ -89,7 +104,8 @@ void darwin_pty_page_window(const darwin_pty_page *page, struct winsize *size);
 int darwin_client_pty_open_master(mach_port_t broker, const struct termios *termios, const struct winsize *size,
                                   int *fd_out, darwin_pty_handle *handle);
 // Opens the controlling terminal when `pty` is 0.
-int darwin_client_pty_open_slave(mach_port_t broker, uint32_t pty, bool no_controlling, int *fd_out,
+// Only a privileged process opens a terminal that is in exclusive use.
+int darwin_client_pty_open_slave(mach_port_t broker, uint32_t pty, bool no_controlling, bool privileged, int *fd_out,
                                  darwin_pty_handle *handle);
 // Returns ENOTTY when `fd` is not a terminal.
 int darwin_client_pty_identify(mach_port_t broker, int fd, darwin_pty_handle *handle);

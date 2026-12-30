@@ -3,8 +3,11 @@
 #include "worker/launch.h"
 
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -67,10 +70,58 @@ static void end_assignment(darwin_broker *broker, worker *worker) {
     jit_ended(worker);
 }
 
+static struct timeval time_of(uint64_t ticks) {
+    static mach_timebase_info_data_t base;
+    if (!base.denom) {
+        mach_timebase_info(&base);
+    }
+    uint64_t microseconds = ticks * base.numer / base.denom / NSEC_PER_USEC;
+    return (struct timeval){.tv_sec = (time_t)(microseconds / USEC_PER_SEC),
+                            .tv_usec = (suseconds_t)(microseconds % USEC_PER_SEC)};
+}
+
+static void measure_usage(const worker *worker, const task_power_info_v2_data_t *power, struct rusage *usage) {
+    mach_task_basic_info_data_t memory = {};
+    task_events_info_data_t events = {};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    task_info(worker->task, MACH_TASK_BASIC_INFO, (task_info_t)&memory, &count);
+    count = TASK_EVENTS_INFO_COUNT;
+    task_info(worker->task, TASK_EVENTS_INFO, (task_info_t)&events, &count);
+    *usage = (struct rusage){
+        .ru_utime = time_of(power->cpu_energy.total_user),
+        .ru_stime = time_of(power->cpu_energy.total_system),
+        .ru_maxrss = (long)memory.resident_size_max,
+        .ru_minflt = events.faults - events.pageins,
+        .ru_majflt = events.pageins,
+        .ru_nvcsw = events.csw,
+    };
+}
+
+// Gives the process what its worker used since the last call.
+static void share_usage(worker *worker, const task_power_info_v2_data_t *power) {
+    struct rusage now, *counted = &worker->counted_usage, *usage = &worker->process->usage;
+    measure_usage(worker, power, &now);
+    struct timeval used;
+    timersub(&now.ru_utime, &counted->ru_utime, &used);
+    timeradd(&usage->ru_utime, &used, &usage->ru_utime);
+    timersub(&now.ru_stime, &counted->ru_stime, &used);
+    timeradd(&usage->ru_stime, &used, &usage->ru_stime);
+    usage->ru_maxrss = MAX(usage->ru_maxrss, now.ru_maxrss);
+    // XNU counts these with 32 bits.
+    usage->ru_minflt += (int32_t)(now.ru_minflt - counted->ru_minflt);
+    usage->ru_majflt += (int32_t)(now.ru_majflt - counted->ru_majflt);
+    usage->ru_nvcsw += (int32_t)(now.ru_nvcsw - counted->ru_nvcsw);
+    *counted = now;
+}
+
+static bool measure_power(const worker *worker, task_power_info_v2_data_t *power) {
+    mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
+    return task_info(worker->task, TASK_POWER_INFO_V2, (task_info_t)power, &count) == KERN_SUCCESS;
+}
+
 void worker_count_usage(darwin_broker *broker, worker *worker) {
     task_power_info_v2_data_t info;
-    mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
-    if (!worker->process || task_info(worker->task, TASK_POWER_INFO_V2, (task_info_t)&info, &count) != KERN_SUCCESS) {
+    if (!worker->process || !measure_power(worker, &info)) {
         return;
     }
     uint64_t ticks = info.cpu_energy.total_user + info.cpu_energy.total_system;
@@ -78,6 +129,7 @@ void worker_count_usage(darwin_broker *broker, worker *worker) {
                                  info.task_energy - worker->counted_energy);
     worker->counted_ticks = ticks;
     worker->counted_energy = info.task_energy;
+    share_usage(worker, &info);
 }
 
 void darwin_broker_count_usage(darwin_broker *broker) {
@@ -231,6 +283,11 @@ static void assign(darwin_broker *broker, claim *claim, worker *worker) {
     worker_account(broker, worker, +1);
     worker->claim = claim;
     worker->process = process;
+    // What the worker did for itself is not the usage of the process.
+    task_power_info_v2_data_t power;
+    if (measure_power(worker, &power)) {
+        measure_usage(worker, &power, &worker->counted_usage);
+    }
     claim->worker = worker;
     claim->state = CLAIM_ASSIGNED;
     claim->assigned_parent = process->parent;

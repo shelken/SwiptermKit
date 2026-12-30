@@ -249,6 +249,7 @@ static int move_process(const launch_program *launch, const launch_fd *fds, cons
     size_t size = sizeof(*launch) + launch->state.fd_count * sizeof(*fds);
     launch_program *data = malloc(size);
     *data = *launch;
+    process_usage(&data->used);
     if (launch->state.fd_count) {
         memcpy(data->fds, fds, launch->state.fd_count * sizeof(*fds));
     }

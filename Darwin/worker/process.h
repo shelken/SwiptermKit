@@ -17,6 +17,9 @@ typedef struct {
     _Atomic uint32_t pty;
     mach_port_t broker;
     bool signals_published;
+    // What the worker used before the process started, and what the process used in other workers.
+    struct rusage unrelated;
+    struct rusage previous;
 } worker_process_state;
 
 extern worker_process_state worker_process;
@@ -44,3 +47,4 @@ pid_t guest_setsid(void);
 int guest_setpgid(pid_t process, pid_t group);
 int guest_kill(pid_t process, int signal);
 pid_t guest_waitpid(pid_t process, int *status, int options);
+void process_usage(struct rusage *usage);

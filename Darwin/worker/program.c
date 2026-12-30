@@ -665,6 +665,7 @@ int program_launch(darwin_assignment *assignment, char **error_message) {
     payload_apply_state(&launch->state);
     sigset_t mask = launch->state.mask, ignored = launch->ignored;
     suspended = launch->suspended;
+    worker_process.previous = launch->used;
     pending = launch->pending;
     darwin_client_assignment_dispose(assignment);
     // The process exists, and reports a failure as a program would.

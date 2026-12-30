@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <uuid/uuid.h>
@@ -225,8 +226,11 @@ int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state,
                            const char *name);
 int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle_out);
 
-// Returns EINTR when a signal handler ran before a child was reported. `process_out` is 0 when WNOHANG found none.
-int darwin_client_wait(mach_port_t broker, pid_t process, int options, pid_t *process_out, int *status_out);
+// Takes the options of waitid(2). Returns EINTR when a signal handler ran before a child was reported. `process_out` is
+// 0 when WNOHANG found none. `usage_out` includes the children that the child waited for, and may be NULL.
+int darwin_client_wait(mach_port_t broker, pid_t process, int options, pid_t *process_out, int *status_out,
+                       struct rusage *usage_out);
+int darwin_client_child_usage(mach_port_t broker, struct rusage *usage_out);
 int darwin_client_kill(mach_port_t broker, pid_t process, int signal);
 int darwin_client_set_group(mach_port_t broker, pid_t process, pid_t group);
 int darwin_client_set_session(mach_port_t broker, pid_t *session_out);

@@ -286,18 +286,27 @@ int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle
     return call(broker, BROKER_EXIT, &options, sizeof(options), recycle_out, sizeof(*recycle_out));
 }
 
-int darwin_client_wait(mach_port_t broker, pid_t process, int options, pid_t *process_out, int *status_out) {
+int darwin_client_wait(mach_port_t broker, pid_t process, int options, pid_t *process_out, int *status_out,
+                       struct rusage *usage_out) {
     broker_packet packet;
     broker_process_value value = {.process = process, .value = options};
     broker_message message = {.kind = BROKER_WAIT, .data = &value, .size = sizeof(value)};
     int error = call_message(broker, &message, true, &packet);
     if (!error) {
-        memcpy(&value, packet.message.data, sizeof(value));
-        *process_out = value.process;
-        *status_out = value.value;
+        broker_wait_result result;
+        memcpy(&result, packet.message.data, sizeof(result));
+        *process_out = result.process;
+        *status_out = result.status;
+        if (usage_out) {
+            *usage_out = result.usage;
+        }
     }
     broker_packet_dispose(&packet);
     return error;
+}
+
+int darwin_client_child_usage(mach_port_t broker, struct rusage *usage_out) {
+    return call(broker, BROKER_CHILD_USAGE, nullptr, 0, usage_out, sizeof(*usage_out));
 }
 
 int darwin_client_kill(mach_port_t broker, pid_t process, int signal) {

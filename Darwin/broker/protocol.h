@@ -22,6 +22,7 @@ typedef enum : int32_t {
     BROKER_EXIT,
     BROKER_CANCEL,
     BROKER_WAIT,
+    BROKER_CHILD_USAGE,
     BROKER_KILL,
     BROKER_SET_GROUP,
     BROKER_SET_SESSION,
@@ -78,6 +79,12 @@ typedef struct {
     pid_t process;
     int32_t value;
 } broker_process_value;
+
+typedef struct {
+    pid_t process;
+    int32_t status;
+    struct rusage usage;
+} broker_wait_result;
 
 typedef struct {
     uint64_t sequence;

@@ -128,6 +128,8 @@ struct worker {
     darwin_worker_identity identity;
     uint64_t counted_ticks;
     uint64_t counted_energy;
+    // What the worker used when its process last got its share.
+    struct rusage counted_usage;
     uint64_t idle_since;
     uint64_t *slot_refs;
     size_t slot_ref_count;
@@ -209,6 +211,9 @@ struct process {
     bool holding;
     uint32_t held;
     darwin_event held_events[NSIG];
+    struct rusage usage;
+    // Of the children that it waited for.
+    struct rusage child_usage;
     uint64_t timer_deadline;
     uint64_t timer_interval;
 };

@@ -138,7 +138,7 @@ static int start(const char *program, int64_t argument, const int *fds, size_t c
 static int wait_for(pid_t process, int options) {
     pid_t found;
     int status, error;
-    while ((error = darwin_client_wait(guest.broker, process, options, &found, &status)) == EINTR) {}
+    while ((error = darwin_client_wait(guest.broker, process, options | WEXITED, &found, &status, nullptr)) == EINTR) {}
     CHECK(!error && found == process);
     return status;
 }
@@ -165,10 +165,10 @@ static int program_children(void) {
     pid_t child, found;
     int status;
     catch_signal(SIGCHLD);
-    CHECK(darwin_client_wait(guest.broker, -1, WNOHANG, &found, &status) == ECHILD);
+    CHECK(darwin_client_wait(guest.broker, -1, WNOHANG | WEXITED, &found, &status, nullptr) == ECHILD);
     CHECK(!start("exit", 7, nullptr, 0, &child));
     await_signal(SIGCHLD);
-    CHECK(!darwin_client_wait(guest.broker, -1, WNOHANG, &found, &status));
+    CHECK(!darwin_client_wait(guest.broker, -1, WNOHANG | WEXITED, &found, &status, nullptr));
     CHECK(found == child && WIFEXITED(status) && WEXITSTATUS(status) == 7);
 
     CHECK(!start("crash", 0, nullptr, 0, &child));
@@ -176,11 +176,11 @@ static int program_children(void) {
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 
     CHECK(!start("sleep", 0, nullptr, 0, &child));
-    CHECK(!darwin_client_wait(guest.broker, child, WNOHANG, &found, &status) && found == 0);
+    CHECK(!darwin_client_wait(guest.broker, child, WNOHANG | WEXITED, &found, &status, nullptr) && found == 0);
     CHECK(!darwin_client_kill(guest.broker, child, SIGSTOP));
-    status = wait_for(child, WUNTRACED);
+    status = wait_for(child, WSTOPPED);
     CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
-    CHECK(!darwin_client_wait(guest.broker, child, WNOHANG | WUNTRACED, &found, &status) && found == 0);
+    CHECK(!darwin_client_wait(guest.broker, child, WNOHANG | WEXITED | WSTOPPED, &found, &status, nullptr) && found == 0);
     CHECK(!darwin_client_kill(guest.broker, child, SIGCONT));
     status = wait_for(child, WCONTINUED);
     CHECK(WIFCONTINUED(status));
@@ -197,7 +197,7 @@ static int program_children(void) {
     darwin_signal_state ignoring = {.no_child_wait = true};
     CHECK(!darwin_client_set_signal_state(guest.broker, &ignoring));
     CHECK(!start("exit", 1, nullptr, 0, &child));
-    CHECK(darwin_client_wait(guest.broker, child, 0, &found, &status) == ECHILD);
+    CHECK(darwin_client_wait(guest.broker, child, WEXITED, &found, &status, nullptr) == ECHILD);
     return 0;
 }
 
@@ -227,7 +227,7 @@ static int program_orphans(void) {
     CHECK(read(pipes[0], &orphan, sizeof(orphan)) == sizeof(orphan) && orphan != child);
     CHECK(read(pipes[0], &orphan, sizeof(orphan)) == 0);
     int status;
-    CHECK(darwin_client_wait(guest.broker, -1, 0, &child, &status) == ECHILD);
+    CHECK(darwin_client_wait(guest.broker, -1, WEXITED, &child, &status, nullptr) == ECHILD);
     return 0;
 }
 
@@ -395,7 +395,7 @@ static int program_terminal(void) {
     pid_t child;
     CHECK(!start("background_read", 0, guest.fds, 1, &child));
     CHECK(!darwin_client_set_group(guest.broker, child, child));
-    int status = wait_for(child, WUNTRACED);
+    int status = wait_for(child, WSTOPPED);
     CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTIN);
     say("job?\n");
     while (!kernel_readable(guest.fds[0], 100)) {}
@@ -421,7 +421,7 @@ static int program_terminal(void) {
     control_terminal((darwin_pty_control){.action = DARWIN_PTY_SET_TERMIOS, .argument = TCSANOW, .termios = termios});
     CHECK(!start("background_write", 0, guest.fds, 1, &child));
     CHECK(!darwin_client_set_group(guest.broker, child, child));
-    status = wait_for(child, WUNTRACED);
+    status = wait_for(child, WSTOPPED);
     CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU);
     CHECK(!darwin_client_kill(guest.broker, child, SIGKILL));
     wait_for(child, 0);

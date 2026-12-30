@@ -16,6 +16,7 @@
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,6 +33,7 @@ void process_attach(const darwin_assignment *assignment) {
         .pty = assignment->pty,
         .broker = assignment->broker,
     };
+    getrusage(RUSAGE_SELF, &worker_process.unrelated);
 }
 
 static int describe(pid_t process, darwin_process_info *info) {
@@ -157,15 +159,13 @@ WORKER_SHIM_AS(killpg, shim_worker_killpg)
 
 // MARK: - Children
 
-pid_t guest_waitpid(pid_t process, int *status, int options) {
-    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED)) {
-        return shim_fail(EINVAL);
-    }
+// Takes the options of waitid(2).
+static pid_t wait_child(pid_t process, int *status, int options, struct rusage *usage) {
     for (;;) {
         uint64_t interruptions = signals_interruptions();
         pid_t found;
         int value;
-        int error = darwin_client_wait(worker_process.broker, process, options, &found, &value);
+        int error = darwin_client_wait(worker_process.broker, process, options, &found, &value, usage);
         if (error == EINTR && interruptions == signals_interruptions()) {
             continue;
         }
@@ -182,16 +182,20 @@ pid_t guest_waitpid(pid_t process, int *status, int options) {
         return found;
     }
 }
-WORKER_SHIM_AS(waitpid, guest_waitpid)
 
 static pid_t shim_wait4(pid_t process, int *status, int options, struct rusage *usage) {
-    pid_t found = guest_waitpid(process, status, options);
-    if (usage && found >= 0) {
-        *usage = (struct rusage){};
+    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED)) {
+        return shim_fail(EINVAL);
     }
-    return found;
+    return wait_child(process, status,
+                      WEXITED | (options & (WNOHANG | WCONTINUED)) | (options & WUNTRACED ? WSTOPPED : 0), usage);
 }
 WORKER_SHIM(wait4)
+
+pid_t guest_waitpid(pid_t process, int *status, int options) {
+    return shim_wait4(process, status, options, nullptr);
+}
+WORKER_SHIM_AS(waitpid, guest_waitpid)
 
 static pid_t shim_wait3(int *status, int options, struct rusage *usage) {
     return shim_wait4(-1, status, options, usage);
@@ -204,13 +208,17 @@ static pid_t shim_wait(int *status) {
 WORKER_SHIM(wait)
 
 static int shim_waitid(idtype_t type, id_t id, siginfo_t *info, int options) {
-    if (!(options & (WEXITED | WSTOPPED | WCONTINUED)) || (options & WNOWAIT)) {
+    int events = WEXITED | WSTOPPED | WCONTINUED;
+    if (!(options & events) || (options & ~(events | WNOHANG | WNOWAIT)) || type > P_PGID ||
+        (type != P_ALL && (pid_t)id < 0)) {
         return shim_fail(EINVAL);
+    }
+    if (type != P_ALL && id <= PROCESS_INIT) {
+        return shim_fail(ECHILD);
     }
     pid_t process = type == P_ALL ? -1 : type == P_PID ? (pid_t)id : -(pid_t)id;
     int status = 0;
-    int flags = (options & WNOHANG) | (options & WSTOPPED ? WUNTRACED : 0) | (options & WCONTINUED);
-    pid_t found = guest_waitpid(process, &status, flags);
+    pid_t found = wait_child(process, &status, options, nullptr);
     if (found < 0) {
         return -1;
     }
@@ -233,6 +241,64 @@ static int shim_waitid(idtype_t type, id_t id, siginfo_t *info, int options) {
     return 0;
 }
 WORKER_SHIM(waitid)
+
+// MARK: - Usage
+
+void process_usage(struct rusage *usage) {
+    const struct rusage *unrelated = &worker_process.unrelated, *previous = &worker_process.previous;
+    getrusage(RUSAGE_SELF, usage);
+    timersub(&usage->ru_utime, &unrelated->ru_utime, &usage->ru_utime);
+    timeradd(&usage->ru_utime, &previous->ru_utime, &usage->ru_utime);
+    timersub(&usage->ru_stime, &unrelated->ru_stime, &usage->ru_stime);
+    timeradd(&usage->ru_stime, &previous->ru_stime, &usage->ru_stime);
+    usage->ru_maxrss = MAX(usage->ru_maxrss, previous->ru_maxrss);
+    for (ptrdiff_t index = 0; index <= &usage->ru_last - &usage->ru_first; ++index) {
+        (&usage->ru_first)[index] += (&previous->ru_first)[index] - (&unrelated->ru_first)[index];
+    }
+}
+
+static int shim_getrusage(int who, struct rusage *usage) {
+    if (who == RUSAGE_SELF) {
+        process_usage(usage);
+        return 0;
+    }
+    if (who != RUSAGE_CHILDREN) {
+        return shim_fail(EINVAL);
+    }
+    int error = darwin_client_child_usage(worker_process.broker, usage);
+    return error ? shim_fail(error) : 0;
+}
+WORKER_SHIM(getrusage)
+
+static clock_t clock_ticks(const struct timeval *time) {
+    return (clock_t)((uint64_t)time->tv_sec * CLK_TCK + (uint64_t)time->tv_usec * CLK_TCK / USEC_PER_SEC);
+}
+
+static clock_t shim_times(struct tms *times) {
+    struct rusage usage, children;
+    if (shim_getrusage(RUSAGE_SELF, &usage) != 0 || shim_getrusage(RUSAGE_CHILDREN, &children) != 0) {
+        return (clock_t)-1;
+    }
+    *times = (struct tms){
+        .tms_utime = clock_ticks(&usage.ru_utime),
+        .tms_stime = clock_ticks(&usage.ru_stime),
+        .tms_cutime = clock_ticks(&children.ru_utime),
+        .tms_cstime = clock_ticks(&children.ru_stime),
+    };
+    struct timeval now;
+    gettimeofday(&now, nullptr);
+    return clock_ticks(&now);
+}
+WORKER_SHIM(times)
+
+static clock_t shim_clock(void) {
+    struct rusage usage;
+    process_usage(&usage);
+    struct timeval total;
+    timeradd(&usage.ru_utime, &usage.ru_stime, &total);
+    return (clock_t)(total.tv_sec * CLOCKS_PER_SEC + total.tv_usec);
+}
+WORKER_SHIM(clock)
 
 // MARK: - Timers
 

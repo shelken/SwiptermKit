@@ -45,6 +45,8 @@ typedef struct {
     bool set_session;
     bool suspended;
     pid_t group;
+    // What the process used in the worker that it leaves.
+    struct rusage used;
     alignas(launch_state) launch_fd fds[];
 } launch_program;
 

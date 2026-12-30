@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -420,6 +422,15 @@ void waiters_run(darwin_broker *broker) {
     } while (changed);
 }
 
+static void add_usage(struct rusage *total, const struct rusage *used) {
+    timeradd(&total->ru_utime, &used->ru_utime, &total->ru_utime);
+    timeradd(&total->ru_stime, &used->ru_stime, &total->ru_stime);
+    total->ru_maxrss = MAX(total->ru_maxrss, used->ru_maxrss);
+    total->ru_minflt += used->ru_minflt;
+    total->ru_majflt += used->ru_majflt;
+    total->ru_nvcsw += used->ru_nvcsw;
+}
+
 bool child_waiter_run(darwin_broker *broker, waiter *waiter) {
     pid_t id = waiter->child.process;
     int options = waiter->child.value;
@@ -431,26 +442,30 @@ bool child_waiter_run(darwin_broker *broker, waiter *waiter) {
             continue;
         }
         found = true;
-        broker_process_value value = {.process = item->id, .value = item->status};
-        if (item->state == PROCESS_ZOMBIE) {
+        broker_wait_result value = {.process = item->id, .status = item->status, .usage = item->usage};
+        add_usage(&value.usage, &item->child_usage);
+        if (item->state == PROCESS_ZOMBIE && (options & WEXITED)) {
             broker_reply(&waiter->request, 0, &value, sizeof(value));
-            process_remove(broker, item);
+            if (!(options & WNOWAIT)) {
+                add_usage(&waiter->process->child_usage, &value.usage);
+                process_remove(broker, item);
+            }
             return true;
         }
-        if (item->stop_pending && (options & WUNTRACED)) {
-            item->stop_pending = false;
+        if (item->stop_pending && (options & WSTOPPED)) {
+            item->stop_pending = options & WNOWAIT;
             broker_reply(&waiter->request, 0, &value, sizeof(value));
             return true;
         }
         if (item->continue_pending && (options & WCONTINUED)) {
-            item->continue_pending = false;
-            value.value = W_STOPCODE(SIGCONT);
+            item->continue_pending = options & WNOWAIT;
+            value.status = W_STOPCODE(SIGCONT);
             broker_reply(&waiter->request, 0, &value, sizeof(value));
             return true;
         }
     }
     if (!found || (options & WNOHANG)) {
-        broker_process_value value = {};
+        broker_wait_result value = {};
         broker_reply(&waiter->request, found ? 0 : ECHILD, &value, sizeof(value));
         return true;
     }
@@ -818,6 +833,9 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
     }
     case BROKER_WAIT:
         waiter_add(broker, process, WAITER_CHILD, request)->child = *value;
+        return;
+    case BROKER_CHILD_USAGE:
+        broker_reply(&request, 0, &process->child_usage, sizeof(process->child_usage));
         return;
     case BROKER_KILL:
         broker_reply(&request, send_signal(broker, process, value->process, value->value), nullptr, 0);

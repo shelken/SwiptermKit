@@ -8,3 +8,4 @@ struct passwd *shim_getpwnam(const char *name);
 struct group *shim_getgrnam(const char *name);
 int shim_getgrouplist(const char *name, int base, int *groups, int *count);
 int shim_mbr_uid_to_uuid(uid_t uid, uuid_t uuid);
+int shim_mbr_gid_to_uuid(gid_t gid, uuid_t uuid);

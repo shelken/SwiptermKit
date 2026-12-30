@@ -2,6 +2,7 @@
 // operation depends on it.
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/system/users.h"
 #include "shared/credentials.h"
 #include "shared/descriptors.h"
 #include "shared/fs_client.h"
@@ -11,7 +12,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/acl.h>
 #include <sys/clonefile.h>
+#include <sys/kauth.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
@@ -136,16 +139,22 @@ static size_t write_attribute(attribute_writer *writer, const void *value, size_
 
 #define WRITE(writer, type, ...) write_attribute(writer, &(type){__VA_ARGS__}, sizeof(type))
 
-static void write_string(attribute_writer *writer, size_t reference, const char *string) {
+static void write_blob(attribute_writer *writer, size_t reference, const void *data, size_t length) {
     attrreference_t value = {
         .attr_dataoffset = (int32_t)(writer->size - reference),
-        .attr_length = (uint32_t)strlen(string) + 1,
+        .attr_length = (uint32_t)length,
     };
     if (reference + sizeof(value) <= writer->capacity) {
         memcpy(writer->buffer + reference, &value, sizeof(value));
     }
-    write_attribute(writer, string, value.attr_length);
-    writer->size = (writer->size + 3) & ~(size_t)3;
+    if (length > 0) {
+        write_attribute(writer, data, length);
+        writer->size = (writer->size + 3) & ~(size_t)3;
+    }
+}
+
+static void write_string(attribute_writer *writer, size_t reference, const char *string) {
+    write_blob(writer, reference, string, strlen(string) + 1);
 }
 
 static fsobj_type_t object_type(mode_t mode) {
@@ -168,17 +177,19 @@ static const attrgroup_t common_attributes =
     ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_FSID | ATTR_CMN_OBJTYPE | ATTR_CMN_OBJTAG |
     ATTR_CMN_OBJID | ATTR_CMN_OBJPERMANENTID | ATTR_CMN_PAROBJID | ATTR_CMN_SCRIPT | ATTR_CMN_CRTIME |
     ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME | ATTR_CMN_BKUPTIME | ATTR_CMN_FNDRINFO | ATTR_CMN_OWNERID |
-    ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_GEN_COUNT | ATTR_CMN_USERACCESS | ATTR_CMN_FILEID |
-    ATTR_CMN_PARENTID | ATTR_CMN_FULLPATH | ATTR_CMN_ADDEDTIME | ATTR_CMN_DATA_PROTECT_FLAGS;
+    ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_GEN_COUNT | ATTR_CMN_USERACCESS |
+    ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_FILEID | ATTR_CMN_PARENTID | ATTR_CMN_FULLPATH | ATTR_CMN_ADDEDTIME |
+    ATTR_CMN_DATA_PROTECT_FLAGS;
 // With FSOPT_ATTR_CMN_EXTENDED, which also gives those of a fork this meaning.
 static const attrgroup_t extended_attributes = ATTR_CMN_DOCUMENT_ID;
-static const attrgroup_t more_attributes = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID | ATTR_CMNEXT_NOFIRMLINKPATH |
+static const attrgroup_t more_attributes = ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID | ATTR_CMNEXT_NOFIRMLINKPATH |
                                            ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID | ATTR_CMNEXT_CLONEID |
                                            ATTR_CMNEXT_EXT_FLAGS;
-static const attrgroup_t directory_attributes = ATTR_DIR_LINKCOUNT | ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS;
+static const attrgroup_t directory_attributes = ATTR_DIR_LINKCOUNT | ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS |
+                                                ATTR_DIR_ALLOCSIZE | ATTR_DIR_IOBLOCKSIZE | ATTR_DIR_DATALENGTH;
 static const attrgroup_t file_attributes = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE |
                                            ATTR_FILE_IOBLOCKSIZE | ATTR_FILE_DEVTYPE | ATTR_FILE_DATALENGTH |
-                                           ATTR_FILE_DATAALLOCSIZE;
+                                           ATTR_FILE_DATAALLOCSIZE | ATTR_FILE_RSRCLENGTH | ATTR_FILE_RSRCALLOCSIZE;
 static const attrgroup_t volume_attributes =
     ATTR_VOL_INFO | ATTR_VOL_FSTYPE | ATTR_VOL_SIGNATURE | ATTR_VOL_SIZE | ATTR_VOL_SPACEFREE | ATTR_VOL_SPACEAVAIL |
     ATTR_VOL_MINALLOCATION | ATTR_VOL_ALLOCATIONCLUMP | ATTR_VOL_IOBLOCKSIZE | ATTR_VOL_OBJCOUNT | ATTR_VOL_FILECOUNT |
@@ -194,8 +205,9 @@ static int write_volume_attributes(attribute_writer *writer, const darwin_node *
                                     VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_2TB_FILESIZE | VOL_CAP_FMT_HIDDEN_FILES |
                                     VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_64BIT_OBJECT_IDS;
     static const uint32_t interfaces = VOL_CAP_INT_ATTRLIST | VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK |
-                                       VOL_CAP_INT_USERACCESS | VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_CLONE |
-                                       VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL;
+                                       VOL_CAP_INT_USERACCESS | VOL_CAP_INT_EXTENDED_SECURITY |
+                                       VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_CLONE | VOL_CAP_INT_RENAME_SWAP |
+                                       VOL_CAP_INT_RENAME_EXCL;
     apfs_statfs_info counts = {};
     struct statfs info;
     if (finish(fs_client_statfs(client_of(node), &counts)) != 0 || darwin_node_statfs(node, &info) != 0) {
@@ -294,6 +306,17 @@ static int write_volume_attributes(attribute_writer *writer, const darwin_node *
 static int image_get_attributes(const darwin_node *node, int, struct attrlist *list, void *buffer, size_t size,
                                 uint32_t options) {
     bool extended = (options & FSOPT_ATTR_CMN_EXTENDED) != 0;
+    bool returning = (list->commonattr & ATTR_CMN_RETURNED_ATTRS) != 0;
+    // Without the set of those that are there, the caller could not tell where the others are.
+    if (list->bitmapcount != ATTR_BIT_MAP_COUNT ||
+        (list->volattr != 0 && (list->dirattr | list->fileattr | list->forkattr) != 0) ||
+        (list->forkattr != 0 && !extended) || ((options & FSOPT_PACK_INVAL_ATTRS) != 0 && !returning) ||
+        (!returning && ((list->commonattr & ~(common_attributes | (extended ? extended_attributes : 0))) != 0 ||
+                        (list->volattr & ~(volume_attributes)) != 0 || (list->dirattr & ~directory_attributes) != 0 ||
+                        (list->fileattr & ~file_attributes) != 0 || (list->forkattr & ~more_attributes) != 0))) {
+        errno = EINVAL;
+        return -1;
+    }
     // Those of a volume come with the common ones of its root.
     bool of_volume = list->volattr != 0;
     const char *slash = strrchr(node->mount->volume->guest, '/');
@@ -313,11 +336,30 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
         .fileattr = of_volume || S_ISDIR(info.st_mode) ? 0 : list->fileattr & file_attributes,
         .forkattr = !of_volume && extended ? list->forkattr & more_attributes : 0,
     };
+    uint8_t security_raw[KAUTH_FILESEC_SIZE(KAUTH_ACL_MAX_ENTRIES)];
+    ssize_t security_length = 0;
+    attribute_set_t returned = present;
+    if ((present.commonattr & ATTR_CMN_EXTENDED_SECURITY) != 0) {
+        security_length = darwin_image_get_filesec(node, stat.ino, security_raw, sizeof(security_raw));
+        if (security_length < 0) {
+            return -1;
+        }
+        const struct kauth_filesec *fsec = (const struct kauth_filesec *)security_raw;
+        if (security_length == 0 || fsec->fsec_entrycount == 0 || fsec->fsec_entrycount == KAUTH_FILESEC_NOACL) {
+            security_length = 0;
+            if (returning) {
+                returned.commonattr &= ~(attrgroup_t)ATTR_CMN_EXTENDED_SECURITY;
+                if ((options & FSOPT_PACK_INVAL_ATTRS) == 0) {
+                    present.commonattr = returned.commonattr;
+                }
+            }
+        }
+    }
     attribute_writer writer = {.buffer = buffer, .capacity = size, .size = sizeof(uint32_t)};
-    size_t name = 0, path = 0, real_path = 0;
+    size_t name = 0, security = 0, path = 0, real_path = 0, relative_path = 0;
     fsobj_id_t object = {.fid_objno = (uint32_t)stat.ino, .fid_generation = (uint32_t)(stat.ino >> 32)};
     if ((present.commonattr & ATTR_CMN_RETURNED_ATTRS) != 0) {
-        write_attribute(&writer, &present, sizeof(present));
+        write_attribute(&writer, &returned, sizeof(returned));
     }
     for (attrgroup_t bit = 1; bit != ATTR_CMN_RETURNED_ATTRS; bit <<= 1) {
         switch (present.commonattr & bit) {
@@ -388,6 +430,21 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
         case ATTR_CMN_USERACCESS:
             WRITE(&writer, uint32_t, user_access(&(darwin_attr){info.st_uid, info.st_gid, info.st_mode}));
             break;
+        case ATTR_CMN_EXTENDED_SECURITY:
+            security = WRITE(&writer, attrreference_t, 0);
+            break;
+        case ATTR_CMN_UUID: {
+            uuid_t identifier = {};
+            shim_mbr_uid_to_uuid(info.st_uid, identifier);
+            write_attribute(&writer, identifier, sizeof(identifier));
+            break;
+        }
+        case ATTR_CMN_GRPUUID: {
+            uuid_t identifier = {};
+            shim_mbr_gid_to_uuid(info.st_gid, identifier);
+            write_attribute(&writer, identifier, sizeof(identifier));
+            break;
+        }
         case ATTR_CMN_FILEID:
             write_attribute(&writer, &stat.ino, sizeof(stat.ino));
             break;
@@ -415,16 +472,33 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
         write_attribute(&writer, &stat.nchildren, sizeof(stat.nchildren));
     }
     if ((present.dirattr & ATTR_DIR_MOUNTSTATUS) != 0) {
-        WRITE(&writer, uint32_t, 0);
+        WRITE(&writer, uint32_t,
+              strcmp(guest_display(node->guest), guest_display(node->mount->guest)) == 0 ? DIR_MNTSTATUS_MNTPOINT : 0);
     }
+    if ((present.dirattr & ATTR_DIR_ALLOCSIZE) != 0) {
+        WRITE(&writer, off_t, 0);
+    }
+    if ((present.dirattr & ATTR_DIR_IOBLOCKSIZE) != 0) {
+        WRITE(&writer, uint32_t, APFS_BLOCK_SIZE);
+    }
+    if ((present.dirattr & ATTR_DIR_DATALENGTH) != 0) {
+        write_attribute(&writer, &info.st_size, sizeof(info.st_size));
+    }
+    off_t resource_size = 0;
+    if ((present.fileattr &
+         (ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_RSRCLENGTH | ATTR_FILE_RSRCALLOCSIZE)) != 0) {
+        resource_size =
+            MAX(fs_client_getxattr(client_of(node), stat.ino, XATTR_RESOURCEFORK_NAME, nullptr, 0, 0), (ssize_t)0);
+    }
+    off_t resource_allocated = (resource_size + APFS_BLOCK_SIZE - 1) / APFS_BLOCK_SIZE * APFS_BLOCK_SIZE;
     if ((present.fileattr & ATTR_FILE_LINKCOUNT) != 0) {
         write_attribute(&writer, &stat.nlink, sizeof(stat.nlink));
     }
     if ((present.fileattr & ATTR_FILE_TOTALSIZE) != 0) {
-        write_attribute(&writer, &info.st_size, sizeof(info.st_size));
+        WRITE(&writer, off_t, info.st_size + resource_size);
     }
     if ((present.fileattr & ATTR_FILE_ALLOCSIZE) != 0) {
-        write_attribute(&writer, &stat.alloced_size, sizeof(stat.alloced_size));
+        WRITE(&writer, off_t, (off_t)stat.alloced_size + resource_allocated);
     }
     if ((present.fileattr & ATTR_FILE_IOBLOCKSIZE) != 0) {
         WRITE(&writer, uint32_t, APFS_BLOCK_SIZE);
@@ -438,8 +512,17 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
     if ((present.fileattr & ATTR_FILE_DATAALLOCSIZE) != 0) {
         write_attribute(&writer, &stat.alloced_size, sizeof(stat.alloced_size));
     }
+    if ((present.fileattr & ATTR_FILE_RSRCLENGTH) != 0) {
+        write_attribute(&writer, &resource_size, sizeof(resource_size));
+    }
+    if ((present.fileattr & ATTR_FILE_RSRCALLOCSIZE) != 0) {
+        write_attribute(&writer, &resource_allocated, sizeof(resource_allocated));
+    }
     for (attrgroup_t bit = 1; bit <= ATTR_CMNEXT_EXT_FLAGS; bit <<= 1) {
         switch (present.forkattr & bit) {
+        case ATTR_CMNEXT_RELPATH:
+            relative_path = WRITE(&writer, attrreference_t, 0);
+            break;
         case ATTR_CMNEXT_PRIVATESIZE:
             write_attribute(&writer, &stat.alloced_size, sizeof(stat.alloced_size));
             break;
@@ -464,8 +547,15 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
     if (name != 0) {
         write_string(&writer, name, node->guest[0] == '\0' ? "/" : file_name);
     }
+    if (security != 0) {
+        write_blob(&writer, security, security_raw, (size_t)security_length);
+    }
     if (path != 0) {
         write_string(&writer, path, guest_display(node->guest));
+    }
+    if (relative_path != 0) {
+        const char *relative = node->guest + strlen(node->mount->volume->guest);
+        write_string(&writer, relative_path, relative + (relative[0] == '/'));
     }
     if (real_path != 0) {
         write_string(&writer, real_path, guest_display(node->guest));
@@ -479,9 +569,11 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
 static int image_set_attributes(const darwin_node *node, int, struct attrlist *list, void *buffer, size_t size,
                                 uint32_t) {
     apfs_stat stat = {};
-    struct timespec created = {}, modified = {}, changed = {}, accessed = {}, backup;
+    text_encoding_t script = 0;
+    struct timespec created = {}, modified = {}, changed = {}, accessed = {}, backup, added;
     uint8_t finder[32];
-    uint32_t mode = 0;
+    uint32_t mode = 0, protection = 0;
+    guid_t owner_uuid, group_uuid;
 
     const struct {
         attrgroup_t attribute;
@@ -489,6 +581,7 @@ static int image_set_attributes(const darwin_node *node, int, struct attrlist *l
         void *value;
         size_t size;
     } fields[] = {
+        {ATTR_CMN_SCRIPT, 0, &script, sizeof(script)},
         {ATTR_CMN_CRTIME, APFS_SETATTR_BIRTHTIME, &created, sizeof(created)},
         {ATTR_CMN_MODTIME, APFS_SETATTR_MTIME, &modified, sizeof(modified)},
         {ATTR_CMN_CHGTIME, APFS_SETATTR_CTIME, &changed, sizeof(changed)},
@@ -515,12 +608,64 @@ static int image_set_attributes(const darwin_node *node, int, struct attrlist *l
         offset += fields[i].size;
         mask |= fields[i].mask;
     }
+    const void *security_data = nullptr;
+    size_t security_length = 0;
+    if ((list->commonattr & ATTR_CMN_EXTENDED_SECURITY) != 0) {
+        if (offset + sizeof(attrreference_t) > size) {
+            errno = EINVAL;
+            return -1;
+        }
+        attrreference_t ref;
+        memcpy(&ref, (const uint8_t *)buffer + offset, sizeof(ref));
+        if (ref.attr_dataoffset < (int32_t)sizeof(ref) || (size_t)ref.attr_dataoffset > size - offset ||
+            ref.attr_length < KAUTH_FILESEC_SIZE(0) ||
+            ref.attr_length > size - (offset + (size_t)ref.attr_dataoffset)) {
+            errno = EINVAL;
+            return -1;
+        }
+        security_data = (const uint8_t *)buffer + offset + ref.attr_dataoffset;
+        security_length = ref.attr_length;
+        offset += sizeof(ref);
+    }
+
+    const struct {
+        attrgroup_t attribute;
+        void *value;
+        size_t size;
+    } trailing[] = {
+        {ATTR_CMN_UUID, &owner_uuid, sizeof(owner_uuid)},
+        {ATTR_CMN_GRPUUID, &group_uuid, sizeof(group_uuid)},
+        {ATTR_CMN_ADDEDTIME, &added, sizeof(added)},
+        {ATTR_CMN_DATA_PROTECT_FLAGS, &protection, sizeof(protection)},
+    };
+
+    for (size_t i = 0; i < sizeof(trailing) / sizeof(trailing[0]); ++i) {
+        if ((list->commonattr & trailing[i].attribute) == 0) {
+            continue;
+        }
+        if (offset + trailing[i].size > size) {
+            errno = EINVAL;
+            return -1;
+        }
+        memcpy(trailing[i].value, (const uint8_t *)buffer + offset, trailing[i].size);
+        offset += trailing[i].size;
+    }
     stat.create_ns = darwin_image_time(created);
     stat.mod_ns = darwin_image_time(modified);
     stat.change_ns = darwin_image_time(changed);
     stat.access_ns = darwin_image_time(accessed);
     stat.mode = (uint16_t)((node->host.st_mode & S_IFMT) | (mode & ALLPERMS));
     stat.bsd_flags &= ~(uint32_t)UF_COMPRESSED;
+    if (security_data != nullptr) {
+        const darwin_cred *cred = darwin_cred_current();
+        if (cred->uid != 0 && cred->uid != node->host.st_uid) {
+            errno = EPERM;
+            return -1;
+        }
+        if (darwin_image_set_filesec(node, security_data, security_length) != 0) {
+            return -1;
+        }
+    }
     if ((list->commonattr & ATTR_CMN_FNDRINFO) != 0 &&
         finish(fs_client_setxattr(client_of(node), node->ino, XATTR_FINDERINFO_NAME, finder, sizeof(finder), 0, 0)) !=
             0) {
@@ -540,6 +685,7 @@ static long image_pathconf(const darwin_node *node, int, int name) {
     case _PC_CHOWN_RESTRICTED:
     case _PC_NO_TRUNC:
     case _PC_CASE_PRESERVING:
+    case _PC_EXTENDED_SECURITY_NP:
         return 1;
     case _PC_CASE_SENSITIVE:
         return fs_client_case_insensitive(client_of(node)) ? 0 : 1;

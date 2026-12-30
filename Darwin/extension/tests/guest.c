@@ -1,5 +1,6 @@
 // Runs inside a container.
 
+#include <copyfile.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -16,14 +17,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/acl.h>
+#include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/kauth.h>
 #include <sys/mman.h>
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -935,6 +941,331 @@ static void test_terminal(void) {
     close(master);
 }
 
+// MARK: - ACLs and extended security
+
+static acl_t make_test_acl(acl_perm_t perm) {
+    static const uint8_t everyone_guid[16] = {
+        0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00, 0x0C,
+    };
+    acl_t acl = acl_init(1);
+    CHECK(acl != nullptr);
+    acl_entry_t entry = nullptr;
+    CHECK(acl_create_entry(&acl, &entry) == 0);
+    CHECK(acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0);
+    CHECK(acl_set_qualifier(entry, everyone_guid) == 0);
+    acl_permset_t perms = nullptr;
+    CHECK(acl_get_permset(entry, &perms) == 0);
+    CHECK(acl_add_perm(perms, perm) == 0);
+    CHECK(acl_set_permset(entry, perms) == 0);
+    return acl;
+}
+
+static void check_acl_has_perm(acl_t acl, acl_perm_t expected, acl_perm_t absent) {
+    static const uint8_t everyone_guid[16] = {
+        0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00, 0x0C,
+    };
+    CHECK(acl != nullptr);
+    acl_entry_t entry = nullptr;
+    CHECK(acl_get_entry(acl, ACL_FIRST_ENTRY, &entry) == 0);
+    acl_tag_t tag = ACL_UNDEFINED_TAG;
+    CHECK(acl_get_tag_type(entry, &tag) == 0 && tag == ACL_EXTENDED_ALLOW);
+    void *qual = acl_get_qualifier(entry);
+    CHECK(qual != nullptr && memcmp(qual, everyone_guid, sizeof(everyone_guid)) == 0);
+    acl_free(qual);
+    acl_permset_t perms = nullptr;
+    CHECK(acl_get_permset(entry, &perms) == 0);
+    CHECK(acl_get_perm_np(perms, expected) == 1);
+    CHECK(acl_get_perm_np(perms, absent) == 0);
+    CHECK(acl_get_entry(acl, ACL_NEXT_ENTRY, &entry) == -1);
+}
+
+static void test_acl(void) {
+    char root[PATH_MAX];
+    snprintf(root, sizeof(root), "/var/tmp/acl-test-%d", getpid());
+    CHECK(mkdir(root, 0755) == 0);
+
+    char stage[PATH_MAX];
+    snprintf(stage, sizeof(stage), "%s/stage", root);
+    CHECK(mkdir(stage, 0700) == 0);
+    int dirfd = open(stage, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dirfd >= 0);
+    acl_t empty = acl_init(0);
+    CHECK(empty != nullptr);
+    CHECK(acl_set_fd_np(dirfd, empty, ACL_TYPE_EXTENDED) == 0);
+    CHECK(acl_get_fd_np(dirfd, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+    CHECK(acl_get_link_np(stage, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+
+    CHECK(pathconf(stage, _PC_EXTENDED_SECURITY_NP) == 1);
+    CHECK(fpathconf(dirfd, _PC_EXTENDED_SECURITY_NP) == 1);
+    struct attrlist vlist = {.bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES};
+
+    struct {
+        uint32_t length;
+        vol_capabilities_attr_t caps;
+    } __attribute__((packed)) vbuf = {};
+
+    CHECK(getattrlist(stage, &vlist, &vbuf, sizeof(vbuf), 0) == 0);
+    CHECK((vbuf.caps.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_EXTENDED_SECURITY) != 0);
+    CHECK((vbuf.caps.valid[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_EXTENDED_SECURITY) != 0);
+
+    acl_t read_acl = make_test_acl(ACL_READ_DATA);
+    CHECK(acl_set_fd_np(dirfd, read_acl, ACL_TYPE_EXTENDED) == 0);
+    acl_t got = acl_get_fd_np(dirfd, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    got = acl_get_file(stage, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    CHECK(listxattr(stage, nullptr, 0, 0) == 0);
+    CHECK(getxattr(stage, "com.apple.system.Security", nullptr, 0, 0, 0) == -1 && errno == EPERM);
+    CHECK(acl_set_fd(dirfd, empty) == 0);
+    CHECK(acl_get_fd(dirfd) == nullptr && errno == ENOENT);
+
+    char file[PATH_MAX], link[PATH_MAX];
+    snprintf(file, sizeof(file), "%s/target.txt", root);
+    snprintf(link, sizeof(link), "%s/target.lnk", root);
+    int fd = open(file, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && write(fd, "payload", 7) == 7);
+    close(fd);
+    CHECK(symlink("target.txt", link) == 0);
+    acl_t write_acl = make_test_acl(ACL_WRITE_DATA);
+    CHECK(acl_set_link_np(link, ACL_TYPE_EXTENDED, write_acl) == 0);
+    CHECK(acl_set_file(link, ACL_TYPE_EXTENDED, read_acl) == 0);
+    got = acl_get_link_np(link, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(got);
+    got = acl_get_file(link, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    CHECK(acl_set_file(file, ACL_TYPE_ACCESS, read_acl) == -1 && errno == EINVAL);
+    CHECK(acl_delete_def_file(stage) == -1 && errno == ENOTSUP);
+    CHECK(acl_set_file("/bin/sh", ACL_TYPE_EXTENDED, empty) == -1 && errno == EROFS);
+
+    struct attrlist rlist = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_FILEID,
+    };
+    uint8_t rbuf[512] = {};
+    struct stat stage_st = {}, file_st = {};
+    CHECK(stat(stage, &stage_st) == 0 && stat(file, &file_st) == 0);
+    CHECK(getattrlist(stage, &rlist, rbuf, sizeof(rbuf), 0) == 0);
+    attribute_set_t ret_attrs = {};
+    memcpy(&ret_attrs, rbuf + sizeof(uint32_t), sizeof(ret_attrs));
+    CHECK((ret_attrs.commonattr & ATTR_CMN_EXTENDED_SECURITY) == 0);
+    CHECK((ret_attrs.commonattr & ATTR_CMN_FILEID) != 0);
+    uint64_t fid = 0;
+    memcpy(&fid, rbuf + sizeof(uint32_t) + sizeof(attribute_set_t), sizeof(fid));
+    CHECK(fid == stage_st.st_ino);
+
+    memset(rbuf, 0, sizeof(rbuf));
+    CHECK(getattrlist(file, &rlist, rbuf, sizeof(rbuf), 0) == 0);
+    memcpy(&ret_attrs, rbuf + sizeof(uint32_t), sizeof(ret_attrs));
+    CHECK((ret_attrs.commonattr & ATTR_CMN_EXTENDED_SECURITY) != 0);
+    CHECK((ret_attrs.commonattr & ATTR_CMN_FILEID) != 0);
+    memcpy(&fid, rbuf + sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(attrreference_t), sizeof(fid));
+    CHECK(fid == file_st.st_ino);
+
+    struct attrlist slist = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_EXTENDED_SECURITY};
+
+    struct {
+        uint32_t length;
+        attrreference_t ref;
+        uint8_t data[256];
+    } __attribute__((packed)) gbuf = {};
+
+    CHECK(fgetattrlist(dirfd, &slist, &gbuf, sizeof(gbuf), 0) == 0);
+    CHECK(gbuf.ref.attr_length == 0);
+    CHECK(getattrlist(file, &slist, &gbuf, sizeof(gbuf), 0) == 0);
+    CHECK(gbuf.ref.attr_length >= KAUTH_FILESEC_SIZE(1));
+    const struct kauth_filesec *gfsec = (const struct kauth_filesec *)((uint8_t *)&gbuf.ref + gbuf.ref.attr_dataoffset);
+    CHECK(gfsec->fsec_magic == KAUTH_FILESEC_MAGIC && gfsec->fsec_entrycount == 1);
+
+    struct {
+        attrreference_t ref;
+        uint8_t data[256];
+    } __attribute__((packed)) sbuf = {};
+
+    sbuf.ref.attr_dataoffset = sizeof(attrreference_t);
+    sbuf.ref.attr_length = 0;
+    CHECK(setattrlist(stage, &slist, &sbuf, sizeof(sbuf), 0) == -1 && errno == EINVAL);
+    memcpy(sbuf.data, gfsec, gbuf.ref.attr_length);
+    sbuf.ref.attr_length = gbuf.ref.attr_length;
+    CHECK(fsetattrlist(dirfd, &slist, &sbuf, sizeof(attrreference_t) + sbuf.ref.attr_length, 0) == 0);
+    got = acl_get_fd_np(dirfd, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    struct kauth_filesec clear_fsec = {
+        .fsec_magic = KAUTH_FILESEC_MAGIC,
+        .fsec_acl = {.acl_entrycount = KAUTH_FILESEC_NOACL},
+    };
+    memcpy(sbuf.data, &clear_fsec, KAUTH_FILESEC_SIZE(0));
+    sbuf.ref.attr_length = KAUTH_FILESEC_SIZE(0);
+    CHECK(setattrlist(stage, &slist, &sbuf, sizeof(attrreference_t) + sbuf.ref.attr_length, 0) == 0);
+    CHECK(acl_get_file(stage, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+    close(dirfd);
+
+    static const guid_t custom_owner = {
+        .g_guid = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF},
+    };
+    filesec_t fsec = filesec_init();
+    CHECK(fsec != nullptr);
+    mode_t mode = 0640;
+    CHECK(filesec_set_property(fsec, FILESEC_MODE, &mode) == 0);
+    CHECK(filesec_set_property(fsec, FILESEC_UUID, &custom_owner) == 0);
+    CHECK(filesec_set_property(fsec, FILESEC_ACL, &write_acl) == 0);
+    CHECK(chmodx_np(file, fsec) == 0);
+    struct stat st = {};
+    filesec_t out_sec = filesec_init();
+    CHECK(statx_np(file, &st, out_sec) == 0);
+    CHECK((st.st_mode & ALLPERMS) == 0640);
+    guid_t got_owner = {};
+    CHECK(filesec_get_property(out_sec, FILESEC_UUID, &got_owner) == 0);
+    CHECK(memcmp(&got_owner, &custom_owner, sizeof(custom_owner)) == 0);
+    acl_t out_acl = nullptr;
+    CHECK(filesec_get_property(out_sec, FILESEC_ACL, &out_acl) == 0);
+    check_acl_has_perm(out_acl, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(out_acl);
+    CHECK(lstatx_np(link, &st, out_sec) == 0 && S_ISLNK(st.st_mode));
+    CHECK(filesec_get_property(out_sec, FILESEC_ACL, &out_acl) == 0);
+    check_acl_has_perm(out_acl, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(out_acl);
+
+    int rfd = open(file, O_RDONLY | O_CLOEXEC);
+    CHECK(rfd >= 0);
+    CHECK(fstatx_np(rfd, &st, out_sec) == 0);
+    filesec_t rm_sec = filesec_init();
+    CHECK(filesec_set_property(rm_sec, FILESEC_ACL, _FILESEC_REMOVE_ACL) == 0);
+    CHECK(fchmodx_np(rfd, rm_sec) == 0);
+    CHECK(acl_get_fd_np(rfd, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+    CHECK(fstatx_np(rfd, &st, out_sec) == 0);
+    CHECK(filesec_get_property(out_sec, FILESEC_UUID, &got_owner) == 0 &&
+          memcmp(&got_owner, &custom_owner, sizeof(custom_owner)) == 0);
+    CHECK(copyfile(file, nullptr, nullptr, COPYFILE_CHECK | COPYFILE_ACL) == 0);
+    CHECK(getattrlist(file, &rlist, rbuf, sizeof(rbuf), 0) == 0);
+    memcpy(&ret_attrs, rbuf + sizeof(uint32_t), sizeof(ret_attrs));
+    CHECK((ret_attrs.commonattr & ATTR_CMN_EXTENDED_SECURITY) == 0);
+    {
+        struct {
+            attrreference_t ref;
+            uint8_t data[256];
+        } __attribute__((packed)) ubuf = {};
+
+        ssize_t acl_len = acl_copy_ext_native(ubuf.data, read_acl, sizeof(ubuf.data));
+        CHECK(acl_len > 0);
+        ubuf.ref.attr_dataoffset = sizeof(attrreference_t);
+        ubuf.ref.attr_length = (uint32_t)acl_len;
+        CHECK(setattrlist(file, &slist, &ubuf, sizeof(attrreference_t) + (size_t)acl_len, 0) == 0);
+        CHECK(fstatx_np(rfd, &st, out_sec) == 0);
+        CHECK(filesec_get_property(out_sec, FILESEC_UUID, &got_owner) == 0 &&
+              memcmp(&got_owner, &custom_owner, sizeof(custom_owner)) == 0);
+    }
+    close(rfd);
+    filesec_free(rm_sec);
+
+    char xfile[PATH_MAX], xdir[PATH_MAX], xfifo[PATH_MAX], xfail[PATH_MAX];
+    snprintf(xfile, sizeof(xfile), "%s/xopen.txt", root);
+    snprintf(xdir, sizeof(xdir), "%s/xdir", root);
+    snprintf(xfifo, sizeof(xfifo), "%s/xfifo", root);
+    snprintf(xfail, sizeof(xfail), "%s/xfail.txt", root);
+    int xfd = openx_np(xfile, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, fsec);
+    CHECK(xfd >= 0);
+    got = acl_get_fd_np(xfd, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(got);
+    close(xfd);
+    CHECK(chmod(root, 0777) == 0);
+    pid_t unpriv = fork();
+    CHECK(unpriv >= 0);
+    if (unpriv == 0) {
+        CHECK(setgid(20) == 0 && setuid(501) == 0);
+        filesec_t bad_sec = filesec_init();
+        uid_t root_uid = 0;
+        CHECK(filesec_set_property(bad_sec, FILESEC_OWNER, &root_uid) == 0);
+        CHECK(openx_np(xfail, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, bad_sec) == -1 && errno == EPERM);
+        CHECK(access(xfail, F_OK) == -1 && errno == ENOENT);
+        CHECK(mkdirx_np(xfail, bad_sec) == -1 && errno == EPERM);
+        CHECK(access(xfail, F_OK) == -1 && errno == ENOENT);
+        CHECK(mkfifox_np(xfail, bad_sec) == -1 && errno == EPERM);
+        CHECK(access(xfail, F_OK) == -1 && errno == ENOENT);
+        filesec_free(bad_sec);
+        _exit(0);
+    }
+    expect_exit(unpriv, 0);
+    mode = 0750;
+    CHECK(filesec_set_property(fsec, FILESEC_MODE, &mode) == 0);
+    CHECK(mkdirx_np(xdir, fsec) == 0);
+    got = acl_get_file(xdir, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(got);
+    CHECK(mkfifox_np(xfifo, fsec) == 0);
+    got = acl_get_file(xfifo, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(got);
+    int fifofd = open(xfifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    CHECK(fifofd >= 0);
+    got = acl_get_fd_np(fifofd, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_WRITE_DATA, ACL_READ_DATA);
+    acl_free(got);
+    CHECK(acl_set_fd_np(fifofd, read_acl, ACL_TYPE_EXTENDED) == 0);
+    got = acl_get_file(xfifo, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    close(fifofd);
+    filesec_free(out_sec);
+    filesec_free(fsec);
+
+    CHECK(acl_set_file(file, ACL_TYPE_EXTENDED, read_acl) == 0);
+    int cp_flags = copyfile(file, nullptr, nullptr, COPYFILE_CHECK | COPYFILE_ACL);
+    CHECK(cp_flags >= 0 && (cp_flags & COPYFILE_ACL) != 0);
+    CHECK(copyfile(stage, nullptr, nullptr, COPYFILE_CHECK | COPYFILE_ACL) == 0);
+
+    char cp_all[PATH_MAX], cp_plain[PATH_MAX], cl_noacl[PATH_MAX], cl_acl[PATH_MAX];
+    snprintf(cp_all, sizeof(cp_all), "%s/cp_all.txt", root);
+    snprintf(cp_plain, sizeof(cp_plain), "%s/cp_plain.txt", root);
+    snprintf(cl_noacl, sizeof(cl_noacl), "%s/cl_noacl.txt", root);
+    snprintf(cl_acl, sizeof(cl_acl), "%s/cl_acl.txt", root);
+    CHECK(copyfile(file, cp_all, nullptr, COPYFILE_ALL) == 0);
+    got = acl_get_file(cp_all, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    CHECK(copyfile(file, cp_plain, nullptr, COPYFILE_DATA | COPYFILE_STAT) == 0);
+    CHECK(acl_get_file(cp_plain, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+    CHECK(clonefile(file, cl_noacl, 0) == 0);
+    CHECK(acl_get_file(cl_noacl, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+    CHECK(clonefile(file, cl_acl, CLONE_ACL) == 0);
+    got = acl_get_file(cl_acl, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+
+    CHECK(access("/bin/chmod", X_OK) == 0);
+    pid_t child;
+    CHECK(posix_spawn(&child, "/bin/chmod", nullptr, nullptr,
+                      (char *const[]){"/bin/chmod", "+a", "everyone allow read", cp_plain, nullptr}, environ) == 0);
+    expect_exit(child, 0);
+    got = acl_get_file(cp_plain, ACL_TYPE_EXTENDED);
+    check_acl_has_perm(got, ACL_READ_DATA, ACL_WRITE_DATA);
+    acl_free(got);
+    CHECK(posix_spawn(&child, "/bin/chmod", nullptr, nullptr, (char *const[]){"/bin/chmod", "-N", cp_plain, nullptr},
+                      environ) == 0);
+    expect_exit(child, 0);
+    CHECK(acl_get_file(cp_plain, ACL_TYPE_EXTENDED) == nullptr && errno == ENOENT);
+
+    acl_free(empty);
+    acl_free(read_acl);
+    acl_free(write_acl);
+    unlink(cl_acl);
+    unlink(cl_noacl);
+    unlink(cp_plain);
+    unlink(cp_all);
+    unlink(xfifo);
+    rmdir(xdir);
+    unlink(xfile);
+    unlink(link);
+    unlink(file);
+    rmdir(stage);
+    rmdir(root);
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -958,6 +1289,7 @@ static const struct {
     {"devices", test_devices},
     {"sockets", test_sockets},
     {"services", test_services},
+    {"acl", test_acl},
 };
 
 int main(int argc, char **argv) {

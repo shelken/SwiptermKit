@@ -10,6 +10,7 @@
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/volume.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/acl.h>
 #include <sys/attr.h>
 #include <sys/clonefile.h>
 #include <sys/kauth.h>
@@ -38,14 +40,6 @@ int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flag
 int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags);
 ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object);
 ssize_t shim___getdirentries64(int fd, char *buffer, size_t size, off_t *base);
-
-// From <sys/kauth.h>, up to the entries.
-typedef struct {
-    uint32_t magic;
-    guid_t owner;
-    guid_t group;
-    uint32_t entry_count;
-} kauth_filesec;
 
 extern ssize_t fsgetpath(char *, size_t, fsid_t *, uint64_t);
 extern char *sandbox_extension_issue_file(const char *, const char *, uint32_t);
@@ -286,75 +280,230 @@ static ssize_t host_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t 
     return length;
 }
 
-// MARK: - Calls with an access control list, which no file of an image has
+// MARK: - Calls with an access control list
 
 static uid_t owner_of(uid_t id) {
     return id == KAUTH_UID_NONE ? (uid_t)-1 : id;
 }
 
+static int apply_extended_security(const darwin_node *node, int fd, void *list) {
+    if (list == nullptr) {
+        return 0;
+    }
+    if (!darwin_node_ops(node)->host_files) {
+        if (list == _FILESEC_REMOVE_ACL) {
+            return darwin_image_set_filesec(node, _FILESEC_REMOVE_ACL, 0);
+        }
+        const struct kauth_filesec *fsec = list;
+        if (fsec->fsec_magic != KAUTH_FILESEC_MAGIC ||
+            (fsec->fsec_entrycount != KAUTH_FILESEC_NOACL && fsec->fsec_entrycount > KAUTH_ACL_MAX_ENTRIES)) {
+            return shim_fail(EINVAL);
+        }
+        return darwin_image_set_filesec(node, fsec, KAUTH_FILESEC_COPYSIZE(fsec));
+    }
+    filesec_t host_sec = filesec_init();
+    if (host_sec == nullptr) {
+        return -1;
+    }
+    int result = 0;
+    if (list == _FILESEC_REMOVE_ACL) {
+        result = filesec_set_property(host_sec, FILESEC_ACL, _FILESEC_REMOVE_ACL);
+    } else {
+        const struct kauth_filesec *fsec = list;
+        if (fsec->fsec_magic != KAUTH_FILESEC_MAGIC ||
+            (fsec->fsec_entrycount != KAUTH_FILESEC_NOACL && fsec->fsec_entrycount > KAUTH_ACL_MAX_ENTRIES)) {
+            result = shim_fail(EINVAL);
+        } else {
+            static const guid_t none = {};
+            if (memcmp(&fsec->fsec_owner, &none, sizeof(none)) != 0) {
+                result = filesec_set_property(host_sec, FILESEC_UUID, &fsec->fsec_owner);
+            }
+            if (result == 0 && memcmp(&fsec->fsec_group, &none, sizeof(none)) != 0) {
+                result = filesec_set_property(host_sec, FILESEC_GRPUUID, &fsec->fsec_group);
+            }
+            if (result == 0) {
+                if (fsec->fsec_entrycount == 0 || fsec->fsec_entrycount == KAUTH_FILESEC_NOACL) {
+                    result = filesec_set_property(host_sec, FILESEC_ACL, _FILESEC_REMOVE_ACL);
+                } else {
+                    acl_t acl = acl_copy_int_native(fsec);
+                    if (acl == nullptr) {
+                        result = -1;
+                    } else {
+                        result = filesec_set_property(host_sec, FILESEC_ACL, &acl);
+                        int saved = errno;
+                        acl_free(acl);
+                        errno = saved;
+                    }
+                }
+            }
+        }
+    }
+    if (result == 0) {
+        char host[PATH_MAX];
+        result = fd >= 0                                             ? fchmodx_np(fd, host_sec)
+                 : darwin_node_ops(node)->host_path(node, host) == 0 ? chmodx_np(host, host_sec)
+                                                                     : -1;
+    }
+    int saved = errno;
+    filesec_free(host_sec);
+    errno = saved;
+    return result;
+}
+
 static int host_open_extended(const char *path, int flags, uid_t owner, gid_t group, int mode, void *list) {
-    (void)list;
     bool creates = (flags & O_CREAT) != 0 && shim_access(path, F_OK) != 0;
     int fd = shim_open(path, flags, mode == -1 ? 0666 : mode);
     if (fd >= 0 && creates) {
-        shim_fchown(fd, owner_of(owner), owner_of(group));
+        int err = 0;
+        if (owner_of(owner) != (uid_t)-1 || owner_of(group) != (gid_t)-1) {
+            err = shim_fchown(fd, owner_of(owner), owner_of(group));
+        }
+        if (err == 0 && list != nullptr) {
+            DARWIN_NODE(node);
+            err = darwin_fd_find(fd, &node, !darwin_vfd_is_virtual(fd)) ? apply_extended_security(&node, fd, list) : -1;
+        }
+        if (err != 0) {
+            int saved = errno;
+            shim_close(fd);
+            shim_unlink(path);
+            errno = saved;
+            return -1;
+        }
     }
     return fd;
 }
 
 static int host_mkdir_extended(const char *path, uid_t owner, gid_t group, int mode, void *list) {
-    (void)list;
     int result = shim_mkdirat(AT_FDCWD, path, mode == -1 ? 0777 : (mode_t)mode);
     if (result == 0) {
-        shim_fchownat(AT_FDCWD, path, owner_of(owner), owner_of(group), AT_SYMLINK_NOFOLLOW);
+        int err = 0;
+        if (owner_of(owner) != (uid_t)-1 || owner_of(group) != (gid_t)-1) {
+            err = shim_fchownat(AT_FDCWD, path, owner_of(owner), owner_of(group), AT_SYMLINK_NOFOLLOW);
+        }
+        if (err == 0 && list != nullptr) {
+            DARWIN_NODE(node);
+            err = darwin_node_resolve_at(AT_FDCWD, path, false, &node) && node.exists
+                      ? apply_extended_security(&node, -1, list)
+                      : -1;
+        }
+        if (err != 0) {
+            int saved = errno;
+            shim_rmdir(path);
+            errno = saved;
+            return -1;
+        }
     }
     return result;
 }
 
-static int without_list(int result, void *list, size_t *size) {
-    if (result == 0 && list != nullptr && size != nullptr) {
-        memset(list, 0, *size);
-        *size = 0;
+static int fill_extended_security(const darwin_node *node, int fd, void *list, size_t *size) {
+    if (list == nullptr || size == nullptr) {
+        return 0;
     }
-    return result;
+    uint8_t raw[KAUTH_FILESEC_SIZE(KAUTH_ACL_MAX_ENTRIES)];
+    ssize_t length = 0;
+    if (!darwin_node_ops(node)->host_files) {
+        length = darwin_image_get_filesec(node, 0, raw, sizeof(raw));
+        if (length < 0) {
+            return -1;
+        }
+    } else {
+        char host[PATH_MAX];
+        acl_t acl = fd >= 0                                             ? acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
+                    : darwin_node_ops(node)->host_path(node, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
+                                                                        : nullptr;
+        if (acl != nullptr) {
+            ssize_t acl_len = acl_size(acl);
+            length = acl_len > 0 && acl_len <= (ssize_t)sizeof(raw) ? acl_copy_ext_native(raw, acl, acl_len) : -1;
+            int saved = errno;
+            acl_free(acl);
+            errno = saved;
+            if (length < (ssize_t)KAUTH_FILESEC_SIZE(0)) {
+                return shim_fail(EINVAL);
+            }
+        } else if (errno != ENOENT && errno != ENOTSUP) {
+            return -1;
+        }
+    }
+    if (length == 0) {
+        struct kauth_filesec *fsec = (struct kauth_filesec *)raw;
+        memset(fsec, 0, KAUTH_FILESEC_SIZE(0));
+        fsec->fsec_magic = KAUTH_FILESEC_MAGIC;
+        fsec->fsec_entrycount = KAUTH_FILESEC_NOACL;
+        length = (ssize_t)KAUTH_FILESEC_SIZE(0);
+    }
+    if (*size >= (size_t)length) {
+        memcpy(list, raw, (size_t)length);
+    }
+    *size = (size_t)length;
+    return 0;
+}
+
+static int host_stat_extended_path(const char *path, bool follow, struct stat *info, void *list, size_t *size) {
+    DARWIN_NODE(node);
+    if (!darwin_node_resolve_at(AT_FDCWD, path, follow, &node) || darwin_node_stat(&node, info) != 0) {
+        return -1;
+    }
+    return fill_extended_security(&node, -1, list, size);
 }
 
 static int host_stat_extended(const char *path, struct stat *info, void *list, size_t *size) {
-    return without_list(shim_stat(path, info), list, size);
+    return host_stat_extended_path(path, true, info, list, size);
 }
 
 static int host_lstat_extended(const char *path, struct stat *info, void *list, size_t *size) {
-    return without_list(shim_lstat(path, info), list, size);
+    return host_stat_extended_path(path, false, info, list, size);
 }
 
 static int host_fstat_extended(int fd, struct stat *info, void *list, size_t *size) {
-    return without_list(shim_fstat(fd, info), list, size);
-}
-
-static bool has_entries(const kauth_filesec *list) {
-    return list != nullptr && list != _FILESEC_REMOVE_ACL && list->entry_count != UINT32_MAX && list->entry_count != 0;
+    if (shim_fstat(fd, info) != 0) {
+        return -1;
+    }
+    if (list == nullptr || size == nullptr) {
+        return 0;
+    }
+    DARWIN_NODE(node);
+    return darwin_fd_find(fd, &node, false) ? fill_extended_security(&node, fd, list, size) : -1;
 }
 
 static int host_chmod_extended(const char *path, uid_t owner, gid_t group, int mode, void *list) {
-    if (has_entries(list)) {
-        return shim_fail(ENOTSUP);
-    }
     if ((owner_of(owner) != (uid_t)-1 || owner_of(group) != (gid_t)-1) &&
         shim_fchownat(AT_FDCWD, path, owner_of(owner), owner_of(group), 0) != 0) {
         return -1;
     }
-    return mode == -1 ? 0 : shim_fchmodat(AT_FDCWD, path, (mode_t)mode, 0);
+    if (mode != -1 && shim_fchmodat(AT_FDCWD, path, (mode_t)mode, 0) != 0) {
+        return -1;
+    }
+    if (list == nullptr) {
+        return 0;
+    }
+    DARWIN_NODE(node);
+    if (!darwin_node_lookup(AT_FDCWD, path, true, DARWIN_ACCESS_OWNER, &node)) {
+        return -1;
+    }
+    return apply_extended_security(&node, -1, list);
 }
 
 static int host_fchmod_extended(int fd, uid_t owner, gid_t group, int mode, void *list) {
-    if (has_entries(list)) {
-        return shim_fail(ENOTSUP);
-    }
     if ((owner_of(owner) != (uid_t)-1 || owner_of(group) != (gid_t)-1) &&
         shim_fchown(fd, owner_of(owner), owner_of(group)) != 0) {
         return -1;
     }
-    return mode == -1 ? 0 : shim_fchmod(fd, (mode_t)mode);
+    if (mode != -1 && shim_fchmod(fd, (mode_t)mode) != 0) {
+        return -1;
+    }
+    if (list == nullptr) {
+        return 0;
+    }
+    DARWIN_NODE(node);
+    if (!darwin_fd_writable(fd, "file-write-xattr", &node)) {
+        return -1;
+    }
+    const darwin_cred *cred = darwin_cred_current();
+    if (cred->uid != 0 && node.mount != nullptr && cred->uid != node.host.st_uid) {
+        return shim_fail(EPERM);
+    }
+    return apply_extended_security(&node, fd, list);
 }
 
 // MARK: - Guarded descriptors, whose guard is only a check

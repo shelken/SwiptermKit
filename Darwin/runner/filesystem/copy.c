@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/acl.h>
 #include <sys/clonefile.h>
+#include <sys/kauth.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -305,7 +307,10 @@ static int copy_stat(const struct stat *source, const copy_end *to, copyfile_fla
         ops->set_times(&to->node, to->fd, (struct timespec[]){source->st_atimespec, source->st_mtimespec}) != 0) {
         return -1;
     }
-    static const uint32_t kept = UF_COMPRESSED | UF_TRACKED | SF_RESTRICTED;
+    uint32_t kept = UF_COMPRESSED | UF_TRACKED | SF_RESTRICTED;
+    if (ops->host_files || darwin_cred_current()->uid != 0) {
+        kept |= SF_SETTABLE;
+    }
     return ops->set_flags(&to->node, to->fd, source->st_flags & ~kept);
 }
 
@@ -401,9 +406,10 @@ static int copy_content(const copy_end *from, copy_end *to, const struct stat *i
 // Copies everything but what the file contains and its attributes, if `flags` ask for it.
 static int copy_attributes(const copy_end *from, const copy_end *to, const struct stat *info, const copy_job *job,
                            copyfile_flags_t flags) {
-    return (flags & COPYFILE_XATTR) != 0 && copy_xattrs(from, to, job) != 0  ? -1
-           : (flags & COPYFILE_STAT) != 0 && copy_stat(info, to, flags) != 0 ? -1
-                                                                             : 0;
+    return (flags & COPYFILE_XATTR) != 0 && copy_xattrs(from, to, job) != 0                                         ? -1
+           : (flags & COPYFILE_ACL) != 0 && darwin_node_copy_filesec(&from->node, from->fd, &to->node, to->fd) != 0 ? -1
+           : (flags & COPYFILE_STAT) != 0 && copy_stat(info, to, flags) != 0                                        ? -1
+                                                                                                                    : 0;
 }
 
 static int copy_finish_move(const copy_end *from, const struct stat *info, copyfile_flags_t flags) {
@@ -418,7 +424,8 @@ static int copy_file(copy_end *from, copy_end *to, const struct stat *info, cons
     if ((flags & (COPYFILE_CLONE | COPYFILE_CLONE_FORCE)) != 0 && from->path != nullptr && to->path != nullptr &&
         !S_ISDIR(info->st_mode)) {
         bool cloned = shim_clonefileat(AT_FDCWD, from->path, AT_FDCWD, to->path,
-                                       CLONE_NOOWNERCOPY | (from->follow ? 0 : CLONE_NOFOLLOW)) == 0;
+                                       CLONE_NOOWNERCOPY | (from->follow ? 0 : CLONE_NOFOLLOW) |
+                                           ((flags & COPYFILE_ACL) != 0 ? CLONE_ACL : 0)) == 0;
         if (cloned) {
             if (job->record != nullptr) {
                 job->record->cloned = true;
@@ -626,7 +633,19 @@ static int copy_check(const copy_end *from, copyfile_state_t state, copyfile_fla
     const darwin_volume_ops *ops = darwin_node_ops(&from->node);
     bool attributed = (flags & COPYFILE_XATTR) != 0 && ops->listxattr(&from->node, from->fd, nullptr, 0, 0) > 0;
     if (!ops->host_files) {
-        return attributed ? COPYFILE_XATTR : 0;
+        int result = attributed ? COPYFILE_XATTR : 0;
+        if ((flags & COPYFILE_ACL) != 0) {
+            uint8_t raw[KAUTH_FILESEC_SIZE(KAUTH_ACL_MAX_ENTRIES)];
+            ssize_t length = darwin_image_get_filesec(&from->node, 0, raw, sizeof(raw));
+            if (length < 0) {
+                return -1;
+            }
+            const struct kauth_filesec *fsec = (const struct kauth_filesec *)raw;
+            if (length > 0 && fsec->fsec_entrycount != 0 && fsec->fsec_entrycount != KAUTH_FILESEC_NOACL) {
+                result |= COPYFILE_ACL;
+            }
+        }
+        return result;
     }
     char host[PATH_MAX];
     if (from->fd >= 0 ? fcntl(from->fd, F_GETPATH, host) != 0 : ops->host_path(&from->node, host) != 0) {

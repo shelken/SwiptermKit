@@ -279,8 +279,14 @@ static int host_set_flags(const darwin_node *node, int fd, uint32_t flags) {
     if (node->mount == nullptr) {
         return fchflags(fd, flags);
     }
+    // A change of the owner or mode in between can have set the hidden ones.
+    struct stat info;
+    darwin_at at = darwin_node_location(node);
+    if ((fd >= 0 ? fstat(fd, &info) : fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW)) != 0) {
+        return -1;
+    }
     uint32_t hidden = darwin_meta_hidden_flags();
-    flags = (flags & ~hidden) | (node->host.st_flags & hidden);
+    flags = (flags & ~hidden) | (info.st_flags & hidden);
     char host[PATH_MAX];
     return fd >= 0 ? fchflags(fd, flags) : host_host_path(node, host) == 0 ? lchflags(host, flags) : -1;
 }

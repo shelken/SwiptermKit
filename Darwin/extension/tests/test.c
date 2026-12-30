@@ -45,7 +45,7 @@ static void test_programs(host *host, const char *kind) {
     static const char *const names[] = {"memory",   "stdio",       "jumps",     "descriptors", "pipes",
                                         "library",  "random",      "exec",      "spawn",       "threads-exec",
                                         "signals",  "signal-fork", "callbacks", "events",      "signal-events",
-                                        "terminal", "devices",     "sockets",   "services"};
+                                        "terminal", "devices",     "sockets",   "services",    "acl"};
 
     enum { COUNT = sizeof(names) / sizeof(*names) };
 

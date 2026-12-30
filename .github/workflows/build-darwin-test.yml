@@ -1,0 +1,205 @@
+name: Build Darwin test package
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Source branch or SHA (defaults to the dispatch commit)
+        type: string
+      tag_name:
+        description: New SwiftPM version (e.g. 0.2.2026123101)
+        required: true
+        type: string
+      upstream_version:
+        description: Upstream SwiftPM version (defaults to the latest stable release)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: darwin-test-${{ inputs.tag_name }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.tag_name }}
+  BINARY_TAG: binary-test-${{ inputs.tag_name }}
+
+jobs:
+  build:
+    if: github.repository == 'shelken/SwiptermKit'
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      source: ${{ steps.source.outputs.commit }}
+      upstream: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve upstream binary release and verify archives
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: swipt-automation/SwiptermKit
+          BASE: ${{ inputs.upstream_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ -z $BASE ]]; then
+            BASE=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          if [[ ! $VERSION =~ $semver || ! $BASE =~ $semver ]]; then
+            echo '::error::Use numeric MAJOR.MINOR.PATCH versions without leading zeros.'
+            exit 1
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$BASE" >> "$GITHUB_OUTPUT"
+          mkdir -p build
+          cd build
+          gh api "repos/$UPSTREAM/contents/Package.swift?ref=$BASE" \
+            -H 'Accept: application/vnd.github.raw+json' > upstream.swift
+          binary=$(sed -nE 's|.*github.com/swipt-automation/SwiptermKit/releases/download/(binary\.[0-9a-f]+)/CLibSwipterm\.xcframework\.zip".*|\1|p' upstream.swift)
+          [[ $binary =~ ^binary\.[0-9a-f]+$ ]]
+          echo "Using $UPSTREAM $BASE ($binary)"
+          gh release download "$binary" -R "$UPSTREAM" -p '*.xcframework.zip' -p Bindings.swift
+          for name in CLibSwipterm LibSwiptermKernel LibSwiptermDarwin LibSwiptermDarwinWorker; do
+            file="$name.xcframework.zip"
+            url="https://github.com/$UPSTREAM/releases/download/$binary/$file"
+            digest=$(awk -F'"' -v url="$url" '$2 == url {getline; print $2}' upstream.swift)
+            echo "$digest  $file" | sha256sum -c -
+          done
+          # Keep upstream plists, module maps and macOS Versions/Current links.
+          for name in LibSwiptermDarwin LibSwiptermDarwinWorker; do
+            unzip -q "$name.xcframework.zip"
+            rm "$name.xcframework.zip"
+          done
+          # iDroid builds the runner. Sign it on Linux with the same entitlements.
+          sed '/@codesign .*--entitlements runner.entitlements/d' ../Darwin/Makefile > unsigned.mk
+
+      - name: Compile Darwin for macOS and iOS
+        id: guest
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          enable-network: 'false'
+          toolchain-extras-asset: ''
+          timeout: '3600'
+          command: |
+            set -eo pipefail
+            for sdk in macosx iphoneos; do
+              make -C Darwin -f ../build/unsigned.mk SDK="$sdk" -j4 all workers
+              out="build/$sdk"
+              xcrun libtool -static -no_warning_for_no_symbols -o "$out/LibSwiptermDarwin" \
+                "$out/libdarwin.a" "$out/libdarwin-host.a"
+              xcrun libtool -static -no_warning_for_no_symbols -o "$out/LibSwiptermDarwinWorker" \
+                "$out/libdarwin-worker.a"
+            done
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.guest.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.guest.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+      - uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          skip-sdk: 'true'
+
+      - name: Replace both slices and archive with symlinks
+        working-directory: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_framework() {
+            local name=$1 resource=$2
+            shift 2
+            local sdk slice contents resources header
+            for sdk in macosx iphoneos; do
+              if [[ $sdk == macosx ]]; then
+                slice=macos-arm64
+                contents="$name.xcframework/$slice/$name.framework/Versions/A"
+                resources="$contents/Resources"
+              else
+                slice=ios-arm64
+                contents="$name.xcframework/$slice/$name.framework"
+                resources=$contents
+              fi
+              test -s "$resources/Info.plist"
+              test -s "$contents/$name"
+              test -s "$resources/$resource"
+              install -m 644 "$sdk/$name" "$contents/$name"
+              install -m 755 "$sdk/$resource" "$resources/$resource"
+              for header in "$@"; do
+                grep -Fq "header \"$header\"" "$contents/Modules/module.modulemap"
+                install -m 644 "../Darwin/include/$header" "$contents/Headers/$header"
+              done
+              if [[ $sdk == iphoneos && $resource == swipterm-darwin-runner ]]; then
+                rcodesign sign --entitlements-xml-path ../Darwin/runner.entitlements "$resources/$resource"
+              fi
+            done
+            zip -qry "$name.xcframework.zip" "$name.xcframework"
+          }
+          package_framework LibSwiptermDarwin swipterm-darwin-runner \
+            LibSwiptermDarwin.h LibSwiptermDarwinExtension.h darwin_signer.h
+          package_framework LibSwiptermDarwinWorker libdarwin_runner.dylib darwin_worker.h
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Generate SwiftPM manifest with archive SHA-256 checksums
+        run: |
+          go run ./internal/cmd/release manifest -repository "$GITHUB_REPOSITORY" \
+            -binary-tag "$BINARY_TAG" -output build/Package.swift
+      - uses: actions/upload-artifact@v7
+        with:
+          name: darwin-test
+          path: |
+            build/*.xcframework.zip
+            build/Bindings.swift
+            build/Package.swift
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.source }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: darwin-test
+          path: ${{ runner.temp }}/package
+      - name: Publish binary prerelease and tag SwiftPM package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.build.outputs.upstream }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          existing=$(git ls-remote --refs origin "refs/tags/$VERSION" "refs/tags/$BINARY_TAG")
+          if [[ -n $existing ]]; then
+            echo '::error::Version or binary tag already exists. Choose a new version.'
+            exit 1
+          fi
+          stage="$RUNNER_TEMP/package"
+          bindings=Frameworks/Sources/LibSwipterm/Bindings.swift
+          install -D -m 644 "$stage/Bindings.swift" "$bindings"
+          cp "$stage/Package.swift" Package.swift
+          git config --file .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2- | xargs git rm --cached .gitmodules
+          git add --force Package.swift "$bindings"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          package=$(git commit-tree "$(git write-tree)" -p HEAD -m "Release SwiptermKit $VERSION")
+          git tag "$VERSION" "$package"
+          gh release create "$BINARY_TAG" "$stage"/*.xcframework.zip --prerelease \
+            --target "$(git rev-parse HEAD)" --title "$BINARY_TAG" \
+            --notes "Darwin from $(git rev-parse HEAD), CLibSwipterm and kernel from upstream $BASE."
+          git push origin "refs/tags/$VERSION"

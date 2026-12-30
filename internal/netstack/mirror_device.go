@@ -27,6 +27,12 @@ type DeviceListener struct {
 	Session    bool
 }
 
+type DeviceBinding struct {
+	UDP       bool
+	GuestPort uint16
+	HostPort  uint16
+}
+
 type DeviceHandoff interface {
 	HandoffTCP(devicePort uint16, fd int) error
 	AddUDPRoute(devicePort uint16, guestPort uint16, relay netip.AddrPort, peer netip.AddrPort, local netip.Addr, avoidCollision bool) uint32
@@ -121,6 +127,28 @@ func (m *PortMirror) SetListeners(listeners []DeviceListener) {
 		m.reconcileLocked(port.udp, port.port)
 	}
 	m.notifyLocked()
+}
+
+func (m *PortMirror) DeviceBindings() []DeviceBinding {
+	m.access.Lock()
+	defer m.access.Unlock()
+	bindings := make([]DeviceBinding, 0, len(m.hosts))
+	for key, host := range m.hosts {
+		if key.inet6 && m.hosts[mirrorKey{udp: key.udp, port: key.port}] != nil {
+			continue
+		}
+		var port uint16
+		switch socket := host.(type) {
+		case *tcpMirror:
+			port = socket.listener.Addr().(*net.TCPAddr).AddrPort().Port()
+		case *udpBridge:
+			port = socket.conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+		default:
+			continue
+		}
+		bindings = append(bindings, DeviceBinding{UDP: key.udp, GuestPort: key.port, HostPort: port})
+	}
+	return bindings
 }
 
 func (d *deviceBackend) resolve(udp bool, _ uint16, listeners map[netip.Addr]guestOwner) (inet4 mirrorBinding, inet6 mirrorBinding) {

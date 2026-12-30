@@ -278,6 +278,15 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         }
     }
 
+    public func setPortBindings(_ ports: [(udp: Bool, guestPort: UInt16, hostPort: UInt16)]) {
+        let bindings = ports.map {
+            swipterm_darwin_binding(udp: $0.udp, guest_port: $0.guestPort, host_port: $0.hostPort)
+        }
+        try? container.use { handle in
+            swipterm_darwin_set_bindings(handle, bindings, bindings.count)
+        }
+    }
+
     public func handoffTCP(devicePort: UInt16, fileDescriptor: Int32) throws {
         try container.use { handle in
             try checkDarwin(swipterm_darwin_handoff_tcp(handle, devicePort, fileDescriptor))

@@ -22,7 +22,7 @@ void darwin_ports_update(void) {
     memset((void *)tracked, 0, sizeof(tracked));
     for (int index = 0; index < count; ++index) {
         ipc_listener listener;
-        if (files[index].type == XNU_PROX_FDTYPE_SOCKET &&
+        if (files[index].type == XNU_PROX_FDTYPE_SOCKET && !(darwin_udp_flags(files[index].fd) & DARWIN_UDP_NATIVE) &&
             darwin_port_describe(&darwin_runtime, files[index].fd, &listener)) {
             tracked[files[index].fd] = true;
             ipc_append(&request, &listener, sizeof(listener));

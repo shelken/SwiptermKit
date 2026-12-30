@@ -21,8 +21,11 @@ typedef struct {
     uint8_t token[16];
 } darwin_doorbell_frame;
 
-// Binds a TCP or UDP socket to the private port of the port in `address`, and other sockets to `address` itself.
-int darwin_port_bind(const darwin_container *container, int fd, struct sockaddr *address, socklen_t length);
+enum { DARWIN_MDNS_PORT = 5353 };
+
+bool darwin_port_multicast(const struct sockaddr *address, socklen_t length);
+int darwin_port_bind(const darwin_container *container, int fd, struct sockaddr *address, socklen_t length,
+                     bool *native_udp);
 int darwin_port_listen(const darwin_container *container, int fd, int backlog);
 // Private ports only accept connections from this device. XNU lets others reach them, even when IP_BOUND_IF limits the
 // listener to the loopback interface.

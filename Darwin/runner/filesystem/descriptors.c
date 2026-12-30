@@ -35,6 +35,47 @@ static bool host_limit_known;
 static unsigned unlimited_depth;
 static size_t main_stack_size;
 
+static _Atomic uint8_t udp_flags[DARWIN_MAX_FILES];
+static uint16_t udp_next[DARWIN_MAX_FILES];
+
+uint8_t darwin_udp_flags(int fd) {
+    return (unsigned)fd < DARWIN_MAX_FILES ? atomic_load_explicit(&udp_flags[fd], memory_order_relaxed) : 0;
+}
+
+void darwin_udp_mark(int fd, uint8_t flags) {
+    if ((unsigned)fd >= DARWIN_MAX_FILES || (darwin_udp_flags(fd) & flags) == flags) {
+        return;
+    }
+    pthread_mutex_lock(&darwin_locks.ports);
+    int current = fd;
+    do {
+        udp_flags[current] |= flags;
+        current = udp_next[current] - 1;
+    } while (current >= 0 && current != fd);
+    pthread_mutex_unlock(&darwin_locks.ports);
+}
+
+static void udp_replace(int fd, int source) {
+    if ((unsigned)fd >= DARWIN_MAX_FILES || fd == source || (!darwin_udp_flags(fd) && !darwin_udp_flags(source))) {
+        return;
+    }
+    pthread_mutex_lock(&darwin_locks.ports);
+    if (udp_next[fd]) {
+        int previous = udp_next[fd] - 1;
+        while (udp_next[previous] != fd + 1) {
+            previous = udp_next[previous] - 1;
+        }
+        udp_next[previous] = udp_next[fd] == previous + 1 ? 0 : udp_next[fd];
+        udp_next[fd] = 0;
+    }
+    udp_flags[fd] = darwin_udp_flags(source);
+    if (udp_flags[fd]) {
+        udp_next[fd] = udp_next[source] ?: source + 1;
+        udp_next[source] = fd + 1;
+    }
+    pthread_mutex_unlock(&darwin_locks.ports);
+}
+
 int darwin_fd_init(void) {
 #ifdef DARWIN_WORKER
     main_stack_size = 8 << 20;
@@ -232,6 +273,7 @@ int darwin_fd_created(int fd) {
         return -1;
     }
     darwin_vfd_replaced(fd);
+    udp_replace(fd, -1);
 #ifdef DARWIN_WORKER
     terminal_mark_non_terminal(fd);
     stdio_reopened(fd);
@@ -255,6 +297,7 @@ int darwin_fd_created_from(int fd, int source, bool allow_lift) {
         errno = EMFILE;
         return -1;
     }
+    udp_replace(fd, source);
 #ifdef DARWIN_WORKER
     terminal_inherit(source, fd);
     stdio_reopened(fd);
@@ -300,6 +343,7 @@ bool darwin_fd_visible(int fd) {
 
 int shim_close(int fd) {
     bool listener = darwin_ports_tracked(fd);
+    udp_replace(fd, -1);
 #ifdef DARWIN_WORKER
     int result = darwin_fd_public(fd) ? guest_close(fd) : shim_fail(EBADF);
 #else
@@ -421,7 +465,11 @@ static int shim_pipe2(int fds[2], int flags) {
 DARWIN_SHIM(pipe2)
 
 static int shim_socket(int domain, int type, int protocol) {
-    return darwin_fd_created(socket(domain, type, protocol));
+    int fd = darwin_fd_created(socket(domain, type, protocol));
+    if ((domain == AF_INET || domain == AF_INET6) && type == SOCK_DGRAM) {
+        darwin_udp_mark(fd, DARWIN_UDP_SOCKET);
+    }
+    return fd;
 }
 DARWIN_SHIM(socket)
 

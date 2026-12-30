@@ -39,6 +39,12 @@ type DeviceListener struct {
 	Session    bool
 }
 
+type DeviceBinding struct {
+	UDP       bool
+	GuestPort uint16
+	HostPort  uint16
+}
+
 type NetworkPort struct {
 	UDP       bool
 	Port      uint16
@@ -142,6 +148,12 @@ func (m *PortMirror) SetListeners(listeners []DeviceListener) {
 			Session:    listener.Session,
 		}
 	}))
+}
+
+func (m *PortMirror) DeviceBindings() []DeviceBinding {
+	return common.Map(m.mirror.DeviceBindings(), func(binding netstack.DeviceBinding) DeviceBinding {
+		return DeviceBinding(binding)
+	})
 }
 
 func (m *PortMirror) Status() []NetworkPort {

@@ -88,9 +88,17 @@ bool darwin_port_is_local(const struct sockaddr *address) {
     return host == INADDR_ANY || host >> IN_CLASSA_NSHIFT == IN_LOOPBACKNET || interface_address(address);
 }
 
-static bool multicast_address(const struct sockaddr *address) {
-    return address->sa_family == AF_INET ? IN_MULTICAST(ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr))
-                                         : IN6_IS_ADDR_MULTICAST(&((const struct sockaddr_in6 *)address)->sin6_addr);
+bool darwin_port_multicast(const struct sockaddr *address, socklen_t length) {
+    if (length >= sizeof(struct sockaddr_in) && address->sa_family == AF_INET) {
+        return IN_MULTICAST(ntohl(((const struct sockaddr_in *)address)->sin_addr.s_addr));
+    }
+    return length >= sizeof(struct sockaddr_in6) && address->sa_family == AF_INET6 &&
+           IN6_IS_ADDR_MULTICAST(&((const struct sockaddr_in6 *)address)->sin6_addr);
+}
+
+static bool wildcard_address(const struct sockaddr *address) {
+    return address->sa_family == AF_INET ? ((const struct sockaddr_in *)address)->sin_addr.s_addr == INADDR_ANY
+                                         : IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)address)->sin6_addr);
 }
 
 uint8_t darwin_port_socket_proto(int fd) {
@@ -187,12 +195,29 @@ static uint16_t claim_port(darwin_ports *ports, uint16_t guest, bool reuse) {
     return 0;
 }
 
-int darwin_port_bind(const darwin_container *container, int fd, struct sockaddr *address, socklen_t length) {
+int darwin_port_bind(const darwin_container *container, int fd, struct sockaddr *address, socklen_t length,
+                     bool *native_udp) {
     darwin_ports *ports = &container->registry->ports;
     in_port_t *port = port_of(address, length);
     int type = port ? socket_type(fd) : 0;
-    // XNU picks the port of a UDP socket that only sends, which needs none of its own.
-    if ((type != SOCK_STREAM && (type != SOCK_DGRAM || !*port)) || multicast_address(address)) {
+    bool group = darwin_port_multicast(address, length);
+    if (type == SOCK_DGRAM) {
+        bool multicast =
+            group || (native_udp && *native_udp) || (*port == htons(DARWIN_MDNS_PORT) && wildcard_address(address));
+        if (multicast) {
+            int enabled = 1;
+            if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) != 0 ||
+                setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
+                return -1;
+            }
+        }
+        if (multicast || !*port) {
+            if (native_udp) {
+                *native_udp = true;
+            }
+            return bind(fd, address, length);
+        }
+    } else if (type != SOCK_STREAM || group) {
         return bind(fd, address, length);
     }
     uint16_t guest = ntohs(*port) ?: unused_port(ports);
@@ -243,7 +268,7 @@ int darwin_port_listen(const darwin_container *container, int fd, int backlog) {
     socklen_t size = sizeof(address);
     if (getsockname(fd, (struct sockaddr *)&address, &size) == 0) {
         const in_port_t *port = port_of((struct sockaddr *)&address, size);
-        if (port && !*port && darwin_port_bind(container, fd, (struct sockaddr *)&address, size) != 0) {
+        if (port && !*port && darwin_port_bind(container, fd, (struct sockaddr *)&address, size, nullptr) != 0) {
             return -1;
         }
     }

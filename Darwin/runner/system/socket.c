@@ -131,7 +131,13 @@ static int shim_bind(int fd, const struct sockaddr *address, socklen_t length) {
             return shim_fail(EINVAL);
         }
         memcpy(&host, address, length);
-        return report_listener(fd, darwin_port_bind(&darwin_runtime, fd, (struct sockaddr *)&host, length));
+        bool native_udp = darwin_udp_flags(fd) & DARWIN_UDP_JOINED;
+        int result = darwin_port_bind(&darwin_runtime, fd, (struct sockaddr *)&host, length, &native_udp);
+        if (result == 0 && native_udp) {
+            darwin_udp_mark(fd, DARWIN_UDP_NATIVE);
+            return 0;
+        }
+        return report_listener(fd, result);
     }
     DARWIN_NODE(node);
     if (!darwin_node_lookup_create(AT_FDCWD, path, S_IFSOCK, &node)) {
@@ -147,13 +153,25 @@ static int shim_bind(int fd, const struct sockaddr *address, socklen_t length) {
         if (!darwin_socket_address_enter(&target)) {
             return -1;
         }
-        int bound = darwin_port_bind(&darwin_runtime, fd, (struct sockaddr *)&target.storage, target.length);
+        int bound = bind(fd, (struct sockaddr *)&target.storage, target.length);
         darwin_socket_address_leave(&target);
         return bound;
     });
     return result != 0 && errno == EEXIST ? shim_fail(EADDRINUSE) : result;
 }
 DARWIN_SHIM(bind)
+
+static bool redirect(int fd, struct sockaddr_storage *target, socklen_t *length) {
+    if (!(darwin_udp_flags(fd) & DARWIN_UDP_NATIVE) && darwin_port_udp_to_relay(&darwin_runtime, fd, target, length)) {
+        return true;
+    }
+    darwin_port_to_device(&darwin_runtime, fd, (struct sockaddr *)target, *length);
+    return false;
+}
+
+static bool private_udp_port(int fd, uint16_t *port) {
+    return !(darwin_udp_flags(fd) & DARWIN_UDP_NATIVE) && darwin_port_udp_is_private(&darwin_runtime, fd, port);
+}
 
 static int shim_connect(int fd, const struct sockaddr *address, socklen_t length) {
     darwin_socket_address target;
@@ -165,9 +183,7 @@ static int shim_connect(int fd, const struct sockaddr *address, socklen_t length
         return -1;
     }
     struct sockaddr *host = (struct sockaddr *)&target.storage;
-    if (!darwin_port_udp_to_relay(&darwin_runtime, fd, &target.storage, &target.length)) {
-        darwin_port_to_device(&darwin_runtime, fd, host, target.length);
-    }
+    redirect(fd, &target.storage, &target.length);
     int result = connect(fd, host, target.length);
     if (darwin_ports_tracked(fd)) {
         darwin_ports_update();
@@ -184,9 +200,7 @@ static int shim_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t 
     if (copy.sae_dstaddr != nullptr && copy.sae_dstaddrlen <= sizeof(target)) {
         memcpy(&target, copy.sae_dstaddr, copy.sae_dstaddrlen);
         socklen_t target_len = copy.sae_dstaddrlen;
-        if (!darwin_port_udp_to_relay(&darwin_runtime, fd, &target, &target_len)) {
-            darwin_port_to_device(&darwin_runtime, fd, (struct sockaddr *)&target, target_len);
-        }
+        redirect(fd, &target, &target_len);
         copy.sae_dstaddr = (struct sockaddr *)&target;
         copy.sae_dstaddrlen = target_len;
     }
@@ -207,7 +221,7 @@ static int name_query(int fd, struct sockaddr *address, socklen_t *length, bool 
     if (result == 0) {
         if (peer) {
             uint16_t device_port = 0;
-            if (darwin_port_udp_is_private(&darwin_runtime, fd, &device_port) &&
+            if (private_udp_port(fd, &device_port) &&
                 darwin_port_udp_from_relay(&darwin_runtime, device_port, &host, &size, nullptr, nullptr)) {
                 copy_address_out(&host, size, address, length);
                 return 0;
@@ -215,8 +229,9 @@ static int name_query(int fd, struct sockaddr *address, socklen_t *length, bool 
         } else {
             struct sockaddr_storage remote = {};
             socklen_t remote_len = sizeof(remote);
-            if (getpeername(fd, (struct sockaddr *)&remote, &remote_len) == 0 &&
-                !darwin_port_is_local((struct sockaddr *)&remote)) {
+            if ((darwin_udp_flags(fd) & DARWIN_UDP_NATIVE) ||
+                (getpeername(fd, (struct sockaddr *)&remote, &remote_len) == 0 &&
+                 !darwin_port_is_local((struct sockaddr *)&remote))) {
                 copy_address_out(&host, size, address, length);
                 return 0;
             }
@@ -326,6 +341,31 @@ static int shim_getsockopt(int fd, int level, int name, void *value, socklen_t *
 }
 DARWIN_SHIM(getsockopt)
 
+static int shim_setsockopt(int fd, int level, int name, const void *value, socklen_t length) {
+    int result = setsockopt(fd, level, name, value, length);
+    if (result == 0 &&
+        ((level == IPPROTO_IP && (name == IP_ADD_MEMBERSHIP || name == MCAST_JOIN_GROUP)) ||
+         (level == IPPROTO_IPV6 && (name == IPV6_JOIN_GROUP || name == MCAST_JOIN_GROUP))) &&
+        darwin_port_socket_proto(fd) == DARWIN_PORT_UDP) {
+        darwin_udp_mark(fd, DARWIN_UDP_JOINED);
+    }
+    return result;
+}
+DARWIN_SHIM(setsockopt)
+
+static bool discard_udp(int fd, uint16_t port, const struct sockaddr_storage *source, int flags) {
+    if (((darwin_udp_flags(fd) & (DARWIN_UDP_JOINED | DARWIN_UDP_SENT_MULTICAST)) &&
+         darwin_runtime.registry->ports.guest[port] != DARWIN_MDNS_PORT) ||
+        darwin_port_is_local((const struct sockaddr *)source)) {
+        return false;
+    }
+    if (flags & MSG_PEEK) {
+        char discard;
+        (void)recvfrom(fd, &discard, 1, MSG_DONTWAIT, nullptr, nullptr);
+    }
+    return true;
+}
+
 static void rewrite_udp_cmsg(struct msghdr *message, const struct sockaddr_storage *local, socklen_t local_len) {
     if (!message->msg_control || message->msg_controllen == 0 || local_len == 0) {
         return;
@@ -350,7 +390,7 @@ static void rewrite_udp_cmsg(struct msghdr *message, const struct sockaddr_stora
 
 static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
     uint16_t device_port = 0;
-    bool private_udp = darwin_port_udp_is_private(&darwin_runtime, fd, &device_port);
+    bool private_udp = private_udp_port(fd, &device_port);
     for (;;) {
         struct sockaddr_storage host = {};
         struct msghdr copy = *message;
@@ -362,11 +402,7 @@ static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
         if (count < 0) {
             return count;
         }
-        if (private_udp && copy.msg_namelen > 0 && !darwin_port_is_local((struct sockaddr *)&host)) {
-            if (flags & MSG_PEEK) {
-                char discard;
-                (void)recvfrom(fd, &discard, 1, MSG_DONTWAIT, nullptr, nullptr);
-            }
+        if (private_udp && copy.msg_namelen > 0 && discard_udp(fd, device_port, &host, flags)) {
             continue;
         }
         message->msg_controllen = copy.msg_controllen;
@@ -485,6 +521,13 @@ static bool send_rights(struct msghdr *message, sent_rights *rights) {
     return true;
 }
 
+static void multicast_sent(int fd, const darwin_socket_address *target) {
+    if (darwin_port_multicast((const struct sockaddr *)&target->storage, target->length) &&
+        darwin_port_socket_proto(fd) == DARWIN_PORT_UDP) {
+        darwin_udp_mark(fd, DARWIN_UDP_SENT_MULTICAST);
+    }
+}
+
 static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
     struct msghdr copy = *message;
     darwin_socket_address target = {};
@@ -494,10 +537,10 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
         if (error != 0) {
             return shim_fail(error);
         }
-        redirected = darwin_port_udp_to_relay(&darwin_runtime, fd, &target.storage, &target.length);
-        if (!redirected) {
-            darwin_port_to_device(&darwin_runtime, fd, (struct sockaddr *)&target.storage, target.length);
+        if (!permitted("network-outbound", fd, message->msg_name, message->msg_namelen)) {
+            return -1;
         }
+        redirected = redirect(fd, &target.storage, &target.length);
         copy.msg_name = &target.storage;
         copy.msg_namelen = target.length;
         if (!darwin_socket_address_enter(&target)) {
@@ -520,6 +563,9 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
     }
     int saved = errno;
     if (message->msg_name != nullptr) {
+        if (count >= 0) {
+            multicast_sent(fd, &target);
+        }
         darwin_socket_address_leave(&target);
     }
     sent_rights_finish(&rights, count >= 0);
@@ -539,13 +585,17 @@ static ssize_t shim_sendto(int fd, const void *buffer, size_t size, int flags, c
     if (error != 0) {
         return shim_fail(error);
     }
-    if (!darwin_port_udp_to_relay(&darwin_runtime, fd, &target.storage, &target.length)) {
-        darwin_port_to_device(&darwin_runtime, fd, (struct sockaddr *)&target.storage, target.length);
+    if (!permitted("network-outbound", fd, address, length)) {
+        return -1;
     }
+    redirect(fd, &target.storage, &target.length);
     if (!darwin_socket_address_enter(&target)) {
         return -1;
     }
     ssize_t count = sendto(fd, buffer, size, flags, (const struct sockaddr *)&target.storage, target.length);
+    if (count >= 0) {
+        multicast_sent(fd, &target);
+    }
     darwin_socket_address_leave(&target);
     return count;
 }
@@ -554,7 +604,7 @@ DARWIN_SHIM(sendto)
 static ssize_t shim_recvfrom(int fd, void *buffer, size_t size, int flags, struct sockaddr *address,
                              socklen_t *length) {
     uint16_t device_port = 0;
-    bool private_udp = darwin_port_udp_is_private(&darwin_runtime, fd, &device_port);
+    bool private_udp = private_udp_port(fd, &device_port);
     if (address == nullptr && !private_udp) {
         return recvfrom(fd, buffer, size, flags, nullptr, nullptr);
     }
@@ -565,11 +615,7 @@ static ssize_t shim_recvfrom(int fd, void *buffer, size_t size, int flags, struc
         if (count < 0) {
             return count;
         }
-        if (private_udp && host_length > 0 && !darwin_port_is_local((struct sockaddr *)&host)) {
-            if (flags & MSG_PEEK) {
-                char discard;
-                (void)recvfrom(fd, &discard, 1, MSG_DONTWAIT, nullptr, nullptr);
-            }
+        if (private_udp && host_length > 0 && discard_udp(fd, device_port, &host, flags)) {
             continue;
         }
         if (address != nullptr) {

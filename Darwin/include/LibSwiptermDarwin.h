@@ -27,6 +27,12 @@ typedef struct {
 } swipterm_darwin_listener;
 
 typedef struct {
+    bool udp;
+    uint16_t guest_port;
+    uint16_t host_port;
+} swipterm_darwin_binding;
+
+typedef struct {
     // Starts the host command and returns the context for subsequent callbacks. The command name is omitted from
     // argv. The callee owns the three descriptors, closes them when done and calls swipterm_darwin_invocation_finish
     // once the output has been delivered.
@@ -105,6 +111,9 @@ void swipterm_darwin_collect_usage(swipterm_darwin_container *container, uint64_
 // container has that user. Until then a daemon only starts once a process looks up a service that it provides.
 void swipterm_darwin_start_services(swipterm_darwin_container *container, const char *user);
 
+// The complete set of ports that the host is forwarding to the container.
+void swipterm_darwin_set_bindings(swipterm_darwin_container *container, const swipterm_darwin_binding *bindings,
+                                  size_t count);
 int swipterm_darwin_handoff_tcp(swipterm_darwin_container *container, uint16_t device_port, int fd);
 uint32_t swipterm_darwin_udp_route_add(swipterm_darwin_container *container, uint16_t device_port, uint16_t guest_port,
                                        const char *relay_addr, uint16_t relay_port, const char *peer_addr,

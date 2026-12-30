@@ -472,8 +472,9 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
             bytes >= (int)sizeof(struct xnu_socket_fdinfo)) {
             struct xnu_socket_fdinfo *info = buffer;
             if (info->soi_family == AF_INET || info->soi_family == AF_INET6) {
-                bool external = false;
-                if (darwin_host_pid(slot, pid) == (getpid)() && info->insi_fport != 0) {
+                bool self = darwin_host_pid(slot, pid) == (getpid)();
+                bool external = self && (darwin_udp_flags((int)argument) & DARWIN_UDP_NATIVE);
+                if (self && !external && info->insi_fport != 0) {
                     struct sockaddr_storage remote = {};
                     socklen_t remote_len = sizeof(remote);
                     external = getpeername((int)argument, (struct sockaddr *)&remote, &remote_len) == 0 &&

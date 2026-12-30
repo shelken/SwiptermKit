@@ -5,6 +5,16 @@
 
 #include <sys/resource.h>
 
+enum : uint8_t {
+    DARWIN_UDP_SOCKET = 1,
+    DARWIN_UDP_JOINED = 2,
+    DARWIN_UDP_SENT_MULTICAST = 4,
+    DARWIN_UDP_NATIVE = 8,
+};
+
+uint8_t darwin_udp_flags(int fd);
+void darwin_udp_mark(int fd, uint8_t flags);
+
 int darwin_fd_init(void);
 int darwin_fd_enter(void);
 void darwin_fd_limit_updated(const struct rlimit *limit);

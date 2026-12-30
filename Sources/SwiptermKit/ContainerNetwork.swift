@@ -47,6 +47,7 @@ public struct ContainerNetworkStatus: Sendable, Equatable {
 }
 
 public protocol DevicePortHandoff: Sendable {
+    func setPortBindings(_ bindings: [(udp: Bool, guestPort: UInt16, hostPort: UInt16)])
     func handoffTCP(devicePort: UInt16, fileDescriptor: Int32) throws
     func addUDPRoute(
         devicePort: UInt16, guestPort: UInt16, relayAddress: String, relayPort: UInt16,
@@ -79,14 +80,18 @@ public struct DevicePortListener: Sendable {
 /// Makes the ports of a container available on the device.
 public final class ContainerNetwork: @unchecked Sendable {
     private let mirror: PortMirror
+    private let state = NSLock()
+    private var handoff: (any DevicePortHandoff)?
+    private var observer: (@Sendable () -> Void)?
 
     init(mirror: PortMirror) {
         self.mirror = mirror
+        mirror.setStatusHandler(StatusHandler { [weak self] in self?.statusChanged() })
     }
 
     /// For a macOS container, whose ports ``setListeners(_:)`` reports.
-    public init() {
-        mirror = newDevicePortMirror()!
+    public convenience init() {
+        self.init(mirror: newDevicePortMirror()!)
     }
 
     public func setListeners(_ listeners: [DevicePortListener]) {
@@ -95,10 +100,19 @@ public final class ContainerNetwork: @unchecked Sendable {
 
     public func setHandoff(_ handoff: any DevicePortHandoff) {
         mirror.setHandoffHandler(HandoffHandler(handoff: handoff))
+        state.withLock {
+            self.handoff = handoff
+            updateBindings()
+        }
     }
 
     public func close() {
         mirror.close()
+        state.withLock {
+            handoff?.setPortBindings([])
+            handoff = nil
+            observer = nil
+        }
     }
 
     public var status: ContainerNetworkStatus {
@@ -134,10 +148,23 @@ public final class ContainerNetwork: @unchecked Sendable {
 
     public func setForwarding(_ port: ContainerPort, enabled: Bool) {
         mirror.setForwarding(port.transportProtocol == .udp, port.number, enabled)
+        state.withLock { updateBindings() }
     }
 
     public func observe(_ handler: @escaping @Sendable () -> Void) {
-        mirror.setStatusHandler(StatusHandler(handler: handler))
+        state.withLock { observer = handler }
+    }
+
+    private func statusChanged() {
+        let handler = state.withLock {
+            updateBindings()
+            return observer
+        }
+        handler?()
+    }
+
+    private func updateBindings() {
+        handoff?.setPortBindings(mirror.deviceBindings().map { ($0.udp, $0.guestPort, $0.hostPort) })
     }
 }
 
